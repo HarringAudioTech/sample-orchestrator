@@ -1,9 +1,10 @@
 """Unit tests for src.core.vocal_chop_evaluator."""
-from typing import Tuple, Any # Removed List as it's not directly used by tests
-import pytest
+import os
+from typing import Any  # Removed List as it's not directly used by tests
+
 import numpy as np  # type: ignore # pylint: disable=import-error
+import pytest
 import soundfile  # type: ignore # pylint: disable=import-error
-import librosa  # type: ignore # pylint: disable=import-error
 
 # Adjust import paths as necessary for your project structure
 # pylint: disable=import-error
@@ -16,7 +17,7 @@ try:
     )
     # Imports for SFCuePoint, SFInstrumentInfo, SFLoopInfo removed as they are no longer used
 except ImportError:
-    from core.vocal_chop_evaluator import ( # type: ignore
+    from core.vocal_chop_evaluator import (  # type: ignore
         VocalChopEvaluator,
         VocalChopIdealCharacteristics,
     )
@@ -41,7 +42,7 @@ def evaluator_fixture( # pylint: disable=redefined-outer-name
 
 
 @pytest.fixture
-def dummy_audio_data_fixture() -> Tuple[np.ndarray, int]:
+def dummy_audio_data_fixture() -> tuple[np.ndarray, int]:
     """Returns sample audio data (sine wave) and sample rate."""
     sr = 44100
     duration_seconds = 1.0
@@ -58,7 +59,7 @@ def dummy_audio_data_fixture() -> Tuple[np.ndarray, int]:
 
 @pytest.fixture
 def temp_wav_file_fixture( # pylint: disable=redefined-outer-name
-    tmp_path, dummy_audio_data_fixture: Tuple[np.ndarray, int]
+    tmp_path, dummy_audio_data_fixture: tuple[np.ndarray, int]
 ) -> str:
     """Creates a temporary WAV file with dummy audio data."""
     y, sr = dummy_audio_data_fixture
@@ -73,7 +74,7 @@ def temp_wav_file_fixture( # pylint: disable=redefined-outer-name
 def test_evaluate_basic_info(
     evaluator_fixture: VocalChopEvaluator,
     temp_wav_file_fixture: str,
-    dummy_audio_data_fixture: Tuple[np.ndarray, int],
+    dummy_audio_data_fixture: tuple[np.ndarray, int],
     mocker: Any,
 ):
     """Tests basic file info loading and initial state when no metadata is present."""
@@ -382,7 +383,7 @@ def test_click_pop_no_clicks(
 
 @pytest.fixture
 def temp_wav_with_click_fixture(
-    tmp_path, dummy_audio_data_fixture: Tuple[np.ndarray, int]
+    tmp_path, dummy_audio_data_fixture: tuple[np.ndarray, int]
 ) -> str:
     """Creates a temporary WAV file with a sharp click/spike."""
     y, sr = dummy_audio_data_fixture
@@ -417,3 +418,16 @@ def test_click_pop_detected(
 # - Test key estimation with more varied audio to see how robust basic chroma is.
 # - Test error paths, e.g. if librosa.load fails
 # - Test `ideal_characteristics` variations (e.g., require_cue_labels=False)
+
+
+class TestRealFixtures:
+    """Evaluation against a real one-shot recording."""
+
+    FIXTURES = os.path.join(os.path.dirname(__file__), "..", "..", "fixtures")
+    SNARE = os.path.join(FIXTURES, "oneshots", "WAEDMM Snare1.wav")
+
+    def test_evaluate_real_one_shot(self, evaluator_fixture):
+        result = evaluator_fixture.evaluate(self.SNARE)
+        assert result is not None
+        # Real files load without an error being appended to issues
+        assert not any("Error loading" in i for i in result.issues)

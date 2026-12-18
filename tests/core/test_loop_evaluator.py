@@ -2,6 +2,7 @@
 
 import dataclasses
 import os
+
 import numpy as np
 import pytest
 import soundfile as sf
@@ -15,7 +16,6 @@ from src.core.loop_evaluator import (
     _clamp,
     _cosine_similarity,
 )
-
 
 # ---------------------------------------------------------------------------
 # Fixtures – synthetic audio generators
@@ -463,3 +463,49 @@ class TestEdgeCases:
             scores=LoopHeuristicScores(),
         )
         assert LoopEvaluator._overlap_ratio(a, b) == pytest.approx(1.0)
+
+
+# ---------------------------------------------------------------------------
+# Real-fixture tests
+# ---------------------------------------------------------------------------
+
+FIXTURES = os.path.join(os.path.dirname(__file__), "..", "..", "fixtures")
+DRUM_LOOP = os.path.join(FIXTURES, "drum_loops", "WA_GP_Percussion_15_Wet_115BPM.wav")
+HARMONIC_LOOP = os.path.join(
+    FIXTURES, "harmonic_loops", "WA_GP_Synth_Bass_Pluck_Melody_01_115BPM_Gmin.wav"
+)
+
+
+class TestRealFixtures:
+    """Evaluation against real loop recordings."""
+
+    def test_evaluate_real_drum_loop(self, evaluator):
+        result = evaluator.evaluate(DRUM_LOOP)
+        assert result.duration == pytest.approx(16.7, abs=0.5)
+        assert result.sample_rate == 44100
+        assert not any("Failed to load" in i for i in result.issues)
+        # Tempo detection on a 115 BPM percussion loop: allow octave errors
+        bpm = result.detected_bpm
+        assert bpm > 0
+        while bpm > 200:
+            bpm /= 2
+        while bpm < 60:
+            bpm *= 2
+        assert bpm == pytest.approx(115.0, abs=6.0)
+        assert len(result.selected_candidates) > 0
+        top = result.selected_candidates[0]
+        assert top.overall_score > 0.0
+
+    def test_evaluate_real_harmonic_loop(self, evaluator):
+        result = evaluator.evaluate(HARMONIC_LOOP)
+        assert result.duration > 10.0
+        assert not any("Failed to load" in i for i in result.issues)
+        assert result.detected_bpm > 0
+
+    def test_candidates_stay_inside_file_bounds(self, evaluator):
+        result = evaluator.evaluate(DRUM_LOOP)
+        for scored in result.selected_candidates:
+            c = scored.candidate
+            assert c.start_time >= 0.0
+            assert c.end_time <= result.duration + 0.05
+            assert c.start_time < c.end_time

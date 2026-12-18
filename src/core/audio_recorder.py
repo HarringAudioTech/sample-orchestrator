@@ -3,11 +3,11 @@ Audio recording infrastructure using SoundCard and Soundfile.
 """
 
 from __future__ import annotations
+
 import logging
 import threading
-import time
 from pathlib import Path
-from typing import Optional, List, Dict, Any
+from typing import Any
 
 import numpy as np
 import soundfile as sf
@@ -31,13 +31,13 @@ class AudioRecorder:
         self.sample_rate = sample_rate
         self.channels = channels
         self.chunk_size = chunk_size
-        self.frames: List[np.ndarray] = []
+        self.frames: list[np.ndarray] = []
         self.is_recording = False
         self._lock = threading.Lock()
-        self._recording_thread: Optional[threading.Thread] = None
+        self._recording_thread: threading.Thread | None = None
         self._stop_event = threading.Event()
 
-    def list_devices(self) -> List[Dict[str, Any]]:
+    def list_devices(self) -> list[dict[str, Any]]:
         """
         Lists available audio input devices using SoundCard.
         """
@@ -53,11 +53,11 @@ class AudioRecorder:
                     "max_input_channels": 2, # SoundCard usually handles this transparently
                     "default_sample_rate": self.sample_rate
                 })
-        except Exception as e:
+        except (OSError, RuntimeError) as e:
             logger.error(f"Error listing audio devices with SoundCard: {e}")
         return devices
 
-    def start_recording(self, device_index: Optional[int] = None, device_name: Optional[str] = None):
+    def start_recording(self, device_index: int | None = None, device_name: str | None = None):
         """
         Starts an asynchronous recording session in a separate thread.
         """
@@ -102,11 +102,11 @@ class AudioRecorder:
                     data = recorder.record(numframes=self.chunk_size)
                     with self._lock:
                         self.frames.append(data.copy())
-        except Exception as e:
+        except (OSError, RuntimeError) as e:
             logger.error(f"Error in recording loop: {e}")
             self.is_recording = False
 
-    def stop_recording(self, output_path: Path) -> Optional[Path]:
+    def stop_recording(self, output_path: Path) -> Path | None:
         """
         Stops the recording session and saves the audio to a file.
 

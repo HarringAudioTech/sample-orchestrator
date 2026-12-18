@@ -5,18 +5,16 @@ This module provides logic to export project assets in a hierarchical
 directory structure based on manifest rules.
 """
 
+import logging
 import os
 import shutil
 import zipfile
-import json
-import logging
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+
 from sqlalchemy.orm import Session
 
-from src.database.models import ProjectModel, SampleModel, MidiFileModel
 from src.core.manifest_evaluator import ManifestEvaluator
-from src.core.project_manager import ProjectManager
+from src.database.models import MidiFileModel, ProjectModel, SampleModel
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +97,7 @@ class ConstructionKitExporter:
                         if section_dir.is_dir():
                             try:
                                 spectral_eq.process_section(section_dir)
-                            except Exception as e:
+                            except (OSError, RuntimeError, ValueError) as e:
                                 logger.error(f"Error applying spectral EQ to {section_dir}: {e}")
 
             # 3. Zip it up

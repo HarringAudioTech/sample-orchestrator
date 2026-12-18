@@ -2,16 +2,13 @@
 Utility for dynamic spectral EQ to prevent masking between audio stems in a construction kit section.
 """
 
-import os
 import logging
 from pathlib import Path
-from typing import Dict, List, Any, Optional
 
-import numpy as np
 import librosa
+import numpy as np
 import soundfile as sf
-from pedalboard import Pedalboard, HighpassFilter, LowpassFilter, PeakFilter
-from pedalboard.io import AudioFile
+from pedalboard import HighpassFilter, PeakFilter, Pedalboard
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +50,7 @@ class SpectralEQ:
                     "role": role,
                     "priority": self._get_priority(role)
                 }
-            except Exception as e:
+            except (OSError, RuntimeError, ValueError) as e:
                 logger.error(f"Error analyzing {wav_path}: {e}")
 
         if not stems_data:
@@ -111,7 +108,7 @@ class SpectralEQ:
                     effected = board(target_info["y"], target_info["sr"])
                     sf.write(str(target_path), effected.T if len(effected.shape) > 1 else effected, target_info["sr"])
                     logger.info(f"Applied EQ to {target_path.name}")
-                except Exception as e:
+                except (OSError, RuntimeError, ValueError) as e:
                     logger.error(f"Error applying EQ to {target_path}: {e}")
 
     def _infer_role(self, filename: str) -> str:

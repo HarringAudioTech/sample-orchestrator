@@ -9,7 +9,7 @@ dynamic range, and a composite quality score.
 import dataclasses
 import logging
 from dataclasses import field
-from typing import List, Optional, Dict, Any
+from typing import Any
 
 import numpy as np
 
@@ -48,9 +48,9 @@ class SampleQualityReport:
     quality_score: float = 0.0
 
     # Issues found
-    issues: List[str] = field(default_factory=list)
+    issues: list[str] = field(default_factory=list)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Convert to a JSON-serializable dictionary."""
         return {
             "clipping_detected": self.clipping_detected,
@@ -106,7 +106,10 @@ class SampleQualityAnalyzer:
         """Analyze an audio buffer and return a quality report.
 
         Args:
-            audio_data: Audio samples as a 1D numpy array (mono, float).
+            audio_data: Audio samples as a numpy array (float). A 2D
+                (channels, samples) input is treated as multichannel: peak and
+                clipping are measured across every channel so a clip confined
+                to one channel cannot be masked by a mono mixdown.
             sample_rate: Sample rate in Hz.
 
         Returns:
@@ -114,13 +117,17 @@ class SampleQualityAnalyzer:
         """
         report = SampleQualityReport()
 
-        if len(audio_data) == 0:
+        if audio_data.size == 0:
             report.is_silent = True
             report.issues.append("Audio buffer is empty")
             report.quality_score = 0.0
             return report
 
-        abs_audio = np.abs(audio_data)
+        if audio_data.ndim > 1:
+            abs_audio = np.abs(audio_data)
+            audio_data = np.mean(audio_data, axis=0)
+        else:
+            abs_audio = np.abs(audio_data)
 
         # --- Peak level ---
         peak = float(np.max(abs_audio))
@@ -146,7 +153,7 @@ class SampleQualityAnalyzer:
         # --- Clipping detection ---
         clipped_mask = abs_audio >= self.clipping_threshold
         report.clipped_sample_count = int(np.sum(clipped_mask))
-        report.clipped_sample_ratio = report.clipped_sample_count / len(audio_data)
+        report.clipped_sample_ratio = report.clipped_sample_count / abs_audio.size
         if report.clipped_sample_count > 0:
             report.clipping_detected = True
             report.issues.append(
@@ -286,10 +293,10 @@ class SampleQualityAnalyzer:
         import librosa
 
         try:
-            y, sr = librosa.load(file_path, sr=target_sr, mono=True)
+            y, sr = librosa.load(file_path, sr=target_sr, mono=False)
             return self.analyze(y, sr)
-        except Exception as e:
+        except (OSError, RuntimeError, ValueError) as e:
             report = SampleQualityReport()
             report.quality_score = 0.0
-            report.issues.append(f"Failed to load audio file: {str(e)}")
+            report.issues.append(f"Failed to load audio file: {e!s}")
             return report

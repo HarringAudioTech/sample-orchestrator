@@ -6,19 +6,20 @@ This script demonstrates how to use the SamplePackWorkflow to process
 an audio file and create a sample pack.
 """
 
+import logging
 import os
 import sys
-import logging
 from pathlib import Path
 
 # Add project root to sys.path
 project_root = Path(__file__).resolve().parents[1]
 sys.path.append(str(project_root))
 
-from sqlmodel import SQLModel, create_engine, Session, select
-from src.database.models import RecordingModel, ProjectModel
+from sqlmodel import Session, SQLModel, create_engine, select  # noqa: E402
+
 # pylint: disable=no-name-in-module
-from src.core.workflows import create_sample_pack_workflow
+from src.core.workflows import create_sample_pack_workflow  # noqa: E402
+from src.database.models import ProjectModel, RecordingModel  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -97,17 +98,7 @@ def main():
         # Create and run the workflow
         logger.info("Initializing SamplePackWorkflow")
         workflow = create_sample_pack_workflow(session)
-        
-        # Define processing parameters
-        params = {
-            "project_id": project_id,
-            "recording_id": recording_id,
-            "output_format": "wav",
-            "bit_depth": 24,
-            "noise_reduction_amount": 0.1,
-            "min_confidence": 0.5
-        }
-        
+
         # Run the workflow
         logger.info(f"Running workflow for recording ID: {recording_id}")
         result = workflow.run(
@@ -131,8 +122,8 @@ def main():
         logger.info("Test completed successfully!")
         return 0
         
-    except Exception as e:
-        logger.error(f"Error running workflow: {str(e)}", exc_info=True)
+    except Exception:
+        logger.exception("Error running workflow")
         return 1
     finally:
         session.close()

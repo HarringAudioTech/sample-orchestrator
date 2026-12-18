@@ -1,20 +1,11 @@
 """Module for evaluating vocal chop audio files based on ideal characteristics."""
 import dataclasses
 from dataclasses import field
-from typing import List, Optional
 
-import soundfile  # type: ignore # pylint: disable=import-error
+import audioread
 import librosa  # type: ignore # pylint: disable=import-error
 import numpy as np  # type: ignore # pylint: disable=import-error
-
-# Assuming soundfile_utils.py is in src.utils
-# Adjust if the project structure is different or if specific functions are needed.
-# pylint: disable=import-error
-try:
-    from src.utils import soundfile_utils
-except ImportError:
-    from utils import soundfile_utils  # type: ignore
-# pylint: enable=import-error
+import soundfile  # type: ignore # pylint: disable=import-error
 
 
 # pylint: disable=too-few-public-methods
@@ -23,7 +14,7 @@ class VocalChopIdealCharacteristics:
     """Stores ideal parameters for vocal chops."""
 
     min_silence_duration_ms: float = 75.0
-    expected_stab_counts: List[int] = field(
+    expected_stab_counts: list[int] = field(
         default_factory=lambda: [2, 4, 8, 16, 32, 64]
     )
     require_tempo_metadata: bool = True
@@ -38,11 +29,11 @@ class AnalyzedVocalStab:
 
     start_sample: int
     end_sample: int
-    label: Optional[str] = None
+    label: str | None = None
     duration_ms: float = 0.0
     has_clean_start_zero_crossing: bool = False
     has_clean_end_zero_crossing: bool = False
-    issues: List[str] = field(default_factory=list)
+    issues: list[str] = field(default_factory=list)
 
 
 # pylint: disable=too-few-public-methods,too-many-instance-attributes
@@ -51,20 +42,19 @@ class VocalChopEvaluationResult:
     """Holds the overall evaluation output for a vocal chop file."""
 
     file_path: str
-    overall_idealness_score: float = 0.0  # To be defined later
-    issues: List[str] = field(default_factory=list)
-    stabs: List[AnalyzedVocalStab] = field(default_factory=list)
+    issues: list[str] = field(default_factory=list)
+    stabs: list[AnalyzedVocalStab] = field(default_factory=list)
     duration_ms: float = 0.0
     sample_rate: int = 0
     channels: int = 0
-    tempo: Optional[float] = None
-    key: Optional[str] = None
+    tempo: float | None = None
+    key: str | None = None
     metadata_tempo_present: bool = False
     metadata_key_present: bool = False
     cue_markers_present: bool = False
     cue_labels_present: bool = False  # Specifically if labels exist for cues
     stab_count_is_power_of_2: bool = False
-    average_silence_between_stabs_ms: Optional[float] = None
+    average_silence_between_stabs_ms: float | None = None
     denoising_recommended: bool = False
     click_pop_detected: bool = False
 
@@ -105,7 +95,7 @@ class VocalChopEvaluator:
         return False
 
     # pylint: disable=too-many-locals, too-many-branches, too-many-statements
-    def evaluate(self, file_path: str) -> VocalChopEvaluationResult:  # noqa: C901
+    def evaluate(self, file_path: str) -> VocalChopEvaluationResult:
         """
         Evaluates a vocal chop file based on various characteristics.
 
@@ -132,7 +122,7 @@ class VocalChopEvaluator:
                 f"Error loading audio file with soundfile: {e}"
             )
             return evaluation_result
-        except Exception as e:
+        except (OSError, RuntimeError, ValueError) as e:
             evaluation_result.issues.append(
                 f"Unexpected error loading audio file info: {e}"
             )
@@ -145,7 +135,7 @@ class VocalChopEvaluator:
                     f"Sample rate mismatch: soundfile ({sr}Hz), librosa ({sr_librosa}Hz)."
                 )
                 return evaluation_result
-        except Exception as e:  # pylint: disable=broad-except
+        except (OSError, RuntimeError, ValueError, audioread.DecodeError) as e:  # pylint: disable=broad-except
             evaluation_result.issues.append(
                 f"Error loading audio data with librosa: {e}"
             )
@@ -234,7 +224,7 @@ class VocalChopEvaluator:
                 evaluation_result.issues.append(
                     "No onsets detected for automatic stab creation."
                 )
-        except Exception as e:  # pylint: disable=broad-except
+        except (RuntimeError, ValueError, librosa.ParameterError) as e:  # pylint: disable=broad-except
             evaluation_result.issues.append(f"Error during onset detection: {e}")
         # If no stabs from onset detection, then it's an issue.
         if not evaluation_result.stabs:
@@ -280,17 +270,18 @@ class VocalChopEvaluator:
                     stab.issues.append("No clean end zero-crossing detected.")
 
             stab_audio_segment = y_mono[stab.start_sample : stab.end_sample]
-            if len(stab_audio_segment) > 0:
-                if self._detect_clicks_pops(stab_audio_segment, sr):
-                    evaluation_result.click_pop_detected = True
-                    stab.issues.append("Potential clicks/pops detected in this stab.")
-                    if (
+            if len(stab_audio_segment) > 0 and self._detect_clicks_pops(
+                stab_audio_segment, sr
+            ):
+                evaluation_result.click_pop_detected = True
+                stab.issues.append("Potential clicks/pops detected in this stab.")
+                if (
+                    "Potential clicks/pops detected in stabs"
+                    not in evaluation_result.issues
+                ):
+                    evaluation_result.issues.append(
                         "Potential clicks/pops detected in stabs"
-                        not in evaluation_result.issues
-                    ):
-                        evaluation_result.issues.append(
-                            "Potential clicks/pops detected in stabs"
-                        )
+                    )
 
         if len(evaluation_result.stabs) > 1:
             total_silence_duration_ms = 0.0
@@ -331,16 +322,17 @@ class VocalChopEvaluator:
         if not evaluation_result.metadata_tempo_present:
             try:
                 estimated_tempo, _ = librosa.beat.beat_track(y=y_mono, sr=sr)
-                if (
-                    estimated_tempo is not None and estimated_tempo > 0
-                ):
-                    evaluation_result.tempo = float(estimated_tempo)
+                if estimated_tempo is not None:
+                    # Modern librosa returns a 1-element ndarray for tempo
+                    estimated_tempo = float(np.atleast_1d(estimated_tempo)[0])
+                if estimated_tempo is not None and estimated_tempo > 0:
+                    evaluation_result.tempo = estimated_tempo
                     evaluation_result.issues.append("Tempo estimated using librosa.")
                 else:
                     evaluation_result.issues.append(
                         "Tempo estimation failed or returned zero."
                     )
-            except Exception as e:  # pylint: disable=broad-except
+            except (RuntimeError, ValueError, librosa.ParameterError) as e:  # pylint: disable=broad-except
                 evaluation_result.issues.append(f"Error during tempo estimation: {e}")
 
         if not evaluation_result.metadata_key_present:
@@ -355,7 +347,7 @@ class VocalChopEvaluator:
                 evaluation_result.issues.append(
                     "Key estimated using librosa (basic chroma)."
                 )
-            except Exception as e:  # pylint: disable=broad-except
+            except (RuntimeError, ValueError, librosa.ParameterError) as e:  # pylint: disable=broad-except
                 evaluation_result.issues.append(f"Error during key estimation: {e}")
 
         # --- Commented out CFFI-based detailed metadata reading ---

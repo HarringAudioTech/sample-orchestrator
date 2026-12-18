@@ -1,13 +1,15 @@
-import sys
 import logging
+import sys
 from pathlib import Path
 
 # Add src to path
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 
-from sqlmodel import SQLModel, create_engine, Session
-from src.database.models import ProjectModel
+from sqlmodel import Session, SQLModel, create_engine
+
 from src.core.amanuensis_service import AmanuensisService
+from src.database.models import ProjectModel
+
 
 def test_integration():
     """Test the AmanuensisService integration."""

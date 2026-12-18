@@ -8,16 +8,14 @@ thresholds.
 
 import json
 import logging
-from typing import Dict, Any, List, Optional
+from typing import Any
 
-import numpy as np
-import librosa
+from sqlalchemy.exc import SQLAlchemyError
 
 from src.core.processing_stages import AudioProcessingStage
-from src.core.stage_runner import register_stage
 from src.core.sample_quality import SampleQualityAnalyzer, SampleQualityReport
+from src.core.stage_runner import register_stage
 from src.database.models import SampleModel, SampleStatus
-from src.utils.audio_utils import is_test_environment
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +52,7 @@ class QualityControlStage(AudioProcessingStage):
         return "list_of_sample_data"
 
     @property
-    def default_params(self) -> Dict[str, Any]:
+    def default_params(self) -> dict[str, Any]:
         return {
             "min_quality_score": 0.5,
             "reject_below_threshold": True,
@@ -68,10 +66,10 @@ class QualityControlStage(AudioProcessingStage):
 
     def process(
         self,
-        data: List[Dict[str, Any]],
-        params: Optional[Dict[str, Any]] = None,
-        context: Optional[Dict[str, Any]] = None,
-    ) -> List[Dict[str, Any]]:
+        data: list[dict[str, Any]],
+        params: dict[str, Any] | None = None,
+        context: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
         """
         Evaluate quality of each sample and filter/annotate results.
 
@@ -165,22 +163,19 @@ class QualityControlStage(AudioProcessingStage):
         target_sr: int,
     ) -> SampleQualityReport:
         """Load and analyze a single sample file."""
-        if is_test_environment():
-            return analyzer.analyze_file(file_path, target_sr)
-
         try:
             return analyzer.analyze_file(file_path, target_sr)
-        except Exception as e:
+        except (OSError, RuntimeError, ValueError) as e:
             logger.error(f"QC analysis failed for {file_path}: {e}")
             report = SampleQualityReport()
             report.quality_score = 0.0
-            report.issues.append(f"Analysis failed: {str(e)}")
+            report.issues.append(f"Analysis failed: {e!s}")
             return report
 
     def _update_sample_status(
         self,
         db_session,
-        sample_data: Dict[str, Any],
+        sample_data: dict[str, Any],
         status: SampleStatus,
         report: SampleQualityReport,
     ) -> None:
@@ -206,21 +201,18 @@ class QualityControlStage(AudioProcessingStage):
                 existing_meta["quality_report"] = report.to_dict()
                 sample.metadata_json = json.dumps(existing_meta)
 
-                if not is_test_environment():
-                    db_session.commit()
-                else:
-                    db_session.flush()
-        except Exception as e:
+                db_session.flush()
+        except SQLAlchemyError as e:
             logger.error(f"Failed to update sample {sample_id} status: {e}")
             try:
                 db_session.rollback()
-            except Exception:
-                pass
+            except SQLAlchemyError:
+                logger.debug(f"Rollback also failed for sample {sample_id}")
 
     def _update_sample_metadata(
         self,
         db_session,
-        sample_data: Dict[str, Any],
+        sample_data: dict[str, Any],
         report: SampleQualityReport,
     ) -> None:
         """Add quality report to sample metadata in the database."""
@@ -243,16 +235,13 @@ class QualityControlStage(AudioProcessingStage):
                 existing_meta["quality_report"] = report.to_dict()
                 sample.metadata_json = json.dumps(existing_meta)
 
-                if not is_test_environment():
-                    db_session.commit()
-                else:
-                    db_session.flush()
-        except Exception as e:
+                db_session.flush()
+        except SQLAlchemyError as e:
             logger.error(f"Failed to update sample {sample_id} metadata: {e}")
             try:
                 db_session.rollback()
-            except Exception:
-                pass
+            except SQLAlchemyError:
+                logger.debug(f"Rollback also failed for sample {sample_id}")
 
 
 # Register the stage

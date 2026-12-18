@@ -1,13 +1,16 @@
 """
 Defines the NoiseReductionStage for audio processing pipelines.
-This stage serves as a placeholder for a noise reduction algorithm.
+This stage applies a hard amplitude gate to a mono audio buffer: samples
+below the (optionally auto-estimated) threshold are attenuated. It is a basic
+gate, not a full spectral denoiser.
 """
 
 import logging
-import numpy as np  # For potential audio buffer manipulation
-from typing import Any, Dict, Optional
+from typing import Any
 
-from src.core.processing_stages import AudioProcessingStage, DATA_TYPE_AUDIO_BUFFER_MONO
+import numpy as np  # For potential audio buffer manipulation
+
+from src.core.processing_stages import DATA_TYPE_AUDIO_BUFFER_MONO, AudioProcessingStage
 from src.core.stage_runner import register_stage
 
 # Logger for this stage
@@ -36,7 +39,7 @@ class NoiseReductionStage(AudioProcessingStage):
         return DATA_TYPE_AUDIO_BUFFER_MONO
 
     @property
-    def default_params(self) -> Dict[str, Any]:
+    def default_params(self) -> dict[str, Any]:
         return {
             "amount": 1.0,  # 0.0 to 1.0, where 1.0 is full silence for gated regions
             "threshold_db": -60.0,  # Manual threshold if auto fails or if preferred
@@ -48,8 +51,8 @@ class NoiseReductionStage(AudioProcessingStage):
     def process(
         self,
         data: np.ndarray,
-        params: Dict[str, Any],
-        context: Optional[Dict[str, Any]] = None,
+        params: dict[str, Any],
+        context: dict[str, Any] | None = None,
     ) -> np.ndarray:
         """Applies a noise gate to the audio data.
 

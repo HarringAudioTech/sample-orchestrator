@@ -8,9 +8,9 @@ The get_db function is a context manager that yields a SQLModel session.
 import contextlib
 import logging
 import os
-from typing import Generator
+from collections.abc import Generator
 
-from sqlmodel import SQLModel, create_engine, Session
+from sqlmodel import Session, SQLModel, create_engine
 
 # Configure logging
 logger = logging.getLogger(__name__)
@@ -40,14 +40,13 @@ def get_engine():
     return engine
 
 
-@contextlib.contextmanager
 def get_db() -> Generator[Session, None, None]:
-    """
-    Context manager that yields a SQLModel session.
-    
-    This function should be used with a 'with' statement to ensure
-    that the session is properly closed after use.
-    
+    """FastAPI dependency that yields a SQLModel session.
+
+    Commits on success, rolls back on error, always closes the session.
+    For non-request code paths that need a context manager, use
+    :func:`session_scope` instead.
+
     Yields:
         Session: SQLModel session object
     """
@@ -55,10 +54,16 @@ def get_db() -> Generator[Session, None, None]:
         try:
             yield session
             session.commit()
-        except Exception as e:
+        except Exception:
             session.rollback()
-            logger.error(f"Database session error: {e}", exc_info=True)
+            logger.exception("Database session error")
             raise
+
+
+@contextlib.contextmanager
+def session_scope() -> Generator[Session, None, None]:
+    """Context-manager variant of :func:`get_db` for use with 'with'."""
+    yield from get_db()
 
 
 def init_db() -> None:

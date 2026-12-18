@@ -5,21 +5,13 @@ This module defines the complete workflow for processing audio files into
 organized sample packs with proper categorization and metadata.
 """
 
-import os
 import logging
-from typing import Dict, Any, Optional, List
+from typing import Any
 
 from sqlalchemy.orm import Session
 
-from src.database.models import RecordingModel
-from src.core.stages.onset_detection_stage import OnsetDetectionStage
-from src.core.stages.slice_planning_stage import SlicePlanningStage
-from src.core.stages.segment_classification_stage import SegmentClassificationStage
-from src.core.stages.slicing_stage import SlicingStage
-from src.core.stages.loop_detection_stage import LoopDetectionStage
-from src.core.stages.noise_reduction_stage import NoiseReductionStage
-from src.core.stages.quality_control_stage import QualityControlStage
 from src.core.workflows.base import BaseWorkflow, register_workflow
+from src.database.models import RecordingModel
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +35,7 @@ class SamplePackWorkflow(BaseWorkflow):
         return "Complete pipeline: noise reduction -> onset detection -> classification -> slicing."
 
     @property
-    def stages_definition(self) -> List[Dict[str, Any]]:
+    def stages_definition(self) -> list[dict[str, Any]]:
         """Defines the stages and their parameters for this workflow."""
         return [
             {
@@ -76,8 +68,8 @@ class SamplePackWorkflow(BaseWorkflow):
         self,
         initial_data: str,
         initial_data_type: str,
-        context: Optional[Dict[str, Any]] = None,
-    ) -> Dict[str, Any]:
+        context: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         """
         Runs the full sample pack workflow.
         
@@ -89,7 +81,7 @@ class SamplePackWorkflow(BaseWorkflow):
         recording = self.db_session.query(RecordingModel).filter(RecordingModel.id == context.get("recording_id")).first()
         if not recording:
             logger.error(f"Recording ID {context.get('recording_id')} not found")
-            raise ValueError(f"Recording not found")
+            raise ValueError("Recording not found")
 
         logger.info(f"Starting Sample Pack Workflow for recording: {recording.name}")
         
@@ -113,5 +105,5 @@ def create_sample_pack_workflow(db_session: Session) -> SamplePackWorkflow:
 # Register the workflow
 try:
     register_workflow(SamplePackWorkflow)
-except Exception as e:
+except (TypeError, ValueError, RuntimeError) as e:
     logger.error(f"Failed to register SamplePackWorkflow: {e}")

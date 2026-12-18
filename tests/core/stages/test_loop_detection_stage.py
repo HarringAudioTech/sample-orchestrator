@@ -1,17 +1,19 @@
 """Tests for LoopDetectionStage."""
 
+import os
+from unittest.mock import patch
+
 import numpy as np
 import pytest
 import soundfile as sf
-from unittest.mock import MagicMock, patch
 
-from src.core.stages.loop_detection_stage import LoopDetectionStage
 from src.core.loop_evaluator import (
     LoopCandidate,
     LoopDetectionResult,
     LoopHeuristicScores,
     ScoredLoopCandidate,
 )
+from src.core.stages.loop_detection_stage import LoopDetectionStage
 
 SR = 22050
 
@@ -170,3 +172,24 @@ class TestWithMockedEvaluator:
         assert result[0]["metadata"]["confidence"] == pytest.approx(0.82)
         assert result[0]["metadata"]["rank"] == 1
         assert result[0]["metadata"]["loop_scores"]["beat_alignment"] == 0.9
+
+
+class TestRealFixtures:
+    """Loop detection stage against a real drum loop recording."""
+
+    FIXTURES = os.path.join(os.path.dirname(__file__), "..", "..", "..", "fixtures")
+    DRUM_LOOP = os.path.join(
+        FIXTURES, "drum_loops", "WA_GP_Percussion_15_Wet_115BPM.wav"
+    )
+
+    def test_process_real_drum_loop(self, stage):
+        context = {}
+        result = stage.process(self.DRUM_LOOP, context=context)
+        assert isinstance(result, list)
+        assert len(result) > 0
+        for item in result:
+            assert item["type"] == "loop"
+            assert item["end_time"] > item["start_time"]
+            assert item["metadata"]["source"] == "loop_detection"
+        assert isinstance(context["loop_detection_result"], LoopDetectionResult)
+        assert context["loop_detection_result"].detected_bpm > 0

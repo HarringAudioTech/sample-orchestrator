@@ -4,11 +4,11 @@ This stage is responsible for detecting onsets/transients in audio files.
 """
 
 import logging
-from typing import Dict, Any, List, Optional
 from pathlib import Path
-import numpy as np
+from typing import Any
 
 import librosa
+import numpy as np
 
 from src.core.processing_stages import AudioProcessingStage
 from src.core.stage_runner import register_stage
@@ -40,7 +40,7 @@ class OnsetDetectionStage(AudioProcessingStage):
         return "onset_times"  # List of onset times in seconds
     
     @property
-    def default_params(self) -> Dict[str, Any]:
+    def default_params(self) -> dict[str, Any]:
         """
         Returns default parameters for librosa's onset_detect function.
         These can be overridden when calling process().
@@ -106,9 +106,9 @@ class OnsetDetectionStage(AudioProcessingStage):
     def process(
         self, 
         data: str, 
-        params: Optional[Dict[str, Any]] = None, 
-        context: Optional[Dict[str, Any]] = None
-    ) -> List[float]:
+        params: dict[str, Any] | None = None, 
+        context: dict[str, Any] | None = None
+    ) -> list[float]:
         """
         Detect onsets in the given audio file.
         
@@ -179,10 +179,16 @@ class OnsetDetectionStage(AudioProcessingStage):
                 **detection_params
             )
             
-            # librosa.onset_detect returns frames if units is not specified or set to None
-            # We want samples for snapping
-            if detection_params.get("units") != "samples":
-                onset_samples = librosa.frames_to_samples(onset_samples, hop_length=hop_length)
+            # Normalize the detected positions to sample indices for snapping,
+            # honouring the units onset_detect was asked to return.
+            units = detection_params.get("units", "frames")
+            if units == "frames":
+                onset_samples = librosa.frames_to_samples(
+                    onset_samples, hop_length=hop_length
+                )
+            elif units == "time":
+                onset_samples = np.asarray(onset_samples) * sr
+            # "samples" and anything else are already sample indices
             
             # Snap to zero crossing if requested
             if snap_to_zero_crossing:
@@ -194,12 +200,12 @@ class OnsetDetectionStage(AudioProcessingStage):
             # Ensure we return a list of floats, not numpy types
             return [float(t) for t in onset_times]
             
-        except FileNotFoundError as e:
+        except FileNotFoundError:
             logger.error(f"Audio file not found: {data}")
             raise
-        except Exception as e:
-            logger.error(f"Error detecting onsets: {str(e)}")
-            raise RuntimeError(f"Onset detection failed: {str(e)}")
+        except (OSError, RuntimeError, ValueError, librosa.ParameterError) as e:
+            logger.error(f"Error detecting onsets: {e!s}")
+            raise RuntimeError(f"Onset detection failed: {e!s}")
 
 
 # Register the stage when this module is imported

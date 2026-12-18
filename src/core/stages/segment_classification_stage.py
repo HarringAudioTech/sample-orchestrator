@@ -4,17 +4,18 @@ This stage classifies audio segments into different types (one-shots, loops, etc
 based on their characteristics and project requirements.
 """
 
-import logging
 import json
-from typing import Dict, Any, List, Optional, Tuple
-import numpy as np
+import logging
+from typing import Any
+
 import librosa
+import numpy as np
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from src.core.processing_stages import AudioProcessingStage
 from src.core.stage_runner import register_stage
 from src.database.models import SampleModel
-from src.utils.audio_utils import is_test_environment
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +46,7 @@ class SegmentClassificationStage(AudioProcessingStage):
         return "audio_segments"
 
     @property
-    def default_params(self) -> Dict[str, Any]:
+    def default_params(self) -> dict[str, Any]:
         return {
             "project_type": "sample_pack",
             "classification_rules": {
@@ -65,7 +66,7 @@ class SegmentClassificationStage(AudioProcessingStage):
 
     def _analyze_spectral_features(
         self, y: np.ndarray, sr: int
-    ) -> Dict[str, float]:
+    ) -> dict[str, float]:
         """Compute spectral and temporal features for classification."""
         if len(y) == 0:
             return {"centroid": 0.0, "flatness": 0.0, "rms": 0.0, "peak": 0.0}
@@ -84,12 +85,12 @@ class SegmentClassificationStage(AudioProcessingStage):
 
     def _classify_segment(
         self,
-        segment: Dict[str, Any],
-        params: Dict[str, Any],
+        segment: dict[str, Any],
+        params: dict[str, Any],
         project_type: str,
-        audio_data: Optional[np.ndarray] = None,
-        sr: Optional[int] = None,
-    ) -> Dict[str, Any]:
+        audio_data: np.ndarray | None = None,
+        sr: int | None = None,
+    ) -> dict[str, Any]:
         """Classify a segment based on duration and optional spectral features."""
         rules = params.get("classification_rules", {})
         duration = segment.get("end_time", 0) - segment.get("start_time", 0)
@@ -97,28 +98,38 @@ class SegmentClassificationStage(AudioProcessingStage):
         if "metadata" not in segment:
             segment["metadata"] = {}
 
-        # 1. Basic Duration-based classification
-        max_one_shot = rules.get("max_one_shot_duration", 2.0)
-        min_loop = rules.get("min_loop_duration", 0.5)
-        max_loop = rules.get("max_loop_duration", 32.0)
-        ambient_min = rules.get("ambient_min_duration", 5.0)
-
-        if duration >= ambient_min:
-            segment["type"] = "ambient"
-            segment["metadata"]["classification_confidence"] = 0.85
-            segment["metadata"]["classification_reason"] = "Long duration suggests ambient"
-        elif duration <= max_one_shot:
-            segment["type"] = "one_shot"
-            segment["metadata"]["classification_confidence"] = 0.9
-            segment["metadata"]["classification_reason"] = "Short duration"
-        elif min_loop <= duration <= max_loop:
-            segment["type"] = "loop"
-            segment["metadata"]["classification_confidence"] = 0.8
-            segment["metadata"]["classification_reason"] = "Duration suggests loop"
+        # Segments already typed by a dedicated detector (e.g. heuristic loop
+        # detection) keep their type — duration heuristics must not override it.
+        if segment["metadata"].get("source") == "loop_detection" and segment.get("type") == "loop":
+            segment["metadata"]["classification_confidence"] = segment["metadata"].get(
+                "confidence", 0.8
+            )
+            segment["metadata"]["classification_reason"] = (
+                "Pre-classified by loop detection"
+            )
         else:
-            segment["type"] = "unknown"
-            segment["metadata"]["classification_confidence"] = 0.5
-            segment["metadata"]["classification_reason"] = "No specific classification matched"
+            # 1. Basic Duration-based classification
+            max_one_shot = rules.get("max_one_shot_duration", 2.0)
+            min_loop = rules.get("min_loop_duration", 0.5)
+            max_loop = rules.get("max_loop_duration", 32.0)
+            ambient_min = rules.get("ambient_min_duration", 5.0)
+
+            if duration >= ambient_min:
+                segment["type"] = "ambient"
+                segment["metadata"]["classification_confidence"] = 0.85
+                segment["metadata"]["classification_reason"] = "Long duration suggests ambient"
+            elif duration <= max_one_shot:
+                segment["type"] = "one_shot"
+                segment["metadata"]["classification_confidence"] = 0.9
+                segment["metadata"]["classification_reason"] = "Short duration"
+            elif min_loop <= duration <= max_loop:
+                segment["type"] = "loop"
+                segment["metadata"]["classification_confidence"] = 0.8
+                segment["metadata"]["classification_reason"] = "Duration suggests loop"
+            else:
+                segment["type"] = "unknown"
+                segment["metadata"]["classification_confidence"] = 0.5
+                segment["metadata"]["classification_reason"] = "No specific classification matched"
 
         # 2. Spectral enhancement for drum types
         if params.get("enable_spectral_analysis", True) and audio_data is not None and sr is not None:
@@ -189,10 +200,10 @@ class SegmentClassificationStage(AudioProcessingStage):
 
     def process(
         self,
-        segments: List[Dict[str, Any]],
-        params: Optional[Dict[str, Any]] = None,
-        context: Optional[Dict[str, Any]] = None,
-    ) -> List[Dict[str, Any]]:
+        segments: list[dict[str, Any]],
+        params: dict[str, Any] | None = None,
+        context: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
         """
         Classify audio segments into different types.
 
@@ -224,14 +235,15 @@ class SegmentClassificationStage(AudioProcessingStage):
             if context and "audio_data" in context and "sample_rate" in context:
                 audio_data = context["audio_data"]
                 sr = context["sample_rate"]
-            elif context and "file_path" in context:
+            elif context and ("file_path" in context or "audio_file" in context):
+                audio_path = context.get("file_path") or context.get("audio_file")
                 try:
-                    audio_data, sr = librosa.load(context["file_path"], sr=None, mono=True)
-                except Exception as e:
+                    audio_data, sr = librosa.load(audio_path, sr=None, mono=True)
+                except (OSError, RuntimeError, ValueError) as e:
                     logger.warning(f"Failed to load audio for spectral analysis: {e}")
 
         classified_segments = []
-        db_session: Optional[Session] = context.get("db_session") if context else None
+        db_session: Session | None = context.get("db_session") if context else None
 
         for segment in segments:
             classified = self._classify_segment(
@@ -251,20 +263,16 @@ class SegmentClassificationStage(AudioProcessingStage):
                         sample.metadata_json = json.dumps(existing_meta)
                         db_session.add(sample)
                         logger.info(f"Updated sample {sample_id} with classification: {classified['type']}")
-                except Exception as e:
+                except SQLAlchemyError as e:
                     logger.error(f"Failed to update sample {sample_id} in database: {e}")
 
             classified_segments.append(classified)
 
         if db_session:
             try:
-                if not is_test_environment():
-                    db_session.commit()
-                    logger.info("Committed classification updates to database.")
-                else:
-                    db_session.flush()
-                    logger.info("Flushed classification updates to database (test mode).")
-            except Exception as e:
+                db_session.flush()
+                logger.info("Flushed classification updates to database.")
+            except SQLAlchemyError as e:
                 db_session.rollback()
                 logger.error(f"Failed to commit classification updates: {e}")
 

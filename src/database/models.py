@@ -10,11 +10,12 @@ from __future__ import annotations
 import datetime
 import enum
 import json
-from typing import Dict, Any, Optional, List, Union
+from typing import Any, Dict, List, Optional
 
-from sqlmodel import SQLModel, Field, Relationship, create_engine, Session, select
-from sqlalchemy import Column, Text, DateTime, func, Integer, String
+from sqlalchemy import Column, DateTime, String, Text, func
 from sqlalchemy.orm import relationship
+from sqlmodel import Field, Relationship, SQLModel
+
 
 class ProjectType(str, enum.Enum):
     """Enum for project types."""

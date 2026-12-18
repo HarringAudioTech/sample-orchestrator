@@ -2,11 +2,11 @@
 Integration tests for data-related UI routes.
 Migrated to FastAPI and SQLModel with correct URL prefixes.
 """
-import pytest
-from sqlmodel import Session
 from fastapi.testclient import TestClient
+from sqlmodel import Session
 
-from src.database.models import ProjectModel, RecordingModel, SampleModel, ProjectType
+from src.database.models import ProjectModel, ProjectType, RecordingModel, SampleModel
+
 
 def test_view_recording_not_found(client: TestClient):
     """Test the view recording page returns 404 when recording ID doesn't exist."""

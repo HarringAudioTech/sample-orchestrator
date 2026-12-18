@@ -1,8 +1,8 @@
 """Tests for the IntelligentSlicingStage."""
 
-import pytest
-import numpy as np
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from src.core.stages.intelligent_slicing_stage import IntelligentSlicingStage
 from src.database.models import RecordingModel

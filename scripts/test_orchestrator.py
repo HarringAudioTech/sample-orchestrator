@@ -1,14 +1,16 @@
-import sys
 import logging
+import sys
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 # Add src to path
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 
-from sqlmodel import SQLModel, create_engine, Session
-from src.database.models import ProjectModel
+from sqlmodel import Session, SQLModel, create_engine
+
 from src.core.loop_orchestrator import LoopOrchestrator
+from src.database.models import ProjectModel
+
 
 def test_orchestration():
     """Test the LoopOrchestrator integration."""

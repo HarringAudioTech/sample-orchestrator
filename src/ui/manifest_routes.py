@@ -3,26 +3,24 @@
 import json
 import logging
 import os
-from datetime import datetime
-from typing import Optional, List, Dict, Any
+from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Form, Request, status
-from fastapi.responses import HTMLResponse, RedirectResponse, FileResponse
+from fastapi import APIRouter, Depends, Form, HTTPException, Request, status
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from sqlmodel import Session, select
 
-from src.database.utils import get_db
-from src.database.models import (
-    ProjectModel, 
-    ConstructionKitProjectModel, 
-    ManifestModel, 
-    ManifestRuleModel,
-    LoopRenderingConfigModel,
-    ProjectType
-)
-from src.core.manifest_evaluator import ManifestEvaluator
-from src.core.loop_orchestrator import LoopOrchestrator
 from src.core.construction_kit_exporter import ConstructionKitExporter
+from src.core.loop_orchestrator import LoopOrchestrator
+from src.core.manifest_evaluator import ManifestEvaluator
+from src.database.models import (
+    LoopRenderingConfigModel,
+    ManifestModel,
+    ManifestRuleModel,
+    ProjectModel,
+    ProjectType,
+)
+from src.database.utils import get_db
 
 logger = logging.getLogger(__name__)
 templates = Jinja2Templates(directory="src/templates")
@@ -58,7 +56,7 @@ async def manifest_builder(project_id: int, request: Request, db: Session = Depe
     return templates.TemplateResponse(
         request=request,
         name="ui/manifest_builder.html",
-        context={"project": project, "manifest": manifest, "now": datetime.utcnow()}
+        context={"project": project, "manifest": manifest, "now": datetime.now(UTC)}
     )
 
 @manifest_router.post("/builder")
@@ -104,8 +102,8 @@ async def manifest_builder_submit(
         db.commit()
     except Exception as e:
         db.rollback()
-        logger.error(f"Error saving manifest rules: {e}", exc_info=True)
-        raise HTTPException(status_code=400, detail=f"Error saving manifest: {str(e)}")
+        logger.exception("Error saving manifest rules")
+        raise HTTPException(status_code=400, detail=f"Error saving manifest: {e!s}")
 
     return RedirectResponse(
         url=f"/projects/{project_id}/manifest/builder", 
@@ -131,7 +129,7 @@ async def manifest_status(project_id: int, request: Request, db: Session = Depen
             "project": project,
             "results": results,
             "render_configs": render_configs,
-            "now": datetime.utcnow()
+            "now": datetime.now(UTC)
         }
     )
 
@@ -150,8 +148,10 @@ async def fulfill_rule(
             rule_id=rule_id,
             render_config_id=render_config_id
         )
-    except Exception as e:
-        logger.error(f"Error fulfilling manifest rule: {e}", exc_info=True)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except (OSError, RuntimeError) as e:
+        logger.exception("Error fulfilling manifest rule")
         raise HTTPException(status_code=500, detail=str(e))
 
     return RedirectResponse(
@@ -174,6 +174,8 @@ async def export_kit(project_id: int, db: Session = Depends(get_db)):
         exporter = ConstructionKitExporter(db)
         zip_path = exporter.export_kit(project_id, output_path)
         return FileResponse(zip_path, filename=os.path.basename(zip_path))
-    except Exception as e:
-        logger.error(f"Error exporting kit: {e}", exc_info=True)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except (OSError, RuntimeError) as e:
+        logger.exception("Error exporting kit")
         raise HTTPException(status_code=500, detail=str(e))

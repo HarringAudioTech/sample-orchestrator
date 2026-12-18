@@ -5,14 +5,14 @@ This script tests the project creation and listing functionality with the new pr
 """
 
 import json
+from typing import Any
+
 import requests
-import sys
-from typing import Dict, Any, Optional
 
 # Base URL of the API
 BASE_URL = "http://localhost:5000"  # Update if your API runs on a different port
 
-def create_project(project_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+def create_project(project_data: dict[str, Any]) -> dict[str, Any] | None:
     """Helper function to create a new project."""
     url = f"{BASE_URL}/projects"
     headers = {"Content-Type": "application/json"}
@@ -27,7 +27,7 @@ def create_project(project_data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
             print(f"Response: {e.response.text}")
         return None
 
-def list_projects(project_type: Optional[str] = None) -> Optional[Dict[str, Any]]:
+def list_projects(project_type: str | None = None) -> dict[str, Any] | None:
     """Helper function to list projects, optionally filtered by type."""
     url = f"{BASE_URL}/projects"
     params = {}

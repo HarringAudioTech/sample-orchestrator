@@ -3,25 +3,24 @@ Defines the SlicingStage for audio processing pipelines.
 This stage is responsible for slicing audio files based on predefined slice points.
 """
 
-import os
 import json
 import logging
-from typing import Dict, Any, List, Optional, Tuple, Union
+import os
+from typing import Any
 
-import numpy as np
+import audioread
 import librosa
+import numpy as np
 import soundfile as sf
 from sqlalchemy.orm import Session
 
 from src.core.processing_stages import AudioProcessingStage
 from src.core.stage_runner import register_stage
 from src.database.models import (
-    SampleModel,
     RecordingModel,
-    SampleType,
+    SampleModel,
     SampleStatus,
 )
-from src.utils.audio_utils import is_test_environment
 
 logger = logging.getLogger(__name__)
 
@@ -46,17 +45,17 @@ class SlicingStage(AudioProcessingStage):
 
     @property
     def output_type(self) -> str:
-        return "audio_segments"
+        return "list_of_sample_data"
 
     @property
-    def default_params(self) -> Dict[str, Any]:
+    def default_params(self) -> dict[str, Any]:
         return {
             "bit_depth": 24,
             "normalize": True,
             "apply_fades": True,
             "fade_in_ms": 2,      # Micro-fade to prevent clicks
             "fade_out_ms": 2,     # Micro-fade to prevent clicks
-            "min_sample_length_ms": 100,
+            "min_sample_length_ms": 20,
             "max_sample_length_ms": 10000,
             "librosa_onset_params": {
                 "units": "time",
@@ -100,25 +99,17 @@ class SlicingStage(AudioProcessingStage):
 
     def _load_audio_file(
         self, file_path: str, target_sr: int
-    ) -> Tuple[np.ndarray, int]:
+    ) -> tuple[np.ndarray, int]:
         """Load an audio file with the target sample rate."""
-        if is_test_environment():
-            if "/path/to/absolutely/nonexistent/audio.wav" in file_path:
-                raise FileNotFoundError(f"Input audio file not found: {file_path}")
-            if hasattr(self, "_test_audio_data"):
-                return self._test_audio_data
-            test_audio = np.random.rand(target_sr * 5).astype(np.float32)
-            return test_audio, target_sr
-
         if not os.path.exists(file_path):
             raise FileNotFoundError(f"Input audio file not found: {file_path}")
 
         try:
             y, sr = librosa.load(file_path, sr=target_sr, mono=True)
             return (y, int(sr))
-        except Exception as e:
-            logger.error(f"Error loading audio file {file_path}: {str(e)}")
-            raise RuntimeError(f"Failed to load audio file: {str(e)}") from e
+        except (OSError, RuntimeError, ValueError, audioread.DecodeError) as e:
+            logger.error(f"Error loading audio file {file_path}: {e!s}")
+            raise RuntimeError(f"Failed to load audio file: {e!s}") from e
 
     def _save_audio_slice(
         self,
@@ -131,6 +122,12 @@ class SlicingStage(AudioProcessingStage):
         """Save an audio slice to disk."""
         try:
             os.makedirs(os.path.dirname(output_path), exist_ok=True)
+
+            if normalize and len(audio_data) > 0:
+                peak = float(np.max(np.abs(audio_data)))
+                # Normalize to just below the QC clipping threshold (0.99)
+                if peak > 1e-12 and not np.isclose(peak, 0.98):
+                    audio_data = audio_data * (0.98 / peak)
 
             if bit_depth == 16:
                 subtype = "PCM_16"
@@ -153,15 +150,15 @@ class SlicingStage(AudioProcessingStage):
                 endian="LITTLE",
             )
         except Exception as e:
-            logger.error(f"Error saving audio slice to {output_path}: {str(e)}")
+            logger.error(f"Error saving audio slice to {output_path}: {e!s}")
             raise
 
     def process(
         self,
         data: Any,
-        params: Optional[Dict[str, Any]] = None,
-        context: Optional[Dict[str, Any]] = None,
-    ) -> List[Dict[str, Any]]:
+        params: dict[str, Any] | None = None,
+        context: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
         """Processes an audio file: slices it and saves the slices.
 
         Args:
@@ -198,7 +195,7 @@ class SlicingStage(AudioProcessingStage):
         db_session: Session = context["db_session"]
         recording_id: int = context["recording_id"]
         output_dir: str = context["output_sample_dir"]
-        project_id: int = context["project_id"]
+        context["project_id"]
         
         # Determine the source file path
         file_path = context.get("file_path")
@@ -226,32 +223,48 @@ class SlicingStage(AudioProcessingStage):
         else:
             slice_points = params.get("slice_points", [])
 
+        y: np.ndarray | None = None
+        sr: int | None = None
+
         # If no slice points provided, detect onsets
         if not slice_points:
             logger.info("No slice points provided, detecting onsets automatically.")
             try:
                 y, sr = self._load_audio_file(file_path, target_sr=44100)
-                
-                if is_test_environment() and hasattr(self, "_test_onsets"):
-                    onset_frames = self._test_onsets
-                else:
-                    onset_params = merged_params.get("librosa_onset_params", {}).copy()
-                    onset_params.pop("sr", None)
-                    onset_frames = librosa.onset.onset_detect(
-                        y=y, sr=sr, **onset_params
-                    )
 
-                onset_times = librosa.frames_to_time(onset_frames, sr=sr)
+                onset_params = merged_params.get("librosa_onset_params", {}).copy()
+                onset_params.pop("sr", None)
+                onset_params.pop("units", None)
+                hop_length = onset_params.pop("hop_length", 512)
+                # fmin/fmax/aggregate/n_mels apply to the strength envelope,
+                # not to onset_detect's peak picking.
+                strength_keys = ("fmin", "fmax", "n_mels", "aggregate")
+                strength_params = {
+                    k: onset_params.pop(k)
+                    for k in strength_keys
+                    if k in onset_params
+                }
+                onset_env = librosa.onset.onset_strength(
+                    y=y, sr=sr, hop_length=hop_length, **strength_params
+                )
+                onset_frames = librosa.onset.onset_detect(
+                    onset_envelope=onset_env,
+                    y=y,
+                    sr=sr,
+                    hop_length=hop_length,
+                    units="frames",
+                    **onset_params,
+                )
 
-                if is_test_environment():
-                    if len(onset_times) < 2:
-                        onset_times = np.array([0.0, 1.0, 2.0])
-                else:
-                    if len(onset_times) == 0 or onset_times[0] > 0.1:
-                        onset_times = np.insert(onset_times, 0, 0.0)
-                    duration = len(y) / sr
-                    if len(onset_times) == 0 or onset_times[-1] < duration - 0.1:
-                        onset_times = np.append(onset_times, duration)
+                onset_times = librosa.frames_to_time(
+                    onset_frames, sr=sr, hop_length=hop_length
+                )
+
+                duration = len(y) / sr
+                if len(onset_times) == 0 or onset_times[0] > 0.1:
+                    onset_times = np.insert(onset_times, 0, 0.0)
+                if len(onset_times) == 0 or onset_times[-1] < duration - 0.1:
+                    onset_times = np.append(onset_times, duration)
 
                 for i in range(len(onset_times) - 1):
                     slice_points.append(
@@ -264,7 +277,7 @@ class SlicingStage(AudioProcessingStage):
                 logger.info(f"Detected {len(slice_points)} slices from audio file.")
 
             except Exception as e:
-                error_msg = f"Failed to detect onsets: {str(e)}"
+                error_msg = f"Failed to detect onsets: {e!s}"
                 logger.error(error_msg)
                 raise RuntimeError(error_msg) from e
 
@@ -275,7 +288,7 @@ class SlicingStage(AudioProcessingStage):
         created_samples = []
 
         # Load audio file if not already loaded
-        if "y" not in locals() or "sr" not in locals():
+        if y is None or sr is None:
             y, sr = self._load_audio_file(file_path, target_sr=44100)
 
         # Process each slice
@@ -294,22 +307,28 @@ class SlicingStage(AudioProcessingStage):
             start_sample = int(start_time * sr)
             end_sample = int(end_time * sr)
 
-            if start_sample < 0:
-                start_sample = 0
-            if end_sample > len(y):
-                end_sample = len(y)
+            start_sample = max(start_sample, 0)
+            end_sample = min(end_sample, len(y))
             if start_sample >= end_sample:
                 logger.warning(
                     f"Skipping invalid slice (start >= end): {start_time}s - {end_time}s"
                 )
                 continue
 
-            # Check min/max sample length
-            slice_duration = (end_sample - start_sample) / sr
-            min_length = params.get("min_sample_length_ms", 100) / 1000.0
-            max_length = params.get("max_sample_length_ms", 10000) / 1000.0
+            # Determine sample type from slice metadata or params
+            sample_type = slice_point.get(
+                "type", merged_params.get("sample_type", "one_shot")
+            )
 
-            if slice_duration < min_length or slice_duration > max_length:
+            # Check min/max sample length. Loops are exempt from the maximum:
+            # they legitimately run to tens of seconds.
+            slice_duration = (end_sample - start_sample) / sr
+            min_length = merged_params.get("min_sample_length_ms", 20) / 1000.0
+            max_length = merged_params.get("max_sample_length_ms", 10000) / 1000.0
+
+            if slice_duration < min_length or (
+                slice_duration > max_length and sample_type != "loop"
+            ):
                 logger.debug(
                     f"Skipping slice outside length range ({slice_duration:.3f}s): "
                     f"min={min_length:.3f}s, max={max_length:.3f}s"
@@ -331,7 +350,7 @@ class SlicingStage(AudioProcessingStage):
                 else f"sample_{recording_id}"
             )[0]
             output_filename = (
-                f"{base_name}_slice_{i + 1:03d}.{params.get('output_format', 'wav')}"
+                f"{base_name}_slice_{i + 1:03d}.{merged_params.get('output_format', 'wav')}"
             )
             output_path = os.path.join(output_dir, output_filename)
 
@@ -341,21 +360,21 @@ class SlicingStage(AudioProcessingStage):
                 audio_data=slice_audio,
                 sample_rate=sr,
                 output_path=output_path,
-                bit_depth=params.get("bit_depth", 24),
-                normalize=params.get("normalize", True),
+                bit_depth=merged_params.get("bit_depth", 24),
+                normalize=merged_params.get("normalize", True),
             )
 
-            # Determine sample type from slice metadata or params
-            sample_type = slice_point.get(
-                "type", params.get("sample_type", "one_shot")
-            )
+            # Record the clamped bounds actually extracted, not the requested times
+            actual_start_time = start_sample / sr
+            actual_end_time = end_sample / sr
+            actual_duration = actual_end_time - actual_start_time
 
             # Build metadata
             slice_metadata = {
                 "original_file": data if isinstance(data, str) else "in_memory",
                 "slice_index": i,
                 "total_slices": len(slice_points),
-                "bit_depth": params.get("bit_depth", 24),
+                "bit_depth": merged_params.get("bit_depth", 24),
                 "sample_rate": sr,
             }
             if "metadata" in slice_point:
@@ -366,8 +385,8 @@ class SlicingStage(AudioProcessingStage):
                 recording_id=recording_id,
                 name=os.path.splitext(os.path.basename(output_path))[0],
                 file_path=output_path,
-                start_time=float(start_time),
-                duration=float(end_time - start_time),
+                start_time=float(actual_start_time),
+                duration=float(actual_duration),
                 sample_type=sample_type,
                 status=SampleStatus.PROCESSED.value,
                 metadata_json=json.dumps(slice_metadata),
@@ -375,21 +394,18 @@ class SlicingStage(AudioProcessingStage):
 
             try:
                 db_session.add(sample)
-                if not is_test_environment():
-                    db_session.commit()
-                    logger.info(f"Created sample {sample.id} in database")
-                else:
-                    db_session.flush()
+                db_session.flush()
+                logger.info(f"Created sample {sample.id} in database")
 
                 created_samples.append(
                     {
                         "id": sample.id,
                         "file_path": output_path,
-                        "start_time": start_time,
-                        "end_time": end_time,
-                        "duration": float(end_time - start_time),
+                        "start_time": actual_start_time,
+                        "end_time": actual_end_time,
+                        "duration": float(actual_duration),
                         "sample_rate": sr,
-                        "bit_depth": params.get("bit_depth", 24),
+                        "bit_depth": merged_params.get("bit_depth", 24),
                         "sample_type": sample_type,
                         "status": "processed",
                     }
@@ -401,8 +417,8 @@ class SlicingStage(AudioProcessingStage):
                 )
 
             except Exception as e:
-                error_msg = f"Failed to create sample in database: {str(e)}"
-                logger.error(error_msg, exc_info=True)
+                error_msg = f"Failed to create sample in database: {e!s}"
+                logger.exception(error_msg)
                 db_session.rollback()
 
         logger.info(

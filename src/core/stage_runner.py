@@ -6,7 +6,10 @@ enabling flexible workflow definitions.
 """
 
 import logging
-from typing import Dict, Any, List, Optional, Type
+import os
+from typing import Any
+
+import numpy as np
 
 # pylint: disable=no-member
 
@@ -21,13 +24,13 @@ DATA_TYPE_METADATA = "metadata"
 DATA_TYPE_LIST_OF_SAMPLE_DATA = "list_of_sample_data"
 
 # Registry for available stages
-STAGE_REGISTRY: Dict[str, Type] = {}
+STAGE_REGISTRY: dict[str, type] = {}
 
-def register_stage(stage_class: Type) -> Type:
+def register_stage(stage_class: type) -> type:
     """Registers a stage class in the registry."""
     try:
         # Try to get name from the class attribute or a property on an instance
-        if hasattr(stage_class, "name") and not isinstance(getattr(stage_class, "name"), property):
+        if hasattr(stage_class, "name") and not isinstance(stage_class.name, property):
             stage_name = stage_class.name
         else:
             # Create a dummy instance to get the name
@@ -36,7 +39,7 @@ def register_stage(stage_class: Type) -> Type:
             
         STAGE_REGISTRY[stage_name] = stage_class
         logger.info(f"Successfully registered stage: '{stage_name}' from class '{stage_class.__name__}'.")
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - registry must not crash on a bad stage class
         logger.error(f"Failed to register stage class '{stage_class.__name__}': {e}")
     
     return stage_class
@@ -64,7 +67,7 @@ class BaseStage:
         """The type of data this stage produces as output."""
         raise NotImplementedError
         
-    def process(self, data: Any, params: Dict[str, Any], context: Dict[str, Any]) -> Any:
+    def process(self, data: Any, params: dict[str, Any], context: dict[str, Any]) -> Any:
         """
         Executes the processing logic for this stage.
         
@@ -75,12 +78,55 @@ class BaseStage:
         """
         raise NotImplementedError
 
+def _convert_data_for_stage(
+    data: Any,
+    from_type: str,
+    to_type: str,
+    context: dict[str, Any],
+) -> Any:
+    """Convert data between compatible stage data types.
+
+    Supports:
+    - file_path -> audio_buffer_mono: loads the file as mono at
+      context['sample_rate'] (default 44100) and records the rate used.
+    - audio_buffer_mono -> file_path: writes the buffer to a temporary WAV
+      at context['sample_rate'] (default 44100).
+
+    Raises TypeError for unsupported conversions.
+    """
+    if from_type == DATA_TYPE_FILE_PATH and to_type == DATA_TYPE_AUDIO_BUFFER_MONO:
+        import librosa
+        target_sr = context.get("sample_rate", 44100)
+        y, sr = librosa.load(data, sr=target_sr, mono=True)
+        context["sample_rate"] = sr
+        return y
+
+    if (
+        from_type == DATA_TYPE_AUDIO_BUFFER_MONO
+        and to_type == DATA_TYPE_FILE_PATH
+        and isinstance(data, np.ndarray)
+    ):
+        import tempfile
+
+        import soundfile as sf
+        sr = context.get("sample_rate", 44100)
+        fd, temp_path = tempfile.mkstemp(suffix=".wav", prefix="stage_chain_")
+        os.close(fd)
+        sf.write(temp_path, data, sr)
+        logger.debug(f"Converted audio buffer to temporary file: {temp_path}")
+        return temp_path
+
+    raise TypeError(
+        f"Cannot convert stage data from '{from_type}' to '{to_type}'"
+    )
+
+
 def execute_stage_chain(
     initial_data: Any,
     initial_data_type: str,
-    chain_definition: List[Dict[str, Any]],
-    context: Optional[Dict[str, Any]] = None
-) -> Dict[str, Any]:
+    chain_definition: list[dict[str, Any]],
+    context: dict[str, Any] | None = None
+) -> dict[str, Any]:
     """
     Executes a chain of stages sequentially.
     
@@ -109,10 +155,19 @@ def execute_stage_chain(
         stage_class = STAGE_REGISTRY[stage_name]
         stage_instance = stage_class()
         
-        # Validate input type
+        # Validate input type, attempting an implicit conversion first
         if current_type != stage_instance.input_type:
-            logger.error(f"Type mismatch for stage '{stage_name}': expected {stage_instance.input_type}, got {current_type}")
-            raise TypeError(f"Input type mismatch for {stage_name}")
+            try:
+                current_data = _convert_data_for_stage(
+                    current_data, current_type, stage_instance.input_type, context
+                )
+                current_type = stage_instance.input_type
+            except TypeError:
+                logger.error(
+                    f"Type mismatch for stage '{stage_name}': "
+                    f"expected {stage_instance.input_type}, got {current_type}"
+                )
+                raise TypeError(f"Input type mismatch for {stage_name}")
             
         logger.info(f"Executing stage: '{stage_name}'")
         
@@ -126,7 +181,7 @@ def execute_stage_chain(
                 "status": "success"
             })
         except Exception as e:
-            logger.error(f"Error in stage '{stage_name}': {e}", exc_info=True)
+            logger.exception(f"Error in stage '{stage_name}'")
             execution_results.append({
                 "stage": stage_name,
                 "status": "error",

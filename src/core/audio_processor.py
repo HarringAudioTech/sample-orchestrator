@@ -2,27 +2,26 @@
 Core audio processing utilities.
 """
 import os
-from typing import Tuple, Optional # Added Optional
 
-import numpy as np # type: ignore # pylint: disable=import-error
-import soundfile # type: ignore # For dummy file creation in main, pylint: disable=import-error
+import numpy as np  # type: ignore # pylint: disable=import-error
+import soundfile  # type: ignore # For dummy file creation in main, pylint: disable=import-error
 
 # pylint: disable=import-error
 try:
+    from src.core.stages.vocal_chop_perfection_stage import VocalChopPerfectionWorkflow
     from src.core.vocal_chop_evaluator import (
+        VocalChopEvaluationResult,
         VocalChopEvaluator,
         VocalChopIdealCharacteristics,
-        VocalChopEvaluationResult,
     )
-    from src.core.stages.vocal_chop_perfection_stage import VocalChopPerfectionWorkflow
 except ImportError:
     # Fallback for direct execution or different project structure
-    from vocal_chop_evaluator import ( # type: ignore
+    from stages.vocal_chop_perfection_stage import VocalChopPerfectionWorkflow  # type: ignore
+    from vocal_chop_evaluator import (  # type: ignore
+        VocalChopEvaluationResult,
         VocalChopEvaluator,
         VocalChopIdealCharacteristics,
-        VocalChopEvaluationResult,
     )
-    from stages.vocal_chop_perfection_stage import VocalChopPerfectionWorkflow # type: ignore
 # pylint: enable=import-error
 
 # pylint: disable=too-few-public-methods
@@ -40,8 +39,8 @@ class AudioProcessor:
         self,
         file_path: str,
         output_dir: str,
-        ideal_characteristics: Optional[VocalChopIdealCharacteristics] = None,
-    ) -> Tuple[str, str, VocalChopEvaluationResult]:
+        ideal_characteristics: VocalChopIdealCharacteristics | None = None,
+    ) -> tuple[str, str, VocalChopEvaluationResult]:
         """
         Evaluates and attempts to "perfect" a vocal chop audio file.
 
@@ -129,7 +128,6 @@ if __name__ == "__main__":
         )
 
         print("\n--- Final Evaluation Result (Post-Processing) ---")
-        print(f"Overall Score (placeholder): {eval_res.overall_idealness_score}")
         print("Issues/Log from evaluation and processing stages:")
         for issue_item in eval_res.issues: # Renamed 'issue'
             print(f"- {issue_item}")
@@ -143,7 +141,7 @@ if __name__ == "__main__":
                 for stab_issue in stab.issues:
                     print(f"    - Issue: {stab_issue}")
 
-    except Exception as e: # pylint: disable=broad-except
+    except (OSError, RuntimeError, ValueError) as e:
         print(f"An error occurred during the example run: {e}")
     finally:
         print(f"\nExample finished. Check '{DUMMY_OUTPUT_DIR}' for results.")

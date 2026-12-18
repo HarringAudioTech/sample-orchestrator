@@ -1,8 +1,9 @@
 import os
+
 import pytest
-import numpy as np
-import librosa
+
 from src.core.stages.segment_classification_stage import SegmentClassificationStage
+
 
 def test_segment_classification_drum_types():
     """

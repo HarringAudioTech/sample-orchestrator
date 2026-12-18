@@ -7,12 +7,12 @@ same evaluator pattern as vocal_chop_evaluator.py.
 """
 
 import dataclasses
+import logging
 from dataclasses import field
-from typing import Dict, List, Optional, Tuple
 
+import audioread
 import librosa
 import numpy as np
-import logging
 
 logger = logging.getLogger(__name__)
 
@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 # Data structures
 # ---------------------------------------------------------------------------
 
-DEFAULT_WEIGHTS: Dict[str, float] = {
+DEFAULT_WEIGHTS: dict[str, float] = {
     "beat_alignment": 0.20,
     "spectral_similarity": 0.25,
     "duration_quantization": 0.20,
@@ -64,7 +64,7 @@ class ScoredLoopCandidate:
     candidate: LoopCandidate
     scores: LoopHeuristicScores
     overall_score: float = 0.0  # weighted combination, 0.0–1.0
-    issues: List[str] = field(default_factory=list)
+    issues: list[str] = field(default_factory=list)
     rank: int = 0  # 1-based rank after selection
 
 
@@ -76,9 +76,9 @@ class LoopDetectionResult:
     sample_rate: int
     duration: float  # seconds
     detected_bpm: float
-    all_candidates: List[ScoredLoopCandidate] = field(default_factory=list)
-    selected_candidates: List[ScoredLoopCandidate] = field(default_factory=list)
-    issues: List[str] = field(default_factory=list)
+    all_candidates: list[ScoredLoopCandidate] = field(default_factory=list)
+    selected_candidates: list[ScoredLoopCandidate] = field(default_factory=list)
+    issues: list[str] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -107,7 +107,7 @@ class LoopEvaluator:
 
     def __init__(
         self,
-        weights: Optional[Dict[str, float]] = None,
+        weights: dict[str, float] | None = None,
         min_loop_duration: float = 0.5,
         max_loop_duration: float = 32.0,
         max_raw_candidates: int = 200,
@@ -128,7 +128,7 @@ class LoopEvaluator:
         y: np.ndarray,
         sr: int,
         bpm: float,
-    ) -> List[LoopCandidate]:
+    ) -> list[LoopCandidate]:
         """Generate candidate loops using a beat-grid search.
 
         For each pair of beats that are N bars apart (N in {1, 2, 4, 8, 16}),
@@ -141,7 +141,7 @@ class LoopEvaluator:
         # Get beat positions
         beat_times = self._get_beat_times(y, sr)
 
-        candidates: List[LoopCandidate] = []
+        candidates: list[LoopCandidate] = []
 
         bar_counts = [1, 2, 4, 8, 16]
 
@@ -198,7 +198,7 @@ class LoopEvaluator:
     ) -> ScoredLoopCandidate:
         """Score a single candidate using all heuristics."""
         s = LoopHeuristicScores()
-        issues: List[str] = []
+        issues: list[str] = []
         loop_audio = y[candidate.start_sample:candidate.end_sample]
 
         if len(loop_audio) == 0:
@@ -230,10 +230,10 @@ class LoopEvaluator:
 
     def score_candidates(
         self,
-        candidates: List[LoopCandidate],
+        candidates: list[LoopCandidate],
         y: np.ndarray,
         sr: int,
-    ) -> List[ScoredLoopCandidate]:
+    ) -> list[ScoredLoopCandidate]:
         """Score a list of candidates."""
         beat_times = self._get_beat_times(y, sr)
         return [self.score_candidate(c, y, sr, beat_times) for c in candidates]
@@ -244,16 +244,16 @@ class LoopEvaluator:
 
     def select_best(
         self,
-        scored: List[ScoredLoopCandidate],
+        scored: list[ScoredLoopCandidate],
         n: int = 5,
         min_score: float = 0.3,
         overlap_threshold: float = 0.5,
-    ) -> List[ScoredLoopCandidate]:
+    ) -> list[ScoredLoopCandidate]:
         """Select top-N non-overlapping candidates via greedy NMS."""
         filtered = [s for s in scored if s.overall_score >= min_score]
         filtered.sort(key=lambda s: s.overall_score, reverse=True)
 
-        selected: List[ScoredLoopCandidate] = []
+        selected: list[ScoredLoopCandidate] = []
         for sc in filtered:
             if len(selected) >= n:
                 break
@@ -274,17 +274,17 @@ class LoopEvaluator:
     def evaluate(
         self,
         audio_path: str,
-        sr: Optional[int] = None,
+        sr: int | None = None,
         n: int = 5,
         min_score: float = 0.3,
         overlap_threshold: float = 0.5,
     ) -> LoopDetectionResult:
         """Full pipeline: load → detect → score → select."""
-        issues: List[str] = []
+        issues: list[str] = []
 
         try:
             y, sr_loaded = librosa.load(audio_path, sr=sr, mono=True)
-        except Exception as e:
+        except (OSError, RuntimeError, ValueError, audioread.DecodeError) as e:
             return LoopDetectionResult(
                 audio_path=audio_path,
                 sample_rate=sr or 0,
@@ -374,7 +374,7 @@ class LoopEvaluator:
             mfcc_end = np.mean(librosa.feature.mfcc(
                 y=end_window, sr=sr, n_mfcc=13,
             ), axis=1)
-        except Exception:
+        except (RuntimeError, ValueError, librosa.ParameterError):
             return 0.0
 
         return _cosine_similarity(mfcc_start, mfcc_end)
@@ -393,8 +393,7 @@ class LoopEvaluator:
         best_dist = float("inf")
         for n_bars in [1, 2, 4, 8, 16]:
             dist = abs(bars_float - n_bars)
-            if dist < best_dist:
-                best_dist = dist
+            best_dist = min(best_dist, dist)
 
         return _clamp(1.0 - best_dist / max(bars_float, 1.0))
 
@@ -457,7 +456,7 @@ class LoopEvaluator:
             onsets = librosa.onset.onset_detect(
                 y=loop_audio, sr=sr, units="time", backtrack=False,
             )
-        except Exception:
+        except (RuntimeError, ValueError, librosa.ParameterError):
             return 0.3
 
         if len(onsets) < 2:
@@ -479,7 +478,7 @@ class LoopEvaluator:
         """Score spectral stability (low flux = stable content)."""
         try:
             S = librosa.feature.melspectrogram(y=loop_audio, sr=sr, n_mels=64)
-        except Exception:
+        except (RuntimeError, ValueError, librosa.ParameterError):
             return 0.3
 
         if S.shape[1] < 2:
@@ -501,7 +500,7 @@ class LoopEvaluator:
         try:
             _, beat_frames = librosa.beat.beat_track(y=y, sr=sr)
             return librosa.frames_to_time(beat_frames, sr=sr)
-        except Exception:
+        except (RuntimeError, ValueError, librosa.ParameterError):
             return np.array([])
 
     @staticmethod
@@ -515,7 +514,7 @@ class LoopEvaluator:
             elif tempo > 200:
                 tempo /= 2
             return tempo
-        except Exception:
+        except (RuntimeError, ValueError, librosa.ParameterError):
             return 0.0
 
     @staticmethod

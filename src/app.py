@@ -2,21 +2,20 @@
 Main entry point for the FastAPI Sample Orchestrator application.
 """
 
-import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request
-from fastapi.staticfiles import StaticFiles
-from fastapi.templating import Jinja2Templates
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
 
-from src.database.utils import init_db
 from src.api.routes import api_router
-from src.ui.routes import ui_router
-from src.ui.manifest_routes import manifest_router
+from src.database.utils import init_db
 from src.ui.data_routes import data_router
+from src.ui.manifest_routes import manifest_router
+from src.ui.routes import ui_router
 
 # --- Configuration ---
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -36,7 +35,6 @@ async def lifespan(app: FastAPI):
     
     yield
     # Shutdown: Cleanup if needed
-    pass
 
 # --- App Initialization ---
 app = FastAPI(

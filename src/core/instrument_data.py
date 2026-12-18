@@ -1,5 +1,4 @@
 from dataclasses import dataclass
-from typing import Optional
 
 
 @dataclass
@@ -21,6 +20,6 @@ class InstrumentData:
 
     name: str
     author: str
-    version: Optional[str] = None
-    website: Optional[str] = None
-    ui_background_image_path: Optional[str] = None
+    version: str | None = None
+    website: str | None = None
+    ui_background_image_path: str | None = None

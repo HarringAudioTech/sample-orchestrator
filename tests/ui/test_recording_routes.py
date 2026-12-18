@@ -1,11 +1,11 @@
 """
 Integration tests for Recording UI routes.
 """
-import pytest
-from sqlmodel import Session, select
 from fastapi.testclient import TestClient
+from sqlmodel import Session
 
 from src.database.models import ProjectModel, RecordingModel
+
 
 # --- Helper functions ---
 def create_project_with_recording(session: Session, project_name: str = "Test Project", recording_name: str = "Test Recording") -> RecordingModel:

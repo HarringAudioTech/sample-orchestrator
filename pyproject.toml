@@ -32,6 +32,8 @@ autopep8 = ">=2.3.2,<3.0.0"
 pre-commit = "^4.2.0"
 flake8 = "^7.2.0"
 pytest-mock = "*"
+playwright = "^1.66.0"
+pytest-playwright = "^0.10.0"
 
 [tool.pylint.messages_control]
 disable = [
@@ -49,6 +51,54 @@ max-line-length = 120
 
 [tool.pylint.similarities]
 min-similarity-lines = 15
+
+[tool.ruff]
+target-version = "py312"
+line-length = 88
+
+[tool.ruff.lint]
+# Rules the codebase complies with. Scope: the violations that existed in
+# the tree when this config was added, plus directly related rules.
+select = [
+    "E4", "E7", "E9", # pycodestyle errors
+    "F",              # pyflakes
+    "I001",           # unsorted-imports
+    "UP006", "UP007", "UP017", "UP024", "UP035", "UP037", "UP045", # pyupgrade
+    "B008", "B009", "B010",      # bugbear
+    "BLE001",                    # blind-except
+    "LOG015",                    # root-logger-call
+    "G201",                      # logging-exc-info
+    "DTZ003",                    # call-datetime-utcnow
+    "RUF010", "RUF013", "RUF019", "RUF022", "RUF059", "RUF100",
+    "PIE790",                    # unnecessary-placeholder
+    "PLR1730",                   # if-stmt-min-max
+    "SIM102", "SIM114",          # simplify
+    "S110",                      # try-except-pass
+    "FURB188",                   # slice-to-remove-prefix
+    "ASYNC230",                  # blocking-open-in-async
+    "TRY401",                    # verbose-log-message
+]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = [
+    "fastapi.Depends",
+    "fastapi.Form",
+    "fastapi.Query",
+    "fastapi.Path",
+    "fastapi.Body",
+    "fastapi.File",
+    "fastapi.Header",
+    "fastapi.Cookie",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# SQLModel relationship fields require typing.List/Optional annotations;
+# PEP 585/604 forms are not recognized and silently break relationships.
+"src/database/models.py" = ["UP006", "UP007", "UP035", "UP045", "UP037"]
+# Test helpers use getattr fallback patterns
+"tests/**" = ["S101"]
+# conftest deliberately manipulates sys.path/sys.modules before other imports
+"tests/conftest.py" = ["E402"]
 
 [build-system]
 requires = ["poetry-core>=2.0.0,<3.0.0"]

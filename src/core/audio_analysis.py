@@ -5,16 +5,15 @@ This module provides functions for analyzing audio files to extract useful metad
 for sample pack creation, including BPM, key, loudness, and loop points.
 """
 
-import numpy as np
-import librosa
-import librosa.display
-import soundfile as sf
-from typing import Dict, List, Tuple, Optional, Union
 import logging
+
+import librosa
+import numpy as np
+import soundfile as sf
 
 logger = logging.getLogger(__name__)
 
-def detect_bpm(audio_path: str, sr: Optional[int] = None) -> float:
+def detect_bpm(audio_path: str, sr: int | None = None) -> float:
     """
     Detect the BPM of an audio file.
     
@@ -30,7 +29,9 @@ def detect_bpm(audio_path: str, sr: Optional[int] = None) -> float:
         
         # First, get an estimate of the tempo
         tempo, _ = librosa.beat.beat_track(y=y, sr=sr)
-        
+        # Modern librosa returns a 1-element ndarray for tempo
+        tempo = float(np.atleast_1d(tempo)[0])
+
         # If the estimate seems too fast or slow, try a different approach
         if tempo < 40:
             # Possibly half-time detection, try doubling
@@ -40,11 +41,11 @@ def detect_bpm(audio_path: str, sr: Optional[int] = None) -> float:
             tempo /= 2
             
         return float(tempo)
-    except Exception as e:
-        logger.warning(f"BPM detection failed: {str(e)}")
+    except (OSError, RuntimeError, ValueError) as e:
+        logger.warning(f"BPM detection failed: {e!s}")
         return 0.0
 
-def detect_key(audio_path: str, sr: Optional[int] = None) -> str:
+def detect_key(audio_path: str, sr: int | None = None) -> str:
     """
     Detect the musical key of an audio file.
     
@@ -86,16 +87,16 @@ def detect_key(audio_path: str, sr: Optional[int] = None) -> str:
         note = notes[pitch_class]
         
         return f"{note}{'' if mode == 'major' else 'm'}"
-    except Exception as e:
-        logger.warning(f"Key detection failed: {str(e)}")
+    except (OSError, RuntimeError, ValueError) as e:
+        logger.warning(f"Key detection failed: {e!s}")
         return ""
 
 def detect_loop_points(
     audio_path: str,
-    sr: Optional[int] = None,
+    sr: int | None = None,
     n: int = 5,
     min_score: float = 0.3,
-) -> List[Dict[str, Union[int, float]]]:
+) -> list[dict[str, int | float]]:
     """
     Detect potential loop regions in an audio file.
 
@@ -127,7 +128,7 @@ def detect_loop_points(
         evaluator = LoopEvaluator()
         result = evaluator.evaluate(audio_path, sr=sr, n=n, min_score=min_score)
 
-        loops: List[Dict[str, Union[int, float]]] = []
+        loops: list[dict[str, int | float]] = []
         for sc in result.selected_candidates:
             loops.append({
                 'loop_start': sc.candidate.start_sample,
@@ -139,14 +140,14 @@ def detect_loop_points(
                 'bpm': sc.candidate.bpm,
             })
         return loops
-    except Exception as e:
-        logger.warning(f"Loop detection failed: {str(e)}")
+    except (OSError, RuntimeError, ValueError) as e:
+        logger.warning(f"Loop detection failed: {e!s}")
         return []
 
 
 def detect_best_loop_point(
-    audio_path: str, sr: Optional[int] = None
-) -> Dict[str, Union[int, float]]:
+    audio_path: str, sr: int | None = None
+) -> dict[str, int | float]:
     """
     Convenience wrapper returning only the single best loop point.
 
@@ -160,7 +161,7 @@ def detect_best_loop_point(
         return loops[0]
     return {}
 
-def analyze_audio_metadata(audio_path: str, sr: Optional[int] = None) -> Dict[str, any]:
+def analyze_audio_metadata(audio_path: str, sr: int | None = None) -> dict[str, any]:
     """
     Extract comprehensive metadata from an audio file.
     
@@ -225,8 +226,8 @@ def analyze_audio_metadata(audio_path: str, sr: Optional[int] = None) -> Dict[st
             'loop_candidates': loop_candidates,
             'transient_positions': list(onset_frames)
         }
-    except Exception as e:
-        logger.error(f"Audio analysis failed: {str(e)}", exc_info=True)
+    except Exception:
+        logger.exception("Audio analysis failed")
         raise
 
 def _parse_bit_depth(subtype_str):

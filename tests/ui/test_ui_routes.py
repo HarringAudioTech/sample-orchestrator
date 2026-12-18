@@ -2,17 +2,10 @@
 Integration tests for UI routes, specifically focused on the dashboard rendering.
 Migrated to FastAPI and SQLModel.
 """
-import pytest
 from fastapi.testclient import TestClient
 from sqlmodel import Session
-from src.database.models import (
-    ProjectModel, 
-    RecordingModel, 
-    ProjectType, 
-    MidiDeviceModel,
-    MidiCaptureSessionModel,
-    VirtualInstrumentModel
-)
+
+from src.database.models import ProjectModel, ProjectType, RecordingModel
 
 # --- UI Route Tests ---
 

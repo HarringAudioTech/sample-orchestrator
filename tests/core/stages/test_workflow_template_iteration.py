@@ -1,7 +1,9 @@
-import pytest
 import datetime
-from src.core.workflows import WORKFLOW_REGISTRY, BaseWorkflow
+
 from jinja2 import Environment, FileSystemLoader
+
+from src.core.workflows import WORKFLOW_REGISTRY
+
 
 def test_workflow_template_iteration():
     env = Environment(loader=FileSystemLoader(["src/templates/ui", "src/templates"]))
@@ -19,12 +21,18 @@ def test_workflow_template_iteration():
             workflows_instances[name] = workflow_class(db_session=MagicMock())
 
     # We mock project, recording, and stages as they are needed for the template to compile without failing
-    class MockProject: id = 1; name = "test"
-    class MockRecording: id = 1; name = "test"
-    class MockRequest: endpoint = "index"
+    class MockProject:
+        id = 1
+        name = "test"
 
-    try:
-        html = template.render(
+    class MockRecording:
+        id = 1
+        name = "test"
+
+    class MockRequest:
+        endpoint = "index"
+
+    html = template.render(
             project=MockProject(),
             recording=MockRecording(),
             request=MockRequest(),
@@ -34,8 +42,6 @@ def test_workflow_template_iteration():
             url_for=lambda endpoint, **kwargs: "/mock/url",
             get_flashed_messages=lambda **kwargs: []
         )
-        # Verify it renders the stages properly (check for "slicing" since both workflows use it)
-        assert "slicing" in html
-        assert "A simple example workflow" in html
-    except Exception as e:
-        pytest.fail(f"Template rendering failed: {e}")
+    # Verify it renders the stages properly (check for "slicing" since both workflows use it)
+    assert "slicing" in html
+    assert "A simple example workflow" in html

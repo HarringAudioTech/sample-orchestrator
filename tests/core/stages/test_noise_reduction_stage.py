@@ -2,10 +2,11 @@
 Unit tests for the NoiseReductionStage.
 """
 
-import pytest
-import numpy as np
 import logging
-from typing import Dict, Any, List, cast
+from typing import Any, cast
+
+import numpy as np
+import pytest
 from _pytest.logging import LogCaptureFixture  # For caplog fixture type
 
 from src.core.stage_runner import DATA_TYPE_AUDIO_BUFFER_MONO
@@ -23,7 +24,7 @@ def test_noise_reduction_stage_properties() -> None:
     assert stage.description is not None and stage.description != ""
     assert stage.input_type == DATA_TYPE_AUDIO_BUFFER_MONO
     assert stage.output_type == DATA_TYPE_AUDIO_BUFFER_MONO
-    default_params: Dict[str, Any] = stage.default_params
+    default_params: dict[str, Any] = stage.default_params
     assert "amount" in default_params
     assert "threshold_db" in default_params
 
@@ -35,8 +36,8 @@ def test_noise_reduction_stage_process_success() -> None:
     dummy_input_data: np.ndarray = np.array([0.1, -0.2, 0.3, -0.4, 0.5], dtype=np.float32)
 
     # Test with default parameters (should pass through if above threshold)
-    params_default: Dict[str, Any] = {"auto_threshold": False, "threshold_db": -100.0}
-    context_default: Dict[str, Any] = {"project_id": 1, "recording_id": 10}
+    params_default: dict[str, Any] = {"auto_threshold": False, "threshold_db": -100.0}
+    context_default: dict[str, Any] = {"project_id": 1, "recording_id": 10}
 
     output_data_default: np.ndarray = stage.process(
         np.copy(dummy_input_data), params_default, context_default
@@ -50,7 +51,7 @@ def test_noise_reduction_stage_process_success() -> None:
 
     # Test with gating (threshold at -10dB is ~0.316 linear)
     # Samples 0.1, -0.2 are below, 0.3 is below, -0.4 is above, 0.5 is above
-    params_gated: Dict[str, Any] = {"auto_threshold": False, "threshold_db": -10.0, "amount": 1.0}
+    params_gated: dict[str, Any] = {"auto_threshold": False, "threshold_db": -10.0, "amount": 1.0}
     output_data_gated: np.ndarray = stage.process(
         np.copy(dummy_input_data), params_gated, context_default
     )
@@ -68,8 +69,8 @@ def test_noise_reduction_stage_process_logs_parameters(caplog: LogCaptureFixture
     """
     stage = NoiseReductionStage()
     dummy_input_data: np.ndarray = np.array([0.1, 0.2], dtype=np.float32)
-    params: Dict[str, Any] = {"amount": 0.7, "threshold_db": -50.0}
-    context: Dict[str, Any] = {}  # Empty context for this test
+    params: dict[str, Any] = {"amount": 0.7, "threshold_db": -50.0}
+    context: dict[str, Any] = {}  # Empty context for this test
 
     with caplog.at_level(logging.INFO):
         stage.process(dummy_input_data, params, context)
@@ -80,9 +81,9 @@ def test_noise_reduction_stage_process_logs_parameters(caplog: LogCaptureFixture
 def test_noise_reduction_stage_invalid_input_type() -> None:
     """Test processing with an invalid input data type raises TypeError."""
     stage = NoiseReductionStage()
-    invalid_data: List[float] = [0.1, 0.2, 0.3]  # Not a NumPy array
-    params: Dict[str, Any] = stage.default_params
-    context: Dict[str, Any] = {}
+    invalid_data: list[float] = [0.1, 0.2, 0.3]  # Not a NumPy array
+    params: dict[str, Any] = stage.default_params
+    context: dict[str, Any] = {}
 
     with pytest.raises(TypeError, match=f"Input data for {stage.name} must be a NumPy array."):
         # We use cast here because the type checker would normally catch this,
@@ -94,8 +95,8 @@ def test_noise_reduction_stage_empty_input_array() -> None:
     """Test processing with an empty NumPy array."""
     stage = NoiseReductionStage()
     empty_input_data: np.ndarray = np.array([], dtype=np.float32)
-    params: Dict[str, Any] = stage.default_params
-    context: Dict[str, Any] = {}
+    params: dict[str, Any] = stage.default_params
+    context: dict[str, Any] = {}
 
     output_data: np.ndarray = stage.process(empty_input_data, params, context)
     assert isinstance(output_data, np.ndarray)

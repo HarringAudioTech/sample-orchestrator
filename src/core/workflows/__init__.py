@@ -6,25 +6,25 @@ to achieve complex audio processing tasks.
 """
 
 # Re-export base workflow classes and registry
+from .audio_ingestion_workflow import AudioIngestionWorkflow
 from .base import (
-    BaseWorkflow,
     WORKFLOW_REGISTRY,
-    register_workflow,
-    ExampleSlicingWorkflow,
+    BaseWorkflow,
     DecentSamplerCreationWorkflow,
+    ExampleSlicingWorkflow,
+    register_workflow,
 )
 
 # Import workflow implementations to trigger their registration
-from .sample_pack_workflow import create_sample_pack_workflow, SamplePackWorkflow
-from .audio_ingestion_workflow import AudioIngestionWorkflow
+from .sample_pack_workflow import SamplePackWorkflow, create_sample_pack_workflow
 
 __all__ = [
-    "BaseWorkflow",
     "WORKFLOW_REGISTRY",
-    "register_workflow",
-    "ExampleSlicingWorkflow",
-    "DecentSamplerCreationWorkflow",
-    "create_sample_pack_workflow",
-    "SamplePackWorkflow",
     "AudioIngestionWorkflow",
+    "BaseWorkflow",
+    "DecentSamplerCreationWorkflow",
+    "ExampleSlicingWorkflow",
+    "SamplePackWorkflow",
+    "create_sample_pack_workflow",
+    "register_workflow",
 ]

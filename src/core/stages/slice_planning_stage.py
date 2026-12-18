@@ -5,8 +5,7 @@ for one-shots, loops, or other segment types based on project requirements.
 """
 
 import logging
-from typing import Dict, Any, List, Optional
-import numpy as np
+from typing import Any
 
 from src.core.processing_stages import AudioProcessingStage
 from src.core.stage_runner import register_stage
@@ -41,7 +40,7 @@ class SlicePlanningStage(AudioProcessingStage):
         return "audio_segments"
 
     @property
-    def default_params(self) -> Dict[str, Any]:
+    def default_params(self) -> dict[str, Any]:
         return {
             "project_type": "sample_pack",
             "min_slice_duration": 0.05,
@@ -62,9 +61,9 @@ class SlicePlanningStage(AudioProcessingStage):
 
     def _plan_one_shot_slices(
         self,
-        onset_times: List[float],
-        params: Dict[str, Any],
-    ) -> List[Dict[str, Any]]:
+        onset_times: list[float],
+        params: dict[str, Any],
+    ) -> list[dict[str, Any]]:
         """Plan slices for one-shot samples (drum hits, stabs, etc.)."""
         min_duration = params.get("min_slice_duration", 0.05)
         max_duration = params.get("max_slice_duration", 5.0)
@@ -99,10 +98,10 @@ class SlicePlanningStage(AudioProcessingStage):
     
     def _plan_melodic_loops(
         self,
-        onset_times: List[float],
-        params: Dict[str, Any],
-        context: Optional[Dict[str, Any]] = None,
-    ) -> List[Dict[str, Any]]:
+        onset_times: list[float],
+        params: dict[str, Any],
+        context: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
         """Plan slices for melodic loops using heuristic-scored loop detection.
 
         When the audio file path is available via *context*, the
@@ -111,6 +110,7 @@ class SlicePlanningStage(AudioProcessingStage):
         the full audio as a single loop when no file path is available.
         """
         loop_params = params.get("loop_detection", {})
+        min_loop = loop_params.get("min_loop_length", 1.0)
         max_loop = loop_params.get("max_loop_length", 32.0)
 
         # Try heuristic loop detection when we have a file path
@@ -149,7 +149,7 @@ class SlicePlanningStage(AudioProcessingStage):
                         }
                         for sc in result.selected_candidates
                     ]
-            except Exception as exc:
+            except (OSError, RuntimeError, ValueError) as exc:
                 logger.warning("Heuristic loop detection failed, falling back: %s", exc)
 
         # Fallback: return the entire audio as one loop
@@ -168,10 +168,10 @@ class SlicePlanningStage(AudioProcessingStage):
 
     def process(
         self,
-        data: List[float],
-        params: Optional[Dict[str, Any]] = None,
-        context: Optional[Dict[str, Any]] = None,
-    ) -> List[Dict[str, Any]]:
+        data: list[float],
+        params: dict[str, Any] | None = None,
+        context: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
         """
         Plan slice points based on detected onsets and project rules.
 

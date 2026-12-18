@@ -5,39 +5,40 @@ Each stage takes an audio file and an evaluation result, performs a specific
 modification or analysis, and outputs a (potentially modified) audio file path.
 The workflow orchestrates these stages.
 """
+import abc  # Abstract Base Class
+import dataclasses
+import logging  # Added logging
 import os
 import shutil
-import abc  # Abstract Base Class
-import logging # Added logging
-from typing import Tuple, Optional, List, Type, Dict, Any
-import dataclasses
+from typing import Any
 
-import soundfile  # type: ignore # pylint: disable=import-error
-import numpy as np  # type: ignore # pylint: disable=import-error
 import librosa  # type: ignore # pylint: disable=import-error
+import numpy as np  # type: ignore # pylint: disable=import-error
+import soundfile  # type: ignore # pylint: disable=import-error
 
 from src.core.stage_runner import execute_stage_chain
-import src.core.stages.vst3_plugin_stage # Ensure registered
+
+logger = logging.getLogger(__name__)
 
 # Assuming these are in the parent directory or src/core
 # Adjust imports based on actual project structure if these files are elsewhere.
 # pylint: disable=import-error
 try:
     from src.core.vocal_chop_evaluator import (
-        VocalChopEvaluationResult,
         AnalyzedVocalStab,
-        VocalChopIdealCharacteristics
+        VocalChopEvaluationResult,
+        VocalChopIdealCharacteristics,
     )
     from src.utils import soundfile_utils
 except ImportError:
     # Fallback for cases where the script might be run directly or structure is different
     # This is primarily for development; a real project would have a fixed structure.
-    from core.vocal_chop_evaluator import ( # type: ignore
-        VocalChopEvaluationResult,
+    from core.vocal_chop_evaluator import (  # type: ignore
         AnalyzedVocalStab,
-        VocalChopIdealCharacteristics
+        VocalChopEvaluationResult,
+        VocalChopIdealCharacteristics,
     )
-    from utils import soundfile_utils # type: ignore
+    from utils import soundfile_utils  # type: ignore
 # pylint: enable=import-error
 
 
@@ -45,7 +46,7 @@ except ImportError:
 class ProcessingStage(abc.ABC):
     """Abstract base class for a processing stage in the vocal chop perfection workflow."""
 
-    def __init__(self, working_dir: str, stage_name: Optional[str] = None, config: Optional[dict] = None):
+    def __init__(self, working_dir: str, stage_name: str | None = None, config: dict | None = None):
         self.working_dir = working_dir
         self.stage_name = stage_name if stage_name else self.__class__.__name__
         self.config = config or {}
@@ -70,22 +71,21 @@ class ProcessingStage(abc.ABC):
             "_perfected",
         ]
         for s in common_suffixes:
-            if base.endswith(s):
-                base = base[: -len(s)]
+            base = base.removesuffix(s)
 
         new_filename = f"{base}_{suffix}.wav"
         output_path = os.path.join(self.working_dir, new_filename)
 
         try:
             soundfile.write(output_path, audio_data, sr)
-            logging.info("[%s] Saved intermediate file: %s", self.stage_name, output_path)
-        except Exception as e:  # pylint: disable=broad-except
-            logging.error(
+            logger.info("[%s] Saved intermediate file: %s", self.stage_name, output_path)
+        except (OSError, RuntimeError) as e:  # pylint: disable=broad-except
+            logger.error(
                 "[%s] Error saving intermediate file %s: %s", self.stage_name, output_path, e
             )
             if output_path != original_file_path:
                 shutil.copy(original_file_path, output_path)
-            logging.info("[%s] Copied original to %s as fallback.", self.stage_name, output_path)
+            logger.info("[%s] Copied original to %s as fallback.", self.stage_name, output_path)
             return output_path
         return output_path
 
@@ -102,14 +102,13 @@ class ProcessingStage(abc.ABC):
             "_perfected",
         ]
         for s in common_suffixes:
-            if base.endswith(s):
-                base = base[: -len(s)]
+            base = base.removesuffix(s)
 
         new_filename = f"{base}_{suffix}{ext}"
         output_path = os.path.join(self.working_dir, new_filename)
 
         if input_file_path == output_path:
-            logging.debug(
+            logger.debug(
                 "[%s] Input and output paths are identical, no copy needed: %s",
                 self.stage_name,
                 input_file_path
@@ -118,9 +117,9 @@ class ProcessingStage(abc.ABC):
 
         try:
             shutil.copy(input_file_path, output_path)
-            logging.info("[%s] Copied file to: %s", self.stage_name, output_path)
-        except Exception as e:  # pylint: disable=broad-except
-            logging.error(
+            logger.info("[%s] Copied file to: %s", self.stage_name, output_path)
+        except OSError as e:  # pylint: disable=broad-except
+            logger.error(
                 "[%s] Error copying file %s to %s: %s",
                 self.stage_name,
                 input_file_path,
@@ -143,21 +142,21 @@ class ProcessingStage(abc.ABC):
 class DenoisingStage(ProcessingStage):
     """Stage for denoising the audio."""
 
-    def __init__(self, working_dir: str, config: Optional[dict] = None):
+    def __init__(self, working_dir: str, config: dict | None = None):
         super().__init__(working_dir, stage_name="DenoisingStage", config=config)
 
     def process(
         self, input_file_path: str, evaluation_result: VocalChopEvaluationResult
     ) -> str:
-        logging.info("[%s] Processing %s...", self.stage_name, input_file_path)
+        logger.info("[%s] Processing %s...", self.stage_name, input_file_path)
         output_file_path = input_file_path
 
         if evaluation_result.denoising_recommended:
-            logging.info("[%s] Denoising recommended for %s.", self.stage_name, input_file_path)
+            logger.info("[%s] Denoising recommended for %s.", self.stage_name, input_file_path)
             
             vst3_path = self.config.get("vst3_path")
             if vst3_path:
-                logging.info("[%s] Using VST3 plugin for denoising: %s", self.stage_name, vst3_path)
+                logger.info("[%s] Using VST3 plugin for denoising: %s", self.stage_name, vst3_path)
                 try:
                     # Read audio
                     audio_data, sr = soundfile.read(input_file_path)
@@ -176,17 +175,17 @@ class DenoisingStage(ProcessingStage):
                         context={"sample_rate": sr}
                     )
                     output_file_path = self._save_intermediate(processed_audio, sr, input_file_path, "denoised_vst")
-                except Exception as e:
-                    logging.error("[%s] VST3 denoising failed: %s", self.stage_name, e)
+                except (OSError, RuntimeError, ValueError, TypeError) as e:
+                    logger.error("[%s] VST3 denoising failed: %s", self.stage_name, e)
                     output_file_path = self._copy_with_suffix(input_file_path, "denoised_failed")
             else:
-                # TODO: Implement native denoising (e.g. spectral subtraction)
-                logging.debug(
-                    "[%s] Native denoising not yet implemented. Passing through.", self.stage_name
+                logger.warning(
+                    "[%s] Denoising recommended but no VST3 plugin configured; leaving %s unchanged.",
+                    self.stage_name,
+                    input_file_path,
                 )
-                output_file_path = self._copy_with_suffix(input_file_path, "denoised_stub")
         else:
-            logging.info(
+            logger.info(
                 "[%s] Denoising not recommended for %s. Skipping.",
                 self.stage_name,
                 input_file_path
@@ -197,17 +196,17 @@ class DenoisingStage(ProcessingStage):
 class ClickPopRemovalStage(ProcessingStage):
     """Stage for removing clicks and pops."""
 
-    def __init__(self, working_dir: str, config: Optional[dict] = None):
+    def __init__(self, working_dir: str, config: dict | None = None):
         super().__init__(working_dir, stage_name="ClickPopRemovalStage", config=config)
 
     def process(
         self, input_file_path: str, evaluation_result: VocalChopEvaluationResult
     ) -> str:
-        logging.info("[%s] Processing %s...", self.stage_name, input_file_path)
+        logger.info("[%s] Processing %s...", self.stage_name, input_file_path)
         output_file_path = input_file_path
 
         if evaluation_result.click_pop_detected:
-            logging.info(
+            logger.info(
                 "[%s] Click/pop removal recommended for %s.",
                 self.stage_name,
                 input_file_path
@@ -215,7 +214,7 @@ class ClickPopRemovalStage(ProcessingStage):
             
             vst3_path = self.config.get("vst3_path")
             if vst3_path:
-                logging.info("[%s] Using VST3 plugin for click removal: %s", self.stage_name, vst3_path)
+                logger.info("[%s] Using VST3 plugin for click removal: %s", self.stage_name, vst3_path)
                 try:
                     audio_data, sr = soundfile.read(input_file_path)
                     if audio_data.ndim > 1:
@@ -232,19 +231,17 @@ class ClickPopRemovalStage(ProcessingStage):
                         context={"sample_rate": sr}
                     )
                     output_file_path = self._save_intermediate(processed_audio, sr, input_file_path, "clickremoved_vst")
-                except Exception as e:
-                    logging.error("[%s] VST3 click removal failed: %s", self.stage_name, e)
+                except (OSError, RuntimeError, ValueError, TypeError) as e:
+                    logger.error("[%s] VST3 click removal failed: %s", self.stage_name, e)
                     output_file_path = self._copy_with_suffix(input_file_path, "clickremoved_failed")
             else:
-                # TODO: Implement native click removal (e.g. interpolation)
-                logging.debug(
-                    "[%s] Native click/pop removal not yet implemented. Passing through.", self.stage_name
-                )
-                output_file_path = self._copy_with_suffix(
-                    input_file_path, "clickremoved_stub"
+                logger.warning(
+                    "[%s] Click/pop removal recommended but no VST3 plugin configured; leaving %s unchanged.",
+                    self.stage_name,
+                    input_file_path,
                 )
         else:
-            logging.info(
+            logger.info(
                 "[%s] No clicks/pops detected or recommendation for %s. Skipping.",
                 self.stage_name,
                 input_file_path
@@ -255,7 +252,7 @@ class ClickPopRemovalStage(ProcessingStage):
 class SilenceAndStabAdjustmentStage(ProcessingStage):
     """Stage for adjusting silence and stab boundaries."""
 
-    def __init__(self, working_dir: str, config: Optional[Dict[str, Any]] = None):
+    def __init__(self, working_dir: str, config: dict[str, Any] | None = None):
         super().__init__(working_dir, stage_name="SilenceAndStabAdjustmentStage")
         self.config = config or {}
 
@@ -294,23 +291,23 @@ class SilenceAndStabAdjustmentStage(ProcessingStage):
         return start + closest_zc_idx_in_window
 
     # pylint: disable=too-many-locals,too-many-branches,too-many-statements
-    def process( # noqa: C901
+    def process(
         self, input_file_path: str, evaluation_result: VocalChopEvaluationResult
     ) -> str:
-        logging.info("[%s] Processing %s...", self.stage_name, input_file_path)
+        logger.info("[%s] Processing %s...", self.stage_name, input_file_path)
 
         try:
             audio_data, sr = soundfile.read(input_file_path, dtype="float64")
             if audio_data.ndim > 1:
                 audio_data = np.mean(audio_data, axis=1)
-        except Exception as e: # pylint: disable=broad-except
-            logging.error(
+        except (OSError, RuntimeError) as e: # pylint: disable=broad-except
+            logger.error(
                 "[%s] Error reading audio file %s: %s", self.stage_name, input_file_path, e
             )
             return self._copy_with_suffix(input_file_path, "adjustment_failed_load")
 
         if not evaluation_result.stabs:
-            logging.info(
+            logger.info(
                 "[%s] No stabs in evaluation_result. Skipping adjustment.", self.stage_name
             )
             return self._copy_with_suffix(input_file_path, "adjusted_no_stabs")
@@ -334,7 +331,7 @@ class SilenceAndStabAdjustmentStage(ProcessingStage):
             )
 
             if stab_copy.end_sample <= stab_copy.start_sample:
-                logging.warning(
+                logger.warning(
                     "[%s] Stab %s has zero or negative length after boundary correction. "
                     "Original start: %s, end: %s. Skipping.",
                     self.stage_name, i + 1, original_start, original_end
@@ -369,7 +366,7 @@ class SilenceAndStabAdjustmentStage(ProcessingStage):
                 stab_copy.end_sample = stab_copy.start_sample + int(0.01 * sr)
                 stab_copy.end_sample = min(stab_copy.end_sample, len(audio_data))
                 if stab_copy.end_sample <= stab_copy.start_sample:
-                    logging.warning(
+                    logger.warning(
                         "[%s] Stab %s collapsed or invalid after ZC adjustment. Skipping.",
                         self.stage_name, i + 1
                     )
@@ -404,7 +401,7 @@ class SilenceAndStabAdjustmentStage(ProcessingStage):
                     current_sample_offset += len(silent_segment)
 
         if not processed_segments:
-            logging.info(
+            logger.info(
                 "[%s] No segments processed. Output is copy of input.", self.stage_name
             )
             final_audio_data = np.copy(audio_data)
@@ -430,16 +427,16 @@ class SilenceAndStabAdjustmentStage(ProcessingStage):
 class MetadataUpdateStage(ProcessingStage):
     """Stage for updating WAV metadata (tags, comments)."""
 
-    def __init__(self, working_dir: str, config: Optional[Dict[str, Any]] = None):
+    def __init__(self, working_dir: str, config: dict[str, Any] | None = None):
         super().__init__(working_dir, stage_name="MetadataUpdateStage")
         self.config = config or {}
 
 
     # pylint: disable=too-many-branches,too-many-statements # Refactor if it gets too complex
-    def process( # noqa: C901
+    def process(
         self, input_file_path: str, evaluation_result: VocalChopEvaluationResult
     ) -> str:
-        logging.info("[%s] Processing %s...", self.stage_name, input_file_path)
+        logger.info("[%s] Processing %s...", self.stage_name, input_file_path)
         output_file_path = self._copy_with_suffix(input_file_path, "meta_updated")
 
         # Prepare a detailed comment string
@@ -492,10 +489,10 @@ class MetadataUpdateStage(ProcessingStage):
         )
 
         if success:
-            logging.info("[%s] Standard metadata (comment, software) written to %s.",
+            logger.info("[%s] Standard metadata (comment, software) written to %s.",
                          self.stage_name, output_file_path)
         else:
-            logging.warning("[%s] Failed to write some or all standard metadata to %s.",
+            logger.warning("[%s] Failed to write some or all standard metadata to %s.",
                             self.stage_name, output_file_path)
             evaluation_result.issues.append(
                 f"[{self.stage_name}] Failed to write all standard metadata tags."
@@ -512,19 +509,19 @@ class VocalChopPerfectionWorkflow:
     """Orchestrates the vocal chop perfection processing stages."""
 
     def __init__(
-        self, initial_file_path: str, evaluation_result: VocalChopEvaluationResult, config: Optional[dict] = None
+        self, initial_file_path: str, evaluation_result: VocalChopEvaluationResult, config: dict | None = None
     ):
         self.initial_file_path = initial_file_path
         self.evaluation_result = evaluation_result
         self.config = config or {}
-        self.stages: List[Type[ProcessingStage]] = [
+        self.stages: list[type[ProcessingStage]] = [
             DenoisingStage,
             ClickPopRemovalStage,
             SilenceAndStabAdjustmentStage,
             MetadataUpdateStage,
         ]
 
-    def run(self, output_dir: str) -> Tuple[str, str]:
+    def run(self, output_dir: str) -> tuple[str, str]:
         """
         Runs the full perfection workflow.
         Returns a tuple: (path_to_final_perfected_file, path_to_working_directory_for_intermediates).
@@ -539,8 +536,8 @@ class VocalChopPerfectionWorkflow:
         if not os.path.exists(run_working_dir):
             os.makedirs(run_working_dir, exist_ok=True)
 
-        logging.info("Starting Vocal Chop Perfection Workflow for: %s", self.initial_file_path)
-        logging.info("Intermediate files will be stored in: %s", run_working_dir)
+        logger.info("Starting Vocal Chop Perfection Workflow for: %s", self.initial_file_path)
+        logger.info("Intermediate files will be stored in: %s", run_working_dir)
 
         current_file_path = self.initial_file_path
 
@@ -552,13 +549,13 @@ class VocalChopPerfectionWorkflow:
                 current_file_path = stage_instance.process(
                     current_file_path, self.evaluation_result
                 )
-                logging.info(
+                logger.info(
                     "Finished stage: %s, output: %s",
                     stage_instance.stage_name, current_file_path
                 )
-            except Exception as e: # pylint: disable=broad-except
-                logging.error("Error during stage %s: %s", stage_instance.stage_name, e)
-                logging.error(
+            except Exception as e:  # noqa: BLE001 - any stage failure must halt the workflow cleanly
+                logger.error("Error during stage %s: %s", stage_instance.stage_name, e)
+                logger.error(
                     "Workflow halted due to error in stage %s.", stage_instance.stage_name
                 )
                 return current_file_path, run_working_dir
@@ -568,11 +565,11 @@ class VocalChopPerfectionWorkflow:
 
         try:
             shutil.copy(current_file_path, final_output_path)
-            logging.info(
+            logger.info(
                 "Successfully perfected vocal chop. Final output: %s", final_output_path
             )
-        except Exception as e: # pylint: disable=broad-except
-            logging.error(
+        except OSError as e: # pylint: disable=broad-except
+            logger.error(
                 "Error copying final perfected file from %s to %s: %s",
                 current_file_path,
                 final_output_path,
@@ -587,8 +584,7 @@ if __name__ == "__main__":
     # Basic logging setup for the __main__ example
     logging.basicConfig(level=logging.INFO, format='%(levelname)s: %(message)s')
 
-    # This is a placeholder for a real VocalChopEvaluationResult
-    # In a real scenario, this would be populated by VocalChopEvaluator
+    # Demo-only evaluation result; in production this is built by VocalChopEvaluator
     MOCK_EVAL_RESULT = VocalChopEvaluationResult(file_path="test.wav")
     MOCK_EVAL_RESULT.denoising_recommended = True
     MOCK_EVAL_RESULT.click_pop_detected = True
@@ -599,9 +595,9 @@ if __name__ == "__main__":
         try:
             dummy_audio_data = np.random.rand(44100 * 2).astype(np.float32)
             soundfile.write(DUMMY_TEST_FILE, dummy_audio_data, 44100)
-            logging.info("Created dummy %s for example usage.", DUMMY_TEST_FILE)
-        except Exception as e: # pylint: disable=broad-except
-            logging.error("Could not create dummy %s: %s", DUMMY_TEST_FILE, e)
+            logger.info("Created dummy %s for example usage.", DUMMY_TEST_FILE)
+        except (OSError, RuntimeError) as e: # pylint: disable=broad-except
+            logger.error("Could not create dummy %s: %s", DUMMY_TEST_FILE, e)
 
     if os.path.exists(DUMMY_TEST_FILE):
         OUTPUT_DIR_EXAMPLE = "output_perfection" # Renamed to avoid conflict
@@ -612,8 +608,8 @@ if __name__ == "__main__":
             initial_file_path=DUMMY_TEST_FILE, evaluation_result=MOCK_EVAL_RESULT
         )
         final_file, intermediates_dir = workflow.run(output_dir=OUTPUT_DIR_EXAMPLE)
-        logging.info("Workflow finished.")
-        logging.info("Final perfected file: %s", final_file)
-        logging.info("Intermediate files are in: %s", intermediates_dir)
+        logger.info("Workflow finished.")
+        logger.info("Final perfected file: %s", final_file)
+        logger.info("Intermediate files are in: %s", intermediates_dir)
     else:
-        logging.info("Skipping example usage as %s could not be created/found.", DUMMY_TEST_FILE)
+        logger.info("Skipping example usage as %s could not be created/found.", DUMMY_TEST_FILE)

@@ -6,25 +6,24 @@ It handles MIDI generation, quantization for looping, and saving to the project'
 """
 
 from __future__ import annotations
-import os
-import json
-import logging
-import base64
-from pathlib import Path
-from fractions import Fraction
-from datetime import datetime, timezone
-from typing import Any, List, Optional, Dict, Tuple
 
-from sqlalchemy.orm import Session
-from sqlalchemy.exc import SQLAlchemyError
+import base64
+import logging
+from datetime import UTC, datetime
+from fractions import Fraction
+from pathlib import Path
+from typing import Any
+
+from amanuensis.ir import ControlEvent, NoteEvent, Part, RationalSpan, ScoreIR
+from amanuensis.services.export_service import ExportService
 
 # Amanuensis imports
 from amanuensis.services.render_service import RenderService
-from amanuensis.services.export_service import ExportService
-from amanuensis.ir import ScoreIR, NoteEvent, Part, ControlEvent, RationalSpan
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 
-from src.database.models import MidiFileModel, MidiCaptureSessionModel, MidiDeviceModel
 from src.core.project_manager import ProjectManager
+from src.database.models import MidiCaptureSessionModel, MidiDeviceModel, MidiFileModel
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +49,7 @@ class AmanuensisService:
         label: str,
         engine_id: str = "bass",
         **kwargs
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         Generates a monophonic MIDI loop.
 
@@ -71,7 +70,7 @@ class AmanuensisService:
         label: str,
         engine_id: str = "kapellmeister",
         **kwargs
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         Generates a polyphonic MIDI loop.
 
@@ -94,7 +93,7 @@ class AmanuensisService:
         count: int = 4,
         base_seed: int = 42,
         **kwargs
-    ) -> List[Dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
         """
         Generates a set of variations for a MIDI loop.
 
@@ -135,14 +134,14 @@ class AmanuensisService:
         tempo: float = 120.0,
         bars: int = 4,
         seed: int = 42,
-        chords: Optional[List[Dict[str, str]]] = None,
-        engine_options: Optional[Dict[str, Any]] = None,
-        quantize_grid: Optional[Fraction] = Fraction(1, 4),
+        chords: list[dict[str, str]] | None = None,
+        engine_options: dict[str, Any] | None = None,
+        quantize_grid: Fraction | None = Fraction(1, 4),
         loop_strict: bool = True,
         max_tweak_passes: int = 2,
         min_loop_fitness: float = 0.7,
-        export_options: Optional[Dict[str, Any]] = None
-    ) -> Dict[str, Any]:
+        export_options: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         """
         Internal method to render MIDI and save it to disk and DB.
         """
@@ -214,7 +213,7 @@ class AmanuensisService:
         if export_options:
             hw_export.update(export_options)
 
-        result, _, _ = self.export_svc.export_midi(
+        _result, _, _ = self.export_svc.export_midi(
             best_score, midi_dir, filename, **hw_export
         )
 
@@ -233,13 +232,13 @@ class AmanuensisService:
 
             # 2. Create a session for this generation
             # We use a timestamp to make it unique or just group by label
-            session_name = f"Amanuensis Generation {label} {datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}"
+            session_name = f"Amanuensis Generation {label} {datetime.now(UTC).strftime('%Y%m%d_%H%M%S')}"
             session = MidiCaptureSessionModel(
                 project_id=project_id,
                 name=session_name,
                 status="completed",
-                start_time=datetime.now(timezone.utc),
-                end_time=datetime.now(timezone.utc)
+                start_time=datetime.now(UTC),
+                end_time=datetime.now(UTC)
             )
             self.db.add(session)
             self.db.flush()
@@ -361,10 +360,7 @@ class AmanuensisService:
 
                     end = start + dur
 
-                    if strict and end > loop_dur:
-                        end = loop_dur
-                        events_clipped += 1
-                    elif end > loop_dur and grid and end - loop_dur < grid:
+                    if strict and end > loop_dur or end > loop_dur and grid and end - loop_dur < grid:
                         end = loop_dur
                         events_clipped += 1
 

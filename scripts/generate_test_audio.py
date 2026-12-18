@@ -8,9 +8,10 @@ This script creates audio files with different sections that should be detected 
 """
 
 import os
+
 import numpy as np
 import soundfile as sf
-from scipy import signal
+
 
 def generate_sine_wave(freq, duration, sample_rate=44100, amplitude=0.5):
     """Generate a sine wave with the given frequency and duration."""
@@ -56,8 +57,7 @@ def generate_test_audio(output_path, bpm=120, sample_rate=44100):
         
         start = i * spb // 2
         end = start + int(duration * sample_rate)
-        if end > length:
-            end = length
+        end = min(end, length)
         
         t = np.linspace(0, duration, end - start, endpoint=False)
         note = 0.3 * np.sin(2 * np.pi * note_freq * t)

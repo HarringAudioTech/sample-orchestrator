@@ -1,8 +1,8 @@
+import json
 import logging
 import time
-import json
 from pathlib import Path
-from typing import Optional, Dict, Any, List
+from typing import Any
 
 import mido
 from sqlalchemy.orm import Session
@@ -10,10 +10,13 @@ from sqlalchemy.orm import Session
 from src.core.amanuensis_service import AmanuensisService
 from src.core.audio_recorder import AudioRecorder
 from src.core.patchlab_service import PatchlabService
-from src.core.project_manager import ProjectManager
 from src.database.models import (
-    RecordingModel, SampleModel, SampleType, SampleStatus,
-    LoopGenerationConfigModel, LoopRenderingConfigModel
+    LoopGenerationConfigModel,
+    LoopRenderingConfigModel,
+    RecordingModel,
+    SampleModel,
+    SampleStatus,
+    SampleType,
 )
 
 logger = logging.getLogger(__name__)
@@ -42,12 +45,12 @@ class LoopOrchestrator:
         label: str,
         engine_id: str,
         midi_port: str,
-        audio_device_index: Optional[int] = None,
-        patch_data: Optional[Dict[str, Any]] = None,
+        audio_device_index: int | None = None,
+        patch_data: dict[str, Any] | None = None,
         capture_tail_seconds: float = 2.0,
-        tags: Optional[Dict[str, Any]] = None,
+        tags: dict[str, Any] | None = None,
         **kwargs
-    ) -> Dict[str, Any]:
+    ) -> dict[str, Any]:
         """
         Generates a MIDI loop, plays it to a synth, and records the audio output.
         """
@@ -86,7 +89,7 @@ class LoopOrchestrator:
                 # Capture tail
                 logger.info(f"MIDI finished. Capturing tail for {capture_tail_seconds}s...")
                 time.sleep(capture_tail_seconds)
-        except Exception as e:
+        except (OSError, RuntimeError, mido.MidiDevError) as e:
             logger.error(f"Error during MIDI playback or capture: {e}")
         finally:
             # 5. Stop Recording
@@ -158,9 +161,9 @@ class LoopOrchestrator:
         project_id: int,
         rule_id: int,
         render_config_id: int,
-        engine_id: Optional[str] = None,
-        base_seed: Optional[int] = None
-    ) -> List[Dict[str, Any]]:
+        engine_id: str | None = None,
+        base_seed: int | None = None
+    ) -> list[dict[str, Any]]:
         """
         Generates loops to fulfill a specific manifest rule.
         """
@@ -213,9 +216,9 @@ class LoopOrchestrator:
         engine_id: str,
         count: int,
         midi_port: str,
-        audio_device_index: Optional[int] = None,
+        audio_device_index: int | None = None,
         **kwargs
-    ) -> List[Dict[str, Any]]:
+    ) -> list[dict[str, Any]]:
         """
         Generates and captures a batch of loops (variations).
         """
@@ -235,8 +238,8 @@ class LoopOrchestrator:
         count: int,
         gen_config_id: int,
         render_config_id: int,
-        base_seed: Optional[int] = None
-    ) -> List[Dict[str, Any]]:
+        base_seed: int | None = None
+    ) -> list[dict[str, Any]]:
         """
         Generates and captures a batch of loops using saved configurations.
         """

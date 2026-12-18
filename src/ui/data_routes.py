@@ -1,13 +1,14 @@
 """Data-related UI routes for the sample orchestrator using FastAPI and SQLModel."""
 
-from datetime import datetime
+from datetime import UTC, datetime
+
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
 from sqlmodel import Session, select
 
-from src.database.utils import get_db
 from src.database.models import RecordingModel, SampleModel
+from src.database.utils import get_db
 
 templates = Jinja2Templates(directory="src/templates")
 data_router = APIRouter(prefix="/ui/projects/{project_id}", tags=["Data"])
@@ -16,7 +17,7 @@ data_router = APIRouter(prefix="/ui/projects/{project_id}", tags=["Data"])
 async def view_recording(project_id: int, recording_id: int, request: Request, db: Session = Depends(get_db)):
     """Renders the page for viewing a single recording and its samples."""
     recording = db.get(RecordingModel, recording_id)
-    if not recording:
+    if not recording or recording.project_id != project_id:
         raise HTTPException(status_code=404, detail=f"Recording with ID {recording_id} not found.")
 
     # Explicitly query for samples
@@ -30,7 +31,7 @@ async def view_recording(project_id: int, recording_id: int, request: Request, d
             "title": f"Recording - {recording.name}",
             "recording": recording,
             "samples": samples,
-            "now": datetime.utcnow()
+            "now": datetime.now(UTC)
         }
     )
 
@@ -47,6 +48,6 @@ async def view_sample(sample_id: int, request: Request, db: Session = Depends(ge
         context={
             "title": f"Sample - {sample.id}",
             "sample": sample,
-            "now": datetime.utcnow()
+            "now": datetime.now(UTC)
         }
     )

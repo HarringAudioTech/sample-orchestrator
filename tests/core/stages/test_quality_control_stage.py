@@ -1,14 +1,14 @@
 """Tests for the QualityControlStage."""
 
 import os
-import json
-import pytest
-import numpy as np
-import soundfile as sf
 from unittest.mock import MagicMock
 
+import numpy as np
+import pytest
+import soundfile as sf
+
 from src.core.stages.quality_control_stage import QualityControlStage
-from src.database.models import RecordingModel, SampleModel
+from src.database.models import RecordingModel
 
 
 @pytest.fixture
@@ -256,3 +256,25 @@ class TestQualityControlEdgeCases:
         result = qc_stage.process(samples, {}, None)
         assert len(result) == 1
         assert "quality_score" in result[0]
+
+
+class TestRealFixtures:
+    """Quality control on a real one-shot fixture."""
+
+    FIXTURES = os.path.join(os.path.dirname(__file__), "..", "..", "..", "fixtures")
+    SNARE = os.path.join(FIXTURES, "oneshots", "WAEDMM Snare1.wav")
+
+    def test_real_one_shot_passes_qc(self, qc_stage, mock_context):
+        samples = [
+            {
+                "id": 1,
+                "file_path": self.SNARE,
+                "start_time": 0.0,
+                "end_time": 0.3,
+                "status": "processed",
+            }
+        ]
+        result = qc_stage.process(samples, {}, mock_context)
+        assert len(result) == 1
+        assert "quality_score" in result[0]
+        assert result[0]["quality_score"] > 0

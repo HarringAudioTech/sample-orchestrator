@@ -15,7 +15,6 @@ The script will output all files with potential issues and the line numbers.
 import os
 import re
 import sys
-from typing import Dict, List, Tuple, Set
 
 
 class DbSessionChecker:
@@ -48,7 +47,7 @@ class DbSessionChecker:
         }
         
         # Files that have been fixed
-        self.fixed_files: Set[str] = set()
+        self.fixed_files: set[str] = set()
 
     def should_check_file(self, file_path: str) -> bool:
         """Determine if a file should be checked.
@@ -73,7 +72,7 @@ class DbSessionChecker:
                 
         return True
 
-    def check_file(self, file_path: str) -> Dict[str, List[int]]:
+    def check_file(self, file_path: str) -> dict[str, list[int]]:
         """Check a file for database session handling issues.
         
         Args:
@@ -82,7 +81,7 @@ class DbSessionChecker:
         Returns:
             Dict[str, List[int]]: Dictionary mapping issue types to line numbers.
         """
-        issues: Dict[str, List[int]] = {pattern_name: [] for pattern_name in self.patterns}
+        issues: dict[str, list[int]] = {pattern_name: [] for pattern_name in self.patterns}
         
         try:
             with open(file_path, "r") as f:
@@ -92,18 +91,18 @@ class DbSessionChecker:
                 for pattern_name, pattern in self.patterns.items():
                     if pattern.search(line):
                         issues[pattern_name].append(i)
-        except Exception as e:
+        except (OSError, UnicodeDecodeError) as e:
             print(f"Error checking file {file_path}: {e}")
             
         return issues
 
-    def scan_directory(self) -> Dict[str, Dict[str, List[int]]]:
+    def scan_directory(self) -> dict[str, dict[str, list[int]]]:
         """Scan the root directory for database session handling issues.
         
         Returns:
             Dict[str, Dict[str, List[int]]]: Dictionary mapping file paths to issues.
         """
-        all_issues: Dict[str, Dict[str, List[int]]] = {}
+        all_issues: dict[str, dict[str, list[int]]] = {}
         
         for root, _, files in os.walk(self.root_dir):
             for file in files:
@@ -116,7 +115,7 @@ class DbSessionChecker:
                         
         return all_issues
 
-    def print_issues(self, all_issues: Dict[str, Dict[str, List[int]]]) -> None:
+    def print_issues(self, all_issues: dict[str, dict[str, list[int]]]) -> None:
         """Print all issues found.
         
         Args:
@@ -159,7 +158,7 @@ class DbSessionChecker:
         }
         return descriptions.get(pattern_name, pattern_name)
 
-    def suggest_fixes(self, all_issues: Dict[str, Dict[str, List[int]]]) -> None:
+    def suggest_fixes(self, all_issues: dict[str, dict[str, list[int]]]) -> None:
         """Suggest fixes for the issues found.
         
         Args:

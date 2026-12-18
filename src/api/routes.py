@@ -2,22 +2,21 @@
 API routes for the Sample Orchestrator using FastAPI and SQLModel.
 """
 
-import os
-import json
-from typing import List, Optional, Dict, Any
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Request
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from sqlmodel import Session, select
 from starlette.status import HTTP_201_CREATED
 
-from src.database.utils import get_db
-from src.database.models import (
-    ProjectModel, RecordingModel, SampleModel, 
-    ProjectType, LoopGenerationConfigModel, LoopRenderingConfigModel
-)
-from src.core.project_manager import ProjectManager
 from src.core.project import Project as CoreProject
+from src.core.project_manager import ProjectManager
+from src.database.models import (
+    LoopGenerationConfigModel,
+    ProjectModel,
+    ProjectType,
+    RecordingModel,
+)
+from src.database.utils import get_db
 
 api_router = APIRouter()
 
@@ -45,9 +44,9 @@ async def create_project(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
-@projects_router.get("", response_model=List[ProjectModel])
+@projects_router.get("", response_model=list[ProjectModel])
 async def list_projects(
-    project_type: Optional[ProjectType] = None,
+    project_type: ProjectType | None = None,
     db: Session = Depends(get_db)
 ):
     """Lists all projects, optionally filtered by type."""
@@ -85,8 +84,7 @@ async def add_project_recording(
     project_upload_dir.mkdir(parents=True, exist_ok=True)
     
     file_path = project_upload_dir / file.filename
-    with open(file_path, "wb") as f:
-        f.write(await file.read())
+    file_path.write_bytes(await file.read())
 
     try:
         # Add to DB via core logic
@@ -94,9 +92,13 @@ async def add_project_recording(
         recording = core_proj.add_recording(file_path=str(file_path), name=name)
         return recording
     except ValueError as e:
+        file_path.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail=str(e))
+    except Exception:
+        file_path.unlink(missing_ok=True)
+        raise
 
-@projects_router.get("/{project_id}/recordings", response_model=List[RecordingModel])
+@projects_router.get("/{project_id}/recordings", response_model=list[RecordingModel])
 async def list_project_recordings(project_id: int, db: Session = Depends(get_db)):
     """Lists all recordings for a project."""
     project = db.get(ProjectModel, project_id)
@@ -107,7 +109,7 @@ async def list_project_recordings(project_id: int, db: Session = Depends(get_db)
 # --- Config Routes ---
 configs_router = APIRouter(prefix="/configs", tags=["Configurations"])
 
-@configs_router.get("/generation", response_model=List[LoopGenerationConfigModel])
+@configs_router.get("/generation", response_model=list[LoopGenerationConfigModel])
 async def list_gen_configs(db: Session = Depends(get_db)):
     return db.exec(select(LoopGenerationConfigModel)).all()
 

@@ -3,22 +3,23 @@ Utility functions for interacting with standard audio file metadata
 using soundfile's high-level API.
 """
 import logging
-import soundfile # type: ignore # pylint: disable=import-error
+
+import soundfile  # type: ignore # pylint: disable=import-error
 
 logger = logging.getLogger(__name__)
 
 def write_standard_metadata(
     file_path: str,
-    title: str = None,
-    artist: str = None,
-    comment: str = None,
-    software: str = None,
-    copyright_str: str = None,
-    album: str = None,
-    license_str: str = None,
-    tracknumber: str = None,
-    genre: str = None,
-    date: str = None, # Added date based on common tags
+    title: str | None = None,
+    artist: str | None = None,
+    comment: str | None = None,
+    software: str | None = None,
+    copyright_str: str | None = None,
+    album: str | None = None,
+    license_str: str | None = None,
+    tracknumber: str | None = None,
+    genre: str | None = None,
+    date: str | None = None, # Added date based on common tags
 ) -> bool:
     """
     Writes standard metadata tags to an audio file using soundfile's high-level API.
@@ -55,7 +56,7 @@ def write_standard_metadata(
                             "The attribute might be read-only or not supported by the format.",
                             attr_name, file_path
                         )
-                    except Exception as e:
+                    except (OSError, RuntimeError, TypeError) as e:
                         logger.error(
                             "Error setting metadata tag '%s' in %s: %s",
                             attr_name, file_path, e
@@ -75,7 +76,7 @@ def write_standard_metadata(
     except soundfile.LibsndfileError as e:
         logger.error("LibsndfileError in write_standard_metadata for %s: %s", file_path, e)
         return False
-    except Exception as e:
+    except (OSError, RuntimeError) as e:
         logger.error("Generic exception in write_standard_metadata for %s: %s", file_path, e)
         return False
 
@@ -116,14 +117,14 @@ def read_standard_metadata(file_path: str) -> dict:
                     value = getattr(sf_obj, attr_name, None)
                     if value is not None:
                         metadata[attr_name] = value
-                except Exception as e:
+                except (AttributeError, RuntimeError) as e:
                     logger.debug(
                         "Could not read metadata tag '%s' from %s: %s",
                         attr_name, file_path, e
                     )
     except soundfile.LibsndfileError as e:
         logger.error("LibsndfileError in read_standard_metadata for %s: %s", file_path, e)
-    except Exception as e:
+    except (OSError, RuntimeError) as e:
         logger.error("Generic exception in read_standard_metadata for %s: %s", file_path, e)
     return metadata
 
@@ -139,7 +140,7 @@ if __name__ == '__main__':
         data = np.random.uniform(-0.5, 0.5, samplerate) # 1 second of audio
         soundfile.write(DUMMY_FILE, data, samplerate)
         logger.info("Created dummy file: %s", DUMMY_FILE)
-    except Exception as e:
+    except (OSError, RuntimeError) as e:
         logger.error("Could not create dummy WAV file for example: %s", e)
         # exit() # Or handle more gracefully
 
@@ -175,7 +176,7 @@ if __name__ == '__main__':
             import os
             os.remove(DUMMY_FILE)
             logger.info("Cleaned up dummy file: %s", DUMMY_FILE)
-        except Exception as e:
+        except OSError as e:
             logger.error("Could not clean up dummy file %s: %s", DUMMY_FILE, e)
     else:
         logger.error("Dummy file %s not found or is not a valid sound file.", DUMMY_FILE)

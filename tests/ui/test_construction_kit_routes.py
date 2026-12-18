@@ -2,22 +2,22 @@
 Integration tests for Construction Kit UI routes and manifest fulfillment.
 Migrated to FastAPI and SQLModel.
 """
-import pytest
 import json
+from unittest.mock import patch
+
 from fastapi.testclient import TestClient
 from sqlmodel import Session
-from unittest.mock import MagicMock, patch
 
 from src.database.models import (
-    ProjectModel, 
-    ConstructionKitProjectModel, 
-    ProjectType, 
-    RecordingModel, 
-    SampleModel, 
-    ManifestModel, 
+    ConstructionKitProjectModel,
+    LoopRenderingConfigModel,
+    ManifestModel,
     ManifestRuleModel,
-    LoopRenderingConfigModel
+    ProjectType,
+    RecordingModel,
+    SampleModel,
 )
+
 
 # --- Helper functions ---
 def create_construction_kit_project(session: Session, name: str = "Test Kit") -> ConstructionKitProjectModel:

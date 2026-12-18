@@ -2,12 +2,12 @@
 Configuration file for pytest.
 This file ensures that the src directory is in the Python path when running tests.
 """
-import os
 import sys
 from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
-from sqlmodel import SQLModel, create_engine, Session
+from sqlmodel import Session, SQLModel, create_engine
 
 # Add the project root directory to the Python path
 project_root = Path(__file__).parent.parent.resolve()
@@ -16,10 +16,19 @@ sys.path.insert(0, str(src_dir))
 
 # Mock external libraries before any imports that might use them
 import unittest.mock
+
 sys.modules['patchlab'] = unittest.mock.MagicMock()
 sys.modules['soundcard'] = unittest.mock.MagicMock()
 sys.modules['mido'] = unittest.mock.MagicMock()
 sys.modules['mido.ports'] = unittest.mock.MagicMock()
+
+@pytest.fixture(autouse=True)
+def _ensure_stage_registry():
+    """Restore STAGE_REGISTRY before every test — some suites clear it."""
+    from src.core.stages import ensure_all_stages_registered
+
+    ensure_all_stages_registered()
+
 
 @pytest.fixture(name="engine")
 def engine_fixture():

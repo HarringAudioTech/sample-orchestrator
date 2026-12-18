@@ -1,8 +1,11 @@
 import os
-import pytest
-import numpy as np
+
 import librosa
+import numpy as np
+import pytest
+
 from src.core.stages.onset_detection_stage import OnsetDetectionStage
+
 
 def test_onset_detection_zero_crossing_snapping():
     """

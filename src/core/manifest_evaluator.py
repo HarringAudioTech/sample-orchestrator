@@ -5,19 +5,19 @@ This module provides logic to match project assets (samples and MIDI) against
 manifest rules and calculate fulfillment progress.
 """
 
-from typing import Dict, Any, List, Optional, Set
-from sqlalchemy.orm import Session
 import json
 import logging
+from typing import Any
+
+from sqlalchemy.orm import Session
 
 from src.database.models import (
-    SampleModel, 
-    MidiFileModel, 
-    ManifestRuleModel, 
     ManifestModel,
-    ProjectModel,
+    ManifestRuleModel,
+    MidiCaptureSessionModel,
+    MidiFileModel,
     RecordingModel,
-    MidiCaptureSessionModel
+    SampleModel,
 )
 
 logger = logging.getLogger(__name__)
@@ -30,7 +30,7 @@ class ManifestEvaluator:
     def __init__(self, db: Session):
         self.db = db
 
-    def evaluate_project(self, project_id: int) -> Dict[str, Any]:
+    def evaluate_project(self, project_id: int) -> dict[str, Any]:
         """
         Evaluate all assets in a project against its manifest.
 
@@ -165,7 +165,7 @@ class ManifestEvaluator:
             "unassigned_assets": unassigned_assets
         }
 
-    def _matches_tags(self, asset_tags: Dict[str, Any], required_tags: Dict[str, Any]) -> bool:
+    def _matches_tags(self, asset_tags: dict[str, Any], required_tags: dict[str, Any]) -> bool:
         """
         Check if an asset's tags satisfy the required tags.
         A match occurs if all keys in required_tags exist in asset_tags and have matching values.

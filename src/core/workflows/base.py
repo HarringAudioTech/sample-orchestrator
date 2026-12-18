@@ -10,14 +10,14 @@ This module provides:
 import logging
 import re
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Type, Optional
+from typing import Any
 
 from src.core.stage_runner import execute_stage_chain
 
 logger = logging.getLogger(__name__)
 
 # --- Workflow Registry ---
-WORKFLOW_REGISTRY: Dict[str, Type["BaseWorkflow"]] = {}
+WORKFLOW_REGISTRY: dict[str, type["BaseWorkflow"]] = {}
 
 
 def _camel_to_snake(name: str) -> str:
@@ -28,7 +28,7 @@ def _camel_to_snake(name: str) -> str:
     return s3.lower()
 
 
-def register_workflow(workflow_class: Type["BaseWorkflow"]) -> None:
+def register_workflow(workflow_class: type["BaseWorkflow"]) -> None:
     """Registers a workflow class in the global WORKFLOW_REGISTRY."""
     if not issubclass(workflow_class, BaseWorkflow):
         raise TypeError(
@@ -65,25 +65,22 @@ class BaseWorkflow(ABC):
     @abstractmethod
     def name(self) -> str:
         """The unique and human-readable name of this workflow."""
-        pass
 
     @property
     @abstractmethod
     def description(self) -> str:
         """A brief description of what this workflow does."""
-        pass
 
     @property
     @abstractmethod
-    def stages_definition(self) -> List[Dict[str, Any]]:
+    def stages_definition(self) -> list[dict[str, Any]]:
         """Defines the chain of processing stages for this workflow."""
-        pass
 
     def run(
         self,
         initial_data: Any,
         initial_data_type: str,
-        context: Optional[Dict[str, Any]] = None,
+        context: dict[str, Any] | None = None,
     ) -> Any:
         """Executes the workflow's defined chain of processing stages."""
         logger.info(f"Running workflow: '{self.name}' ({self.description}).")
@@ -110,14 +107,22 @@ class ExampleSlicingWorkflow(BaseWorkflow):
 
     @property
     def description(self) -> str:
-        return "A simple example workflow that runs noise reduction (placeholder) then audio slicing."
+        return "A simple example workflow: noise gate, onset detection, slice planning, then slicing."
 
     @property
-    def stages_definition(self) -> List[Dict[str, Any]]:
+    def stages_definition(self) -> list[dict[str, Any]]:
         return [
             {
                 "stage_name": "noise_reduction",
                 "params": {"amount": 0.3, "aggressiveness": 2},
+            },
+            {
+                "stage_name": "onset_detection",
+                "params": {},
+            },
+            {
+                "stage_name": "slice_planning",
+                "params": {},
             },
             {
                 "stage_name": "slicing",
@@ -138,8 +143,16 @@ class DecentSamplerCreationWorkflow(BaseWorkflow):
         return "Slices audio and exports to a Decent Sampler (.dspreset) instrument."
 
     @property
-    def stages_definition(self) -> List[Dict[str, Any]]:
+    def stages_definition(self) -> list[dict[str, Any]]:
         return [
+            {
+                "stage_name": "onset_detection",
+                "params": {},
+            },
+            {
+                "stage_name": "slice_planning",
+                "params": {},
+            },
             {
                 "stage_name": "slicing",
                 "params": {},
