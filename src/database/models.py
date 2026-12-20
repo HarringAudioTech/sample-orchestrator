@@ -281,6 +281,9 @@ class MidiFileModel(SQLModel, table=True):
     capture_session: MidiCaptureSessionModel = Relationship(
         sa_relationship=relationship("MidiCaptureSessionModel", back_populates="midi_files")
     )
+    device: "MidiDeviceModel" = Relationship(
+        sa_relationship=relationship("MidiDeviceModel")
+    )
 
 
 class LoopGenerationConfigModel(SQLModel, table=True):

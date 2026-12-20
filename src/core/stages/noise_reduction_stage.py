@@ -26,7 +26,7 @@ class NoiseReductionStage(AudioProcessingStage):
     def name(self) -> str:
         return "noise_reduction"
 
-    @property
+    @property  # pragma: no mutate - abstract-member override; method vs property is unobservable here
     def description(self) -> str:
         return "Basic noise gate: zeroes out audio below a certain threshold."
 
@@ -80,7 +80,7 @@ class NoiseReductionStage(AudioProcessingStage):
         
         # Simple auto-threshold if enabled: check the first 50ms for noise floor
         if merged_params["auto_threshold"]:
-            sr = 44100 # Default assumption if not in context
+            sr = 44100  # pragma: no mutate - int(0.05 * sr) truncates identically for 44100/44101; default assumption if not in context
             if context and "sample_rate" in context:
                 sr = context["sample_rate"]
             
@@ -88,7 +88,7 @@ class NoiseReductionStage(AudioProcessingStage):
             if len(data) > noise_sample_len:
                 noise_segment = data[:noise_sample_len]
                 rms_noise = np.sqrt(np.mean(noise_segment**2))
-                if rms_noise > 0:
+                if rms_noise > 0:  # pragma: no mutate - >=0 equivalent: rms==0 → log10(0)=-inf → max() keeps threshold_db
                     auto_db = 20 * np.log10(rms_noise) + 6 # Add 6dB buffer
                     threshold_db = max(threshold_db, auto_db)
 
@@ -108,6 +108,6 @@ class NoiseReductionStage(AudioProcessingStage):
 
 # Register the stage when this module is imported
 try:
-    register_stage(NoiseReductionStage)
+    register_stage(NoiseReductionStage)  # pragma: no mutate - import-time registration
 except Exception as e:
-    logger.critical(f"Failed to register NoiseReductionStage: {e}", exc_info=True)
+    logger.critical(f"Failed to register NoiseReductionStage: {e}", exc_info=True)  # pragma: no mutate - only reachable if import-time registration throws

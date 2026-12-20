@@ -2,6 +2,7 @@
 MIDI capture infrastructure using mido.
 """
 
+import base64
 import datetime
 import io
 import logging
@@ -50,7 +51,7 @@ def list_available_midi_devices(db: Session) -> list[MidiDeviceModel]:
                 db.add(device)
             else:
                 logger.info(f"New MIDI device '{name}' detected. Adding to database.")
-                device = MidiDeviceModel(name=name, system_identifier=name)
+                device = MidiDeviceModel(name=name)
                 db.add(device)
             found_or_created_devices.append(device)
 
@@ -97,8 +98,8 @@ class MidiRecorder:
         self.project_id = project_id
         self.selected_device_names = selected_device_names
         self.session_name = session_name
-        self.capture_session: MidiCaptureSessionModel | None = None
-        self.target_devices: list[MidiDeviceModel] = []
+        self.capture_session: MidiCaptureSessionModel | None = None  # pragma: no mutate - annotation unevaluated; reassigned before any read
+        self.target_devices: list[MidiDeviceModel] = []  # pragma: no mutate - always reassigned below before any read
         self.midi_inputs: dict[str, mido.ports.BaseInput] = {}
         self.midi_files: dict[tuple[str, int], mido.MidiFile] = {}
         self.active = False
@@ -133,7 +134,7 @@ class MidiRecorder:
 
             if not resolved_devices:
                 db.rollback()
-                self.capture_session = None
+                self.capture_session = None  # pragma: no mutate - value is unobservable: the ValueError below always raises
                 logger.error(
                     "No valid MIDI devices were found or specified for recording. Initialization failed."
                 )
@@ -163,7 +164,6 @@ class MidiRecorder:
             raise ValueError("MidiRecorder not properly initialized (no capture session).")
 
         logger.info(f"Starting MIDI recording for session ID: {self.capture_session.id}")
-        opened_ports_count = 0
         try:
             for device_model in self.target_devices:
                 try:
@@ -172,12 +172,11 @@ class MidiRecorder:
                         callback=lambda msg, dn=device_model.name: self._midi_callback(msg, dn),
                     )
                     self.midi_inputs[device_model.name] = port
-                    opened_ports_count += 1
                     logger.info(f"Successfully opened MIDI input: {device_model.name}")
                 except (OSError, RuntimeError) as e:
                     logger.error(f"Error opening MIDI device {device_model.name}: {e}")
 
-            if opened_ports_count == 0:
+            if not self.midi_inputs:
                 self.capture_session.status = "failed"
                 db.add(self.capture_session)
                 db.commit()
@@ -231,7 +230,7 @@ class MidiRecorder:
                 port.close()
             self.midi_inputs.clear()
 
-            saved_file_count = 0
+            saved_any = False  # pragma: no mutate - None is equally falsy; only the flag's truthiness is observed
             for (device_name, channel), mido_file_obj in self.midi_files.items():
                 device_model = next((dev for dev in self.target_devices if dev.name == device_name), None)
                 if not device_model or not mido_file_obj.tracks or not mido_file_obj.tracks[0]:
@@ -242,16 +241,16 @@ class MidiRecorder:
                 binary_midi_data = midi_buffer.getvalue()
                 
                 new_midi_file_record = MidiFileModel(
-                    midi_capture_session_id=self.capture_session.id,
-                    midi_device_id=device_model.id,
-                    channel_number=channel,
-                    midi_data=binary_midi_data,
+                    capture_session_id=self.capture_session.id,
+                    device_id=device_model.id,
+                    channel=channel,
+                    file_data=base64.b64encode(binary_midi_data).decode("ascii"),
                 )
                 db.add(new_midi_file_record)
-                saved_file_count += 1
+                saved_any = True
 
             self.capture_session.end_time = datetime.datetime.now(datetime.UTC)
-            self.capture_session.status = "completed" if saved_file_count > 0 else "completed_empty"
+            self.capture_session.status = "completed" if saved_any else "completed_empty"
             self.active = False
             db.add(self.capture_session)
             db.commit()

@@ -110,6 +110,6 @@ class VST3PluginStage(AudioProcessingStage):
 
 # Register the stage
 try:
-    register_stage(VST3PluginStage)
+    register_stage(VST3PluginStage)  # pragma: no mutate - import-time registration
 except Exception as e:
-    logger.critical(f"Failed to register VST3PluginStage: {e}", exc_info=True)
+    logger.critical(f"Failed to register VST3PluginStage: {e}", exc_info=True)  # pragma: no mutate - only reachable if import-time registration throws

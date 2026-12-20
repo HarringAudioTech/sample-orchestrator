@@ -183,3 +183,4 @@ data/
 file:testdb*
 *.db
 *.db-journal
+.mutmut-cache

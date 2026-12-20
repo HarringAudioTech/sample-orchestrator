@@ -34,7 +34,7 @@ class AudioRecorder:
         self.frames: list[np.ndarray] = []
         self.is_recording = False
         self._lock = threading.Lock()
-        self._recording_thread: threading.Thread | None = None
+        self._recording_thread: threading.Thread | None = None  # pragma: no mutate - type annotation only; not runtime-enforced
         self._stop_event = threading.Event()
 
     def list_devices(self) -> list[dict[str, Any]]:

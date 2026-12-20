@@ -161,7 +161,6 @@ def execute_stage_chain(
                 current_data = _convert_data_for_stage(
                     current_data, current_type, stage_instance.input_type, context
                 )
-                current_type = stage_instance.input_type
             except TypeError:
                 logger.error(
                     f"Type mismatch for stage '{stage_name}': "
@@ -180,13 +179,8 @@ def execute_stage_chain(
                 "stage": stage_name,
                 "status": "success"
             })
-        except Exception as e:
+        except Exception:
             logger.exception(f"Error in stage '{stage_name}'")
-            execution_results.append({
-                "stage": stage_name,
-                "status": "error",
-                "error": str(e)
-            })
             raise
             
     return {

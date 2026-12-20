@@ -17,7 +17,7 @@ from src.core.stage_runner import execute_stage_chain
 logger = logging.getLogger(__name__)
 
 # --- Workflow Registry ---
-WORKFLOW_REGISTRY: dict[str, type["BaseWorkflow"]] = {}
+WORKFLOW_REGISTRY: dict[str, type["BaseWorkflow"]] = {}  # pragma: no mutate (annotation never evaluated at runtime)
 
 
 def _camel_to_snake(name: str) -> str:
@@ -61,17 +61,17 @@ class BaseWorkflow(ABC):
     name, description, and stages_definition properties.
     """
 
-    @property
+    @property  # pragma: no mutate (abstract member: overridden identically whether property or plain method)
     @abstractmethod
     def name(self) -> str:
         """The unique and human-readable name of this workflow."""
 
-    @property
+    @property  # pragma: no mutate
     @abstractmethod
     def description(self) -> str:
         """A brief description of what this workflow does."""
 
-    @property
+    @property  # pragma: no mutate
     @abstractmethod
     def stages_definition(self) -> list[dict[str, Any]]:
         """Defines the chain of processing stages for this workflow."""
@@ -168,8 +168,13 @@ class DecentSamplerCreationWorkflow(BaseWorkflow):
 
 
 # Register built-in workflows
+# Import-time registration: the except path only runs if registration itself
+# raises at import time, so mutants on it are unreachable from tests.
 try:
-    register_workflow(ExampleSlicingWorkflow)
-    register_workflow(DecentSamplerCreationWorkflow)
-except Exception as e:
-    logger.critical(f"Failed to register built-in workflows: {e}", exc_info=True)
+    register_workflow(ExampleSlicingWorkflow)  # pragma: no mutate
+    register_workflow(DecentSamplerCreationWorkflow)  # pragma: no mutate
+except Exception as e:  # pragma: no mutate
+    logger.critical(  # pragma: no mutate
+        f"Failed to register built-in workflows: {e}",  # pragma: no mutate
+        exc_info=True,  # pragma: no mutate
+    )

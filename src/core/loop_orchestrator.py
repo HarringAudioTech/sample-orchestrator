@@ -61,12 +61,7 @@ class LoopOrchestrator:
 
         # 2. Setup Synth (if patch data provided)
         if patch_data:
-            # We assume patchlab is already connected or we connect here
-            # For simplicity, if not connected, we try to connect to the port
-            if not self.patchlab.device:
-                # We don't know the device type here, so we might need more info in patch_data
-                # For now, let's assume it's pre-connected or we use a default
-                pass
+            # Assumes patchlab is already connected to the target device.
             self.patchlab.load_patch(patch_data)
 
         # 3. Start Recording
@@ -89,7 +84,7 @@ class LoopOrchestrator:
                 # Capture tail
                 logger.info(f"MIDI finished. Capturing tail for {capture_tail_seconds}s...")
                 time.sleep(capture_tail_seconds)
-        except (OSError, RuntimeError, mido.MidiDevError) as e:
+        except (OSError, RuntimeError) as e:
             logger.error(f"Error during MIDI playback or capture: {e}")
         finally:
             # 5. Stop Recording

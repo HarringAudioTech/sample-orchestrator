@@ -125,4 +125,4 @@ class LoopDetectionStage(AudioProcessingStage):
 
 
 # Register the stage when this module is imported
-register_stage(LoopDetectionStage)
+register_stage(LoopDetectionStage)  # pragma: no mutate - import-time registration

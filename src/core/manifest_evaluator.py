@@ -5,7 +5,6 @@ This module provides logic to match project assets (samples and MIDI) against
 manifest rules and calculate fulfillment progress.
 """
 
-import json
 import logging
 from typing import Any
 
@@ -20,7 +19,7 @@ from src.database.models import (
     SampleModel,
 )
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger(__name__)  # pragma: no mutate - module logger is unused but kept for convention
 
 class ManifestEvaluator:
     """
@@ -79,20 +78,11 @@ class ManifestEvaluator:
         }
 
         for rule in rules:
-            # Ensure we have a rule object, not a tuple (sometimes happens in join queries)
-            if isinstance(rule, tuple):
-                rule = rule[0]
-                
             matching_samples = []
             matching_midi = []
-            
+
             # Extract tags for matching
             required_tags = rule.required_tags
-            if isinstance(required_tags, str):
-                try:
-                    required_tags = json.loads(required_tags)
-                except json.JSONDecodeError:
-                    required_tags = {}
             
             # Match samples
             for sample in samples:
@@ -105,12 +95,9 @@ class ManifestEvaluator:
                     })
                     fulfilled_asset_ids["samples"].add(sample.id)
 
-            # Match MIDI files
-            # Note: MidiFileModel doesn't have a direct metadata_json, 
-            # we might need to look at the capture session metadata or instrument data.
-            # For now, we'll check if the capture session has matching tags.
+            # Match MIDI files via their capture device's tags.
             for midi in midi_files:
-                session_meta = midi.capture_session.meta_data if hasattr(midi.capture_session, 'meta_data') else {}
+                session_meta = midi.device.meta_data if midi.device is not None else {}
                 if self._matches_tags(session_meta, required_tags):
                     matching_midi.append({
                         "id": midi.id,
@@ -152,12 +139,11 @@ class ManifestEvaluator:
                     "id": midi.id,
                     "name": f"MIDI Channel {midi.channel}",
                     "type": "midi",
-                    "tags": midi.capture_session.meta_data if hasattr(midi.capture_session, 'meta_data') else {}
+                    "tags": midi.device.meta_data if midi.device is not None else {}
                 })
 
-        # 5. Calculate total progress
-        total_rules = len(rules)
-        total_progress = sum(r["progress"] for r in rule_results) / total_rules if total_rules > 0 else 100
+        # 5. Calculate total progress (rules is non-empty past this point)
+        total_progress = sum(r["progress"] for r in rule_results) / len(rules)
 
         return {
             "total_progress": int(total_progress),
@@ -171,8 +157,8 @@ class ManifestEvaluator:
         A match occurs if all keys in required_tags exist in asset_tags and have matching values.
         Values are matched case-insensitively if they are strings.
         """
-        if not required_tags:
-            return False # Rule must have some requirements
+        if not isinstance(required_tags, dict) or not required_tags:
+            return False  # Rule must have some requirements
 
         for key, required_value in required_tags.items():
             if key not in asset_tags:

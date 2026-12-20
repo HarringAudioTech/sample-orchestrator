@@ -100,6 +100,16 @@ extend-immutable-calls = [
 # conftest deliberately manipulates sys.path/sys.modules before other imports
 "tests/conftest.py" = ["E402"]
 
+# Mutation testing (mutmut 2.x): scope expansion is deliberate — mutate one
+# module at a time with the test files that exercise it, and use
+# `mutmut run --use-patch-file=<patch>` to restrict to changed lines.
+[tool.mutmut]
+paths_to_mutate = "src/core/stages/intelligent_slicing_stage.py"
+runner = ".venv/bin/python -m pytest -x -q -p no:cacheprovider tests/core/stages/test_intelligent_slicing_mutants.py"
+tests_dir = "tests/"
+backup = false
+swallow_output = false
+
 [build-system]
 requires = ["poetry-core>=2.0.0,<3.0.0"]
 build-backend = "poetry.core.masonry.api"

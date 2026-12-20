@@ -193,3 +193,98 @@ class TestRealFixtures:
             assert item["metadata"]["source"] == "loop_detection"
         assert isinstance(context["loop_detection_result"], LoopDetectionResult)
         assert context["loop_detection_result"].detected_bpm > 0
+
+
+class TestExactParamsAndMetadata:
+    def test_description_exact(self, stage):
+        assert (
+            stage.description
+            == "Detects and scores multiple candidate loops from audio"
+        )
+
+    def test_default_params_exact(self, stage):
+        assert stage.default_params == {
+            "max_candidates": 5,
+            "min_loop_duration": 0.5,
+            "max_loop_duration": 32.0,
+            "min_score": 0.3,
+            "overlap_threshold": 0.5,
+            "weights": None,
+        }
+
+    def test_weights_forwarded_to_evaluator(self, stage):
+        w = {"beat_alignment": 2.0}
+        with patch(
+            "src.core.stages.loop_detection_stage.LoopEvaluator"
+        ) as MockEval:
+            MockEval.return_value.evaluate.return_value = LoopDetectionResult(
+                audio_path="/t.wav", sample_rate=SR, duration=1.0,
+                detected_bpm=120.0, selected_candidates=[],
+            )
+            stage.process("/t.wav", params={"weights": w})
+        assert MockEval.call_args.kwargs["weights"] is w
+
+    def test_evaluator_ctor_params_exact(self, stage):
+        with patch(
+            "src.core.stages.loop_detection_stage.LoopEvaluator"
+        ) as MockEval:
+            MockEval.return_value.evaluate.return_value = LoopDetectionResult(
+                audio_path="/t.wav", sample_rate=SR, duration=1.0,
+                detected_bpm=120.0, selected_candidates=[],
+            )
+            stage.process("/t.wav")
+        kw = MockEval.call_args.kwargs
+        assert kw["min_loop_duration"] == 0.5
+        assert kw["max_loop_duration"] == 32.0
+        ek = MockEval.return_value.evaluate.call_args.kwargs
+        assert ek["n"] == 5 and ek["min_score"] == 0.3
+        assert ek["overlap_threshold"] == 0.5
+
+    def test_issues_logged(self, stage, caplog):
+        import logging
+
+        with patch(
+            "src.core.stages.loop_detection_stage.LoopEvaluator"
+        ) as MockEval:
+            MockEval.return_value.evaluate.return_value = LoopDetectionResult(
+                audio_path="/t.wav", sample_rate=SR, duration=1.0,
+                detected_bpm=120.0, selected_candidates=[],
+                issues=["too short", "noisy"],
+            )
+            with caplog.at_level(
+                logging.INFO, logger="src.core.stages.loop_detection_stage"
+            ):
+                stage.process("/t.wav")
+        msgs = [r.getMessage() for r in caplog.records]
+        assert "Loop detection: too short" in msgs
+        assert "Loop detection: noisy" in msgs
+
+    def test_metadata_duration_bars_and_bpm(self, stage):
+        mock_result = LoopDetectionResult(
+            audio_path="/t.wav", sample_rate=SR, duration=8.0,
+            detected_bpm=120.0,
+            selected_candidates=[
+                ScoredLoopCandidate(
+                    candidate=LoopCandidate(
+                        start_sample=0, end_sample=2 * SR,
+                        start_time=0.0, end_time=2.0,
+                        duration=2.0, duration_bars=4.0, bpm=120.0,
+                    ),
+                    scores=LoopHeuristicScores(
+                        beat_alignment=0.9, spectral_similarity=0.8,
+                        duration_quantization=1.0, zero_crossing_cleanliness=1.0,
+                        rms_energy_consistency=0.7, onset_regularity=0.6,
+                        spectral_stability=0.5,
+                    ),
+                    overall_score=0.82, rank=1,
+                ),
+            ],
+        )
+        with patch(
+            "src.core.stages.loop_detection_stage.LoopEvaluator"
+        ) as MockEval:
+            MockEval.return_value.evaluate.return_value = mock_result
+            result = stage.process("/t.wav")
+        meta = result[0]["metadata"]
+        assert meta["duration_bars"] == 4.0
+        assert meta["bpm"] == 120.0

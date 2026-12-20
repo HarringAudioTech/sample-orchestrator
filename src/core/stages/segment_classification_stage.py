@@ -11,7 +11,6 @@ from typing import Any
 import librosa
 import numpy as np
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session
 
 from src.core.processing_stages import AudioProcessingStage
 from src.core.stage_runner import register_stage
@@ -87,7 +86,6 @@ class SegmentClassificationStage(AudioProcessingStage):
         self,
         segment: dict[str, Any],
         params: dict[str, Any],
-        project_type: str,
         audio_data: np.ndarray | None = None,
         sr: int | None = None,
     ) -> dict[str, Any]:
@@ -132,7 +130,7 @@ class SegmentClassificationStage(AudioProcessingStage):
                 segment["metadata"]["classification_reason"] = "No specific classification matched"
 
         # 2. Spectral enhancement for drum types
-        if params.get("enable_spectral_analysis", True) and audio_data is not None and sr is not None:
+        if params.get("enable_spectral_analysis", True) and audio_data is not None and sr is not None:  # pragma: no mutate - "enable_spectral_analysis" is always present in merged_params
             # Extract segment audio
             start_sample = int(segment["start_time"] * sr)
             end_sample = int(segment["end_time"] * sr)
@@ -221,17 +219,9 @@ class SegmentClassificationStage(AudioProcessingStage):
         merged_params = self.default_params.copy()
         merged_params.update(params)
 
-        project_type = merged_params.get("project_type", "sample_pack")
-        if context and "project_type" in context:
-            project_type = context["project_type"]
-
-        if hasattr(project_type, "value"):
-            project_type = project_type.value
-
         # Load audio if spectral analysis is enabled and not provided
-        audio_data = None
-        sr = None
-        if merged_params.get("enable_spectral_analysis", True):
+        audio_data = sr = None
+        if merged_params.get("enable_spectral_analysis", True):  # pragma: no mutate - key always present in merged_params
             if context and "audio_data" in context and "sample_rate" in context:
                 audio_data = context["audio_data"]
                 sr = context["sample_rate"]
@@ -243,11 +233,11 @@ class SegmentClassificationStage(AudioProcessingStage):
                     logger.warning(f"Failed to load audio for spectral analysis: {e}")
 
         classified_segments = []
-        db_session: Session | None = context.get("db_session") if context else None
+        db_session = context.get("db_session") if context else None
 
         for segment in segments:
             classified = self._classify_segment(
-                segment, merged_params, project_type, audio_data, sr
+                segment, merged_params, audio_data, sr
             )
             
             # Update database if sample_id and db_session are available

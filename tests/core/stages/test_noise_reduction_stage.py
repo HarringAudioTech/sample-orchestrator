@@ -101,3 +101,137 @@ def test_noise_reduction_stage_empty_input_array() -> None:
     output_data: np.ndarray = stage.process(empty_input_data, params, context)
     assert isinstance(output_data, np.ndarray)
     assert output_data.shape == (0,)  # Expect an empty array of the same shape
+
+
+class TestExactSpec:
+    def test_description_exact(self):
+        assert NoiseReductionStage().description == (
+            "Basic noise gate: zeroes out audio below a certain threshold."
+        )
+
+    def test_default_params_exact(self):
+        assert NoiseReductionStage().default_params == {
+            "amount": 1.0,
+            "threshold_db": -60.0,
+            "auto_threshold": True,
+            "attack_ms": 5.0,
+            "release_ms": 20.0,
+        }
+
+    def test_typeerror_exact(self, caplog):
+        stage = NoiseReductionStage()
+        with caplog.at_level(
+            logging.ERROR, logger="src.core.stages.noise_reduction_stage"
+        ), pytest.raises(TypeError) as ei:
+            stage.process([0.1], {}, {})
+        assert str(ei.value) == "Input data for noise_reduction must be a NumPy array."
+        assert any(
+            r.getMessage() == "[noise_reduction] Input data is not a NumPy array, but type: <class 'list'>"
+            for r in caplog.records
+        )
+
+    def test_gate_log_exact(self, caplog):
+        stage = NoiseReductionStage()
+        data = np.array([0.1, 0.2], dtype=np.float32)
+        with caplog.at_level(
+            logging.INFO, logger="src.core.stages.noise_reduction_stage"
+        ):
+            stage.process(data, {"auto_threshold": False, "threshold_db": -50.0})
+        assert any(
+            r.getMessage() == "[noise_reduction] Applying noise gate with threshold -50.0 dB"
+            for r in caplog.records
+        )
+
+
+class TestGatingSemantics:
+    def test_single_element_processed(self):
+        # len==0 early-return must not swallow len==1
+        stage = NoiseReductionStage()
+        data = np.array([0.2], dtype=np.float32)  # below -10dB (0.316) → gated
+        out = stage.process(data, {"auto_threshold": False, "threshold_db": -10.0})
+        assert out[0] == pytest.approx(0.0)
+
+    def test_exact_threshold_boundary(self):
+        # -20 dB → linear 0.1; a sample of exactly 0.1 is NOT gated (< vs <=)
+        stage = NoiseReductionStage()
+        data = np.array([0.1, 0.0999], dtype=np.float32)
+        out = stage.process(data, {"auto_threshold": False, "threshold_db": -20.0})
+        assert out[0] == pytest.approx(0.1)
+        assert out[1] == pytest.approx(0.0)
+
+    def test_threshold_linear_base(self):
+        # 10**(db/20): -20dB → 0.1 (an 11-base or /21 mutant shifts it)
+        stage = NoiseReductionStage()
+        data = np.array([0.095, 0.105], dtype=np.float32)
+        out = stage.process(data, {"auto_threshold": False, "threshold_db": -20.0})
+        assert out[0] == pytest.approx(0.0)   # below 0.1 → gated
+        assert out[1] == pytest.approx(0.105)  # above → passes
+
+    def test_partial_amount_multiplies(self):
+        # *= (1-amount): 0.05 * 0.5 = 0.025, not 0.5
+        stage = NoiseReductionStage()
+        data = np.array([0.05], dtype=np.float32)
+        out = stage.process(
+            data, {"auto_threshold": False, "threshold_db": -10.0, "amount": 0.5}
+        )
+        assert out[0] == pytest.approx(0.025)
+
+
+class TestAutoThreshold:
+    def _stage(self):
+        return NoiseReductionStage()
+
+    def test_none_context_uses_default_sr(self):
+        # `context and "sample_rate" in context` — None context must not crash
+        data = np.full(3000, 0.5, dtype=np.float32)
+        out = self._stage().process(
+            data, {"auto_threshold": True, "threshold_db": -60.0}, None
+        )
+        # noise floor 0.5 → auto threshold ≈ -0.02dB → 0.5 gated
+        assert np.all(out == 0)
+
+    def test_context_sample_rate_used(self):
+        # sr=8000 → noise len 400; len 2000 > 400 → auto applies
+        data = np.full(2000, 0.5, dtype=np.float32)
+        out = self._stage().process(
+            data,
+            {"auto_threshold": True, "threshold_db": -60.0},
+            {"sample_rate": 8000},
+        )
+        assert np.all(out == 0)
+        # with default 44100 the segment check would fail (2000 < 2205)
+
+    def test_noise_segment_boundary(self):
+        # len == noise_sample_len exactly → `>` (not `>=`) skips auto
+        data = np.full(2205, 0.5, dtype=np.float32)
+        out = self._stage().process(
+            data, {"auto_threshold": True, "threshold_db": -60.0}
+        )
+        np.testing.assert_array_equal(out, data)  # manual -60dB → all pass
+
+    def test_auto_threshold_exact_gating(self):
+        # rms=0.5 → auto_db = 20*log10(0.5)+6 ≈ -0.0206 → lin ≈ 0.9976
+        data = np.concatenate(
+            [
+                np.full(2206, 0.5, dtype=np.float32),  # noise region
+                np.array([0.8, 0.98, 1.05], dtype=np.float32),
+            ]
+        )
+        out = self._stage().process(
+            data, {"auto_threshold": True, "threshold_db": -60.0}
+        )
+        assert out[-3] == pytest.approx(0.0)   # 0.8 < 0.9976 gated
+        # 0.98: gated by real (lin 0.9976), passes under 21* mutant (lin 0.9637)
+        assert out[-2] == pytest.approx(0.0)
+        assert out[-1] == pytest.approx(1.05)  # 1.05 passes
+        assert out[0] == pytest.approx(0.0)
+
+    def test_rms_below_one_still_raises(self):
+        # `>0` vs `>1`: rms 0.5 ∈ (0,1] must compute auto threshold
+        data = np.concatenate(
+            [np.full(2206, 0.5, dtype=np.float32), np.array([0.9], dtype=np.float32)]
+        )
+        out = self._stage().process(
+            data, {"auto_threshold": True, "threshold_db": -60.0}
+        )
+        assert out[-1] == pytest.approx(0.0)  # 0.9 < 0.9976 → gated

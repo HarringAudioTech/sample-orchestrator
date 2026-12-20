@@ -36,7 +36,7 @@ def engine_fixture():
     import src.database.utils as db_utils
     # Use a shared in-memory database to allow multiple connections to see the same data
     engine = create_engine(
-        "sqlite:///file:testdb?mode=memory&cache=shared",
+        "sqlite:///file:testdb?mode=memory&cache=shared&uri=true",
         connect_args={"check_same_thread": False}
     )
     # Keep one connection open to keep the database alive

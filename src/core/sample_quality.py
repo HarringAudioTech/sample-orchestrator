@@ -193,38 +193,35 @@ class SampleQualityAnalyzer:
         if len(audio_data) >= 1024:
             frame_size = min(1024, len(audio_data) // 4)
             n_frames = len(audio_data) // frame_size
-            if n_frames > 1:
-                frames = audio_data[: n_frames * frame_size].reshape(n_frames, frame_size)
-                frame_rms = np.sqrt(np.mean(frames ** 2, axis=1))
-                sorted_rms = np.sort(frame_rms)
+            # n_frames is always >= 4 here (frame_size <= len // 4).
+            frames = audio_data[: n_frames * frame_size].reshape(n_frames, frame_size)
+            frame_rms = np.sqrt(np.mean(frames ** 2, axis=1))
+            sorted_rms = np.sort(frame_rms)
 
-                noise_rms = float(np.mean(sorted_rms[: max(1, n_frames // 10)]))
-                signal_rms = float(np.mean(sorted_rms[n_frames // 2 :]))
+            noise_rms = float(np.mean(sorted_rms[: max(1, n_frames // 10)]))
+            signal_rms = float(np.mean(sorted_rms[n_frames // 2 :]))
 
-                if noise_rms > 0 and signal_rms > noise_rms:
-                    report.estimated_snr_db = float(
-                        20.0 * np.log10(signal_rms / noise_rms)
-                    )
-                elif noise_rms == 0 and signal_rms > 0:
-                    report.estimated_snr_db = 96.0  # effectively clean
-                else:
-                    report.estimated_snr_db = 0.0
+            # signal_rms >= noise_rms always (sorted), so equality yields 0 dB.
+            if noise_rms > 0:
+                report.estimated_snr_db = float(
+                    20.0 * np.log10(signal_rms / noise_rms)
+                )
+            elif signal_rms > 0:
+                report.estimated_snr_db = 96.0  # effectively clean
+            else:
+                report.estimated_snr_db = 0.0
 
-                if (
-                    report.estimated_snr_db < self.min_snr_db
-                    and not report.is_silent
-                ):
-                    report.issues.append(
-                        f"Low SNR: {report.estimated_snr_db:.1f} dB "
-                        f"(minimum: {self.min_snr_db:.1f} dB)"
-                    )
+            if report.estimated_snr_db < self.min_snr_db and not report.is_silent:
+                report.issues.append(
+                    f"Low SNR: {report.estimated_snr_db:.1f} dB "
+                    f"(minimum: {self.min_snr_db:.1f} dB)"
+                )
 
         # --- Zero-crossing rate ---
-        if len(audio_data) > 1:
-            zero_crossings = np.sum(
-                np.abs(np.diff(np.sign(audio_data))) > 0
-            )
-            report.zero_crossing_rate = float(zero_crossings / len(audio_data))
+        # len >= 1 always (empty buffers return early); a 1-sample diff is
+        # empty and yields rate 0.0.
+        zero_crossings = np.count_nonzero(np.diff(np.sign(audio_data)))
+        report.zero_crossing_rate = float(zero_crossings / len(audio_data))
 
         # --- Composite quality score ---
         report.quality_score = self._compute_quality_score(report)
@@ -241,12 +238,8 @@ class SampleQualityAnalyzer:
         - Good dynamic range: 20 points
         - Good SNR: 15 points
         """
-        score = 0.0
+        score = 30.0 if not report.is_silent else 0.0
         max_score = 100.0
-
-        # Silence (30 points)
-        if not report.is_silent:
-            score += 30.0
 
         # Clipping (25 points)
         if not report.clipping_detected:
@@ -274,7 +267,7 @@ class SampleQualityAnalyzer:
         elif report.estimated_snr_db >= self.min_snr_db * 0.5:
             score += 7.0
 
-        return round(score / max_score, 3)
+        return score / max_score
 
     def analyze_file(
         self,

@@ -39,7 +39,7 @@ class QualityControlStage(AudioProcessingStage):
     def name(self) -> str:
         return "quality_control"
 
-    @property
+    @property  # pragma: no mutate - abstract-member override; method vs property is unobservable here
     def description(self) -> str:
         return "Evaluates sample quality and filters out low-quality samples."
 
@@ -246,6 +246,6 @@ class QualityControlStage(AudioProcessingStage):
 
 # Register the stage
 try:
-    register_stage(QualityControlStage)
+    register_stage(QualityControlStage)  # pragma: no mutate - import-time registration
 except Exception as e:
-    logger.critical(f"Failed to register QualityControlStage: {e}", exc_info=True)
+    logger.critical(f"Failed to register QualityControlStage: {e}", exc_info=True)  # pragma: no mutate - only reachable if import-time registration throws

@@ -52,6 +52,8 @@ class SpectralEQ:
                 }
             except (OSError, RuntimeError, ValueError) as e:
                 logger.error(f"Error analyzing {wav_path}: {e}")
+            except Exception as e:  # noqa: BLE001 - backend decoders raise non-standard errors (e.g. audioread.NoBackendError)
+                logger.error(f"Error analyzing {wav_path}: {e}")
 
         if not stems_data:
             return
@@ -64,7 +66,7 @@ class SpectralEQ:
             target_spectrum = target_info["spectrum"]
             
             # Apply basic highpass for non-bass roles
-            if target_info["role"] not in ["bass", "sub", "kick", "drums"]:
+            if target_info["role"] not in ["bass", "kick", "drums"]:
                 board.append(HighpassFilter(cutoff_frequency_hz=100.0))
 
             # Identify clashing frequencies with higher-priority stems
@@ -106,7 +108,7 @@ class SpectralEQ:
             if len(board) > 0:
                 try:
                     effected = board(target_info["y"], target_info["sr"])
-                    sf.write(str(target_path), effected.T if len(effected.shape) > 1 else effected, target_info["sr"])
+                    sf.write(str(target_path), effected.T, target_info["sr"])
                     logger.info(f"Applied EQ to {target_path.name}")
                 except (OSError, RuntimeError, ValueError) as e:
                     logger.error(f"Error applying EQ to {target_path}: {e}")
@@ -137,6 +139,7 @@ class SpectralEQ:
             "lead": 7,
             "drums": 6,
             "chords": 5,
-            "other": 4
+            # 'other' intentionally maps to the same value as the .get default
+            "other": 4  # pragma: no mutate - mutation of this key is equivalent to the default
         }
         return priorities.get(role, 4)

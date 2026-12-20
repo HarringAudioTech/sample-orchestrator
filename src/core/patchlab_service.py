@@ -20,8 +20,8 @@ class PatchlabService:
         """
         Initializes the PatchlabService.
         """
-        self.device: Any | None = None
-        self.device_type: str | None = None
+        self.device = None
+        self.device_type = None
 
     def list_ports(self) -> list[str]:
         """

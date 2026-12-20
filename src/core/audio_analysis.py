@@ -77,16 +77,13 @@ def detect_key(audio_path: str, sr: int | None = None) -> str:
         minor_third = (pitch_class + 3) % 12
         
         # Check which third is more prominent
-        if chroma_avg[major_third % 12] > chroma_avg[minor_third % 12]:
-            mode = "major"
-        else:
-            mode = "minor"
-        
+        is_major = chroma_avg[major_third] > chroma_avg[minor_third]
+
         # Map pitch class to note name
         notes = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']
         note = notes[pitch_class]
-        
-        return f"{note}{'' if mode == 'major' else 'm'}"
+
+        return f"{note}{'' if is_major else 'm'}"
     except (OSError, RuntimeError, ValueError) as e:
         logger.warning(f"Key detection failed: {e!s}")
         return ""
@@ -128,7 +125,7 @@ def detect_loop_points(
         evaluator = LoopEvaluator()
         result = evaluator.evaluate(audio_path, sr=sr, n=n, min_score=min_score)
 
-        loops: list[dict[str, int | float]] = []
+        loops: list[dict[str, int | float]] = []  # pragma: no mutate — local annotation is never evaluated at runtime
         for sc in result.selected_candidates:
             loops.append({
                 'loop_start': sc.candidate.start_sample,

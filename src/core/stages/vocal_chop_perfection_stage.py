@@ -42,6 +42,17 @@ except ImportError:
 # pylint: enable=import-error
 
 
+# Previous stage suffixes stripped when naming intermediate outputs so chained
+# processing does not produce names like original.denoised.adjusted.wav.
+_COMMON_SUFFIXES = (
+    "_denoised",
+    "_click_removed",
+    "_adjusted",
+    "_meta_updated",
+    "_perfected",
+)
+
+
 # pylint: disable=too-few-public-methods # Acceptable for this base class
 class ProcessingStage(abc.ABC):
     """Abstract base class for a processing stage in the vocal chop perfection workflow."""
@@ -50,8 +61,7 @@ class ProcessingStage(abc.ABC):
         self.working_dir = working_dir
         self.stage_name = stage_name if stage_name else self.__class__.__name__
         self.config = config or {}
-        if not os.path.exists(self.working_dir):
-            os.makedirs(self.working_dir, exist_ok=True)
+        os.makedirs(self.working_dir, exist_ok=True)
 
     def _save_intermediate(
         self, audio_data: np.ndarray, sr: int, original_file_path: str, suffix: str
@@ -63,14 +73,7 @@ class ProcessingStage(abc.ABC):
         original_filename = os.path.basename(original_file_path)
         base, _ = os.path.splitext(original_filename)
         # Remove common previous suffixes to avoid original.stage1.stage2.wav
-        common_suffixes = [
-            "_denoised",
-            "_click_removed",
-            "_adjusted",
-            "_meta_updated",
-            "_perfected",
-        ]
-        for s in common_suffixes:
+        for s in _COMMON_SUFFIXES:
             base = base.removesuffix(s)
 
         new_filename = f"{base}_{suffix}.wav"
@@ -94,14 +97,7 @@ class ProcessingStage(abc.ABC):
         original_filename = os.path.basename(input_file_path)
         base, ext = os.path.splitext(original_filename)
 
-        common_suffixes = [
-            "_denoised",
-            "_click_removed",
-            "_adjusted",
-            "_meta_updated",
-            "_perfected",
-        ]
-        for s in common_suffixes:
+        for s in _COMMON_SUFFIXES:
             base = base.removesuffix(s)
 
         new_filename = f"{base}_{suffix}{ext}"
@@ -266,7 +262,7 @@ class SilenceAndStabAdjustmentStage(ProcessingStage):
         Finds the closest zero-crossing to a center sample within a search window.
         Returns the index of the zero crossing within the audio_segment.
         """
-        if len(audio_segment) == 0:
+        if not audio_segment.size:
             return center_sample_in_segment
 
         start = max(0, center_sample_in_segment - search_window_samples // 2)
@@ -275,7 +271,7 @@ class SilenceAndStabAdjustmentStage(ProcessingStage):
         )
 
         windowed_segment = audio_segment[start:end]
-        if len(windowed_segment) == 0:
+        if not windowed_segment.size:
             return center_sample_in_segment
 
         zc_points = librosa.zero_crossings(windowed_segment, pad=False)
@@ -343,7 +339,7 @@ class SilenceAndStabAdjustmentStage(ProcessingStage):
                 len(audio_data), stab_copy.start_sample + zc_search_samples // 2
             )
             start_window = audio_data[search_start_begin:search_start_end]
-            if len(start_window) > 0:
+            if start_window.size:
                 relative_start_zc = self._find_closest_zero_crossing(
                     start_window,
                     stab_copy.start_sample - search_start_begin,
@@ -356,7 +352,7 @@ class SilenceAndStabAdjustmentStage(ProcessingStage):
                 len(audio_data), stab_copy.end_sample + zc_search_samples // 2
             )
             end_window = audio_data[search_end_begin:search_end_end]
-            if len(end_window) > 0:
+            if end_window.size:
                 relative_end_zc = self._find_closest_zero_crossing(
                     end_window, stab_copy.end_sample - search_end_begin, zc_search_samples
                 )
@@ -395,7 +391,7 @@ class SilenceAndStabAdjustmentStage(ProcessingStage):
 
             if i < len(evaluation_result.stabs) - 1:
                 silence_samples = int((min_silence_duration_ms / 1000.0) * sr)
-                if silence_samples > 0:
+                if silence_samples:
                     silent_segment = np.zeros(silence_samples, dtype=audio_data.dtype)
                     processed_segments.append(silent_segment)
                     current_sample_offset += len(silent_segment)
@@ -533,8 +529,7 @@ class VocalChopPerfectionWorkflow:
         run_working_dir = os.path.join(
             output_dir, f"{base_filename}_processing_intermediates"
         )
-        if not os.path.exists(run_working_dir):
-            os.makedirs(run_working_dir, exist_ok=True)
+        os.makedirs(run_working_dir, exist_ok=True)
 
         logger.info("Starting Vocal Chop Perfection Workflow for: %s", self.initial_file_path)
         logger.info("Intermediate files will be stored in: %s", run_working_dir)
@@ -578,38 +573,3 @@ class VocalChopPerfectionWorkflow:
             return current_file_path, run_working_dir
 
         return final_output_path, run_working_dir
-
-
-if __name__ == "__main__":
-    # Basic logging setup for the __main__ example
-    logging.basicConfig(level=logging.INFO, format='%(levelname)s: %(message)s')
-
-    # Demo-only evaluation result; in production this is built by VocalChopEvaluator
-    MOCK_EVAL_RESULT = VocalChopEvaluationResult(file_path="test.wav")
-    MOCK_EVAL_RESULT.denoising_recommended = True
-    MOCK_EVAL_RESULT.click_pop_detected = True
-    # ... populate other fields as needed for testing stages
-
-    DUMMY_TEST_FILE = "test.wav"
-    if not os.path.exists(DUMMY_TEST_FILE):
-        try:
-            dummy_audio_data = np.random.rand(44100 * 2).astype(np.float32)
-            soundfile.write(DUMMY_TEST_FILE, dummy_audio_data, 44100)
-            logger.info("Created dummy %s for example usage.", DUMMY_TEST_FILE)
-        except (OSError, RuntimeError) as e: # pylint: disable=broad-except
-            logger.error("Could not create dummy %s: %s", DUMMY_TEST_FILE, e)
-
-    if os.path.exists(DUMMY_TEST_FILE):
-        OUTPUT_DIR_EXAMPLE = "output_perfection" # Renamed to avoid conflict
-        if not os.path.exists(OUTPUT_DIR_EXAMPLE):
-            os.makedirs(OUTPUT_DIR_EXAMPLE, exist_ok=True)
-
-        workflow = VocalChopPerfectionWorkflow(
-            initial_file_path=DUMMY_TEST_FILE, evaluation_result=MOCK_EVAL_RESULT
-        )
-        final_file, intermediates_dir = workflow.run(output_dir=OUTPUT_DIR_EXAMPLE)
-        logger.info("Workflow finished.")
-        logger.info("Final perfected file: %s", final_file)
-        logger.info("Intermediate files are in: %s", intermediates_dir)
-    else:
-        logger.info("Skipping example usage as %s could not be created/found.", DUMMY_TEST_FILE)

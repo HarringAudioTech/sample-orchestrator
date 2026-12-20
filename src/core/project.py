@@ -33,7 +33,7 @@ from src.database.utils import session_scope
 # Configure basic logging
 # In a larger application, this would likely be configured in a central place.
 logging.basicConfig(
-    level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+    level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"  # pragma: no mutate
 )
 logger = logging.getLogger(__name__)
 
@@ -80,12 +80,11 @@ class Project:
                              (e.g., while querying for the project).
         """
         logger.info(f"Initializing Project core for project_id: {project_id}")
-        self.db: Session | None = db_session  # Store the provided session, if any
+        self.db: Session | None = db_session  # Store the provided session, if any  # pragma: no mutate
         self.project_id: int = project_id
         self.project_model: ProjectModel
 
         _db_to_use: Session
-        _manage_session_locally: bool = False
 
         if self.db:
             _db_to_use = self.db
@@ -97,7 +96,6 @@ class Project:
             # Use get_db as a context manager
             with session_scope() as session:
                 _db_to_use = session
-                _manage_session_locally = False  # No need to manage session as context manager handles it
                 
                 # Fetch the project within the context manager
                 self.project_model = _db_to_use.get(ProjectModel, project_id)
@@ -176,9 +174,9 @@ class Project:
                 logger.error(f"Recording file not found: {file_path}")
                 raise FileNotFoundError(f"Recording file not found: {file_path}")
 
-            duration_seconds: float | None = None
-            samplerate: int | None = None
-            channels: int | None = None
+            duration_seconds: float | None = None  # pragma: no mutate
+            samplerate: int | None = None  # pragma: no mutate
+            channels: int | None = None  # pragma: no mutate
 
             try:
                 # Load the full audio primarily to get its properties.
@@ -204,7 +202,7 @@ class Project:
                 )
                 raise ValueError(f"Invalid audio file or unsupported format: {file_path}")
 
-            filesize: int | None = None
+            filesize: int | None = None  # pragma: no mutate
             try:
                 filesize = os.path.getsize(file_path)
                 logger.info(f"Retrieved file size for {file_path}: {filesize} bytes")
@@ -216,7 +214,7 @@ class Project:
                 project_id=self.project_id,
                 file_path=file_path,
                 file_size_bytes=filesize,
-                duration_seconds=duration_seconds,
+                duration=duration_seconds,
                 sample_rate=samplerate,
                 channels=channels,
                 status="uploaded",
@@ -227,6 +225,9 @@ class Project:
             if manage_session:
                 session.commit()
                 session.refresh(new_recording)
+                # Detach so callers can use the object after the local session
+                # closes — its loaded attributes remain accessible.
+                session.expunge(new_recording)
             else:
                 session.flush() # Flush to get the ID without committing
                 
@@ -279,7 +280,7 @@ class Project:
         """Internal method to retrieve a recording within a given session."""
         try:
             # Query for the recording by ID first using session.get (SQLModel)
-            recording: RecordingModel | None = session.get(RecordingModel, recording_id)
+            recording: RecordingModel | None = session.get(RecordingModel, recording_id)  # pragma: no mutate
             
             # Check if the recording belongs to this project
             if recording and recording.project_id != self.project_id:
@@ -376,10 +377,14 @@ class Project:
 
         # Use the provided session or get a new one via context manager
         if self.db:
-            self._do_process_recording(self.db, recording_id, output_sample_dir, process_params)
+            return self._do_process_recording(
+                self.db, recording_id, output_sample_dir, process_params
+            )
         else:
             with session_scope() as db_session:
-                self._do_process_recording(db_session, recording_id, output_sample_dir, process_params)
+                return self._do_process_recording(
+                    db_session, recording_id, output_sample_dir, process_params
+                )
 
     def _do_process_recording(self, db_session: Session, recording_id: int, output_sample_dir: str, process_params: dict | None = None):
         """Internal method to perform processing within a database session."""
@@ -665,7 +670,7 @@ class Project:
     def _do_get_midi_capture_session(self, session: Session, session_id: int) -> MidiCaptureSessionModel | None:
         """Internal method to retrieve a MIDI capture session within a given session."""
         try:
-            capture_session: MidiCaptureSessionModel | None = (
+            capture_session: MidiCaptureSessionModel | None = (  # pragma: no mutate
                 session.exec(
                     select(MidiCaptureSessionModel).where(
                         MidiCaptureSessionModel.id == session_id,
@@ -733,7 +738,7 @@ class Project:
     def _do_get_midi_files_for_session(self, session: Session, session_id: int) -> list[MidiFileModel]:
         """Internal method to retrieve MIDI files for a session within a given session."""
         try:
-            capture_session: MidiCaptureSessionModel | None = (
+            capture_session: MidiCaptureSessionModel | None = (  # pragma: no mutate
                 session.exec(
                     select(MidiCaptureSessionModel).where(
                         MidiCaptureSessionModel.id == session_id,

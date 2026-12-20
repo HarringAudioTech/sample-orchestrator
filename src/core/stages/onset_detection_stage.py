@@ -131,6 +131,8 @@ class OnsetDetectionStage(AudioProcessingStage):
         """
         if params is None:
             params = {}
+        else:
+            params = dict(params)
             
         # Merge default params with provided params
         merged_params = self.default_params.copy()
@@ -140,11 +142,11 @@ class OnsetDetectionStage(AudioProcessingStage):
         merged_params.update(params)
         
         # Extract parameters
-        sr = merged_params.get("sr", 44100)
-        hop_length = merged_params.get("hop_length", 256)
-        n_fft = merged_params.get("n_fft", 2048)
-        snap_to_zero_crossing = merged_params.get("snap_to_zero_crossing", True)
-        detection_params = merged_params.get("detection_params", {})
+        sr = merged_params["sr"]
+        hop_length = merged_params["hop_length"]
+        n_fft = merged_params["n_fft"]
+        snap_to_zero_crossing = merged_params["snap_to_zero_crossing"]
+        detection_params = merged_params["detection_params"]
         
         try:
             # Load audio file if it's a path, otherwise use as is
@@ -181,7 +183,7 @@ class OnsetDetectionStage(AudioProcessingStage):
             
             # Normalize the detected positions to sample indices for snapping,
             # honouring the units onset_detect was asked to return.
-            units = detection_params.get("units", "frames")
+            units = detection_params.get("units", "frames")  # pragma: no mutate - "units" is always present in the merged defaults
             if units == "frames":
                 onset_samples = librosa.frames_to_samples(
                     onset_samples, hop_length=hop_length

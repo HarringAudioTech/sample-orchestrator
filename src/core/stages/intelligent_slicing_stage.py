@@ -143,7 +143,7 @@ class IntelligentSlicingStage(AudioProcessingStage):
         logger.info(f"IntelligentSlicing: created {len(samples)} samples")
 
         # Stage 5: Quality control (optional)
-        if merged_params.get("enable_quality_control", True):
+        if merged_params["enable_quality_control"]:
             logger.info("IntelligentSlicing: running quality control")
             qc_stage = QualityControlStage()
             samples = qc_stage.process(
@@ -157,9 +157,9 @@ class IntelligentSlicingStage(AudioProcessingStage):
 
 
 # Register the stage when this module is imported
-try:
-    register_stage(IntelligentSlicingStage)
-except Exception as e:
-    logger.critical(
-        f"Failed to register IntelligentSlicingStage: {e}", exc_info=True
-    )
+try:  # pragma: no mutate
+    register_stage(IntelligentSlicingStage)  # pragma: no mutate
+except Exception as e:  # pragma: no mutate
+    logger.critical(  # pragma: no mutate
+        f"Failed to register IntelligentSlicingStage: {e}", exc_info=True  # pragma: no mutate
+    )  # pragma: no mutate

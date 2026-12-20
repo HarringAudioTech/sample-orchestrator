@@ -105,7 +105,9 @@ class DecentSamplerPresetGenerator:
             return  # Stop if base directories can't be made
 
         # Copy Artwork
-        artwork_copied_successfully = False  # Initialize flag
+        artwork_copied_successfully = False  # pragma: no mutate
+        # (any falsy init is equivalent here; the truthy-init mutation is
+        #  covered by the missing-artwork test)
         if self.instrument_data.ui_background_image_path:
             source_artwork_path: str = self.instrument_data.ui_background_image_path
             artwork_filename: str = os.path.basename(source_artwork_path)

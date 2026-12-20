@@ -148,10 +148,10 @@ class AmanuensisService:
         duration_beats = self._bars_to_beats(bars, meter)
         loop_dur = Fraction(duration_beats, 4)
 
-        best_score: ScoreIR | None = None
-        best_fitness = -1.0
-        best_dropped = 0
-        best_clipped = 0
+        best_score: ScoreIR | None = None  # pragma: no mutate - annotation not evaluated at runtime
+        best_fitness = -1.0  # pragma: no mutate - any sentinel < 0 is equivalent; fitness >= 0 always replaces it on first attempt
+        best_dropped = 0  # pragma: no mutate - overwritten on first attempt before any read
+        best_clipped = 0  # pragma: no mutate - overwritten on first attempt before any read
         final_attempts = 0
 
         logger.info(f"Generating MIDI loop '{label}' with engine '{engine_id}' for project {project_id}")
@@ -325,7 +325,7 @@ class AmanuensisService:
             if n.span.start + n.span.duration > tail_start
             and n.span.start < loop_dur
         ]
-        if loop_dur > 0:
+        if loop_dur > 0:  # pragma: no mutate - at loop_dur==0 no note can satisfy start < loop_dur, so >= is equivalent
             tail_coverage = min(1.0, len(tail_notes) / max(1, len(all_notes) // 4))
         else:
             tail_coverage = 0.0

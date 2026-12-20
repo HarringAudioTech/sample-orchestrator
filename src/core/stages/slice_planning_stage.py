@@ -45,17 +45,12 @@ class SlicePlanningStage(AudioProcessingStage):
             "project_type": "sample_pack",
             "min_slice_duration": 0.05,
             "max_slice_duration": 10.0,
-            "min_silence_duration": 0.1,
             "loop_detection": {
                 "enabled": True,
                 "min_loop_length": 1.0,
                 "max_loop_length": 32.0,
-                "tempo_hint": 120.0,
-            },
-            "one_shot_detection": {
-                "enabled": True,
-                "max_duration": 5.0,
-                "min_silence_after": 0.05,
+                "max_candidates": 5,
+                "min_score": 0.3,
             },
         }
 
@@ -65,8 +60,9 @@ class SlicePlanningStage(AudioProcessingStage):
         params: dict[str, Any],
     ) -> list[dict[str, Any]]:
         """Plan slices for one-shot samples (drum hits, stabs, etc.)."""
-        min_duration = params.get("min_slice_duration", 0.05)
-        max_duration = params.get("max_slice_duration", 5.0)
+        # params is merged_params: every key below is guaranteed present.
+        min_duration = params["min_slice_duration"]
+        max_duration = params["max_slice_duration"]
 
         slices = []
         onset_times = sorted(onset_times)
@@ -79,7 +75,9 @@ class SlicePlanningStage(AudioProcessingStage):
             else:
                 end_time = start_time + max_duration
 
-            if end_time - start_time < min_duration:
+            # <= is equivalent: at duration == min_duration the extension
+            # would assign the same end_time anyway.
+            if end_time - start_time < min_duration:  # pragma: no mutate
                 end_time = start_time + min_duration
 
             slices.append(
@@ -109,21 +107,27 @@ class SlicePlanningStage(AudioProcessingStage):
         score, and select the best loop candidates.  Falls back to returning
         the full audio as a single loop when no file path is available.
         """
-        loop_params = params.get("loop_detection", {})
-        min_loop = loop_params.get("min_loop_length", 1.0)
-        max_loop = loop_params.get("max_loop_length", 32.0)
+        # Merge a user-supplied loop_detection dict over the defaults so any
+        # subset of keys works, then index directly.
+        loop_params = {
+            **self.default_params["loop_detection"],
+            **params.get("loop_detection", {}),
+        }
+        min_loop = loop_params["min_loop_length"]
+        max_loop = loop_params["max_loop_length"]
 
-        # Try heuristic loop detection when we have a file path
-        file_path = None
+        # Try heuristic loop detection when we have a file path. `None` vs ""
+        # is equivalent: both are falsy for the `if file_path` check below.
+        file_path: str | None = None  # pragma: no mutate
         if context:
             file_path = context.get("file_path") or context.get("audio_file")
 
-        if file_path:
+        if file_path and loop_params["enabled"]:
             try:
                 from src.core.loop_evaluator import LoopEvaluator
 
-                max_candidates = loop_params.get("max_candidates", 5)
-                min_score = loop_params.get("min_score", 0.3)
+                max_candidates = loop_params["max_candidates"]
+                min_score = loop_params["min_score"]
                 evaluator = LoopEvaluator(
                     min_loop_duration=min_loop,
                     max_loop_duration=max_loop,
@@ -189,15 +193,16 @@ class SlicePlanningStage(AudioProcessingStage):
         merged_params = self.default_params.copy()
         merged_params.update(params)
 
-        project_type = merged_params.get("project_type", "sample_pack")
+        project_type = merged_params["project_type"]
         if context and "project_type" in context:
             project_type = context["project_type"]
 
-        # Normalize project_type to string for comparison
-        if hasattr(project_type, "value"):
-            project_type = project_type.value
+        # ProjectType is a str-Enum, so it compares equal to its value
+        # directly — no normalization needed.
 
-        if hasattr(data, "tolist"):
+        # np.float64 already passes isinstance(t, float) below, so mutating
+        # the attribute name produces identical results for every input.
+        if hasattr(data, "tolist"):  # pragma: no mutate
             data = data.tolist()
 
         onset_times = [t for t in data if isinstance(t, (int, float))]

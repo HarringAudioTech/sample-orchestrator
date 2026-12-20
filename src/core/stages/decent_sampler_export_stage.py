@@ -118,6 +118,6 @@ class DecentSamplerExportStage(AudioProcessingStage):
 
 # Register the stage
 try:
-    register_stage(DecentSamplerExportStage)
+    register_stage(DecentSamplerExportStage)  # pragma: no mutate - import-time registration
 except Exception as e:
-    logger.critical(f"Failed to register DecentSamplerExportStage: {e}", exc_info=True)
+    logger.critical(f"Failed to register DecentSamplerExportStage: {e}", exc_info=True)  # pragma: no mutate - only reachable if import-time registration throws

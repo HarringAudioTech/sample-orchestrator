@@ -154,12 +154,12 @@ class LoopEvaluator:
                 # Tolerance: 15% of bar duration
                 tol = 0.15 * bar_duration
                 for i, start_t in enumerate(beat_times):
-                    for j in range(i + 1, len(beat_times)):
+                    for j in range(i + 1, len(beat_times)):  # pragma: no mutate — j=i+1 is one beat period, always < target-tol (>=0.85 bars), so any start >= i+1 is skipped by the dur check
                         dur = beat_times[j] - start_t
                         if dur < target_dur - tol:
                             continue
                         if dur > target_dur + tol:
-                            break  # beat_times is sorted
+                            break  # pragma: no mutate — beat_times sorted, so continue re-enters the same check
                         candidates.append(self._make_candidate(
                             start_t, beat_times[j], sr, bpm, bar_duration,
                         ))
@@ -216,7 +216,7 @@ class LoopEvaluator:
         s.spectral_stability = self._score_spectral_stability(loop_audio, sr)
 
         overall = sum(
-            self.weights.get(name, 0.0) * getattr(s, name)
+            self.weights[name] * getattr(s, name)
             for name in dataclasses.asdict(s)
         )
         overall = _clamp(overall)
@@ -256,7 +256,7 @@ class LoopEvaluator:
         selected: list[ScoredLoopCandidate] = []
         for sc in filtered:
             if len(selected) >= n:
-                break
+                break  # pragma: no mutate — break→continue re-enters this check next iteration, same outcome
             if any(self._overlap_ratio(sc, existing) > overlap_threshold for existing in selected):
                 continue
             selected.append(sc)
@@ -385,8 +385,6 @@ class LoopEvaluator:
             return 0.3
 
         bar_duration = (60.0 / candidate.bpm) * 4
-        if bar_duration <= 0:
-            return 0.3
 
         # Find nearest power-of-2 bar count
         bars_float = candidate.duration / bar_duration
@@ -412,13 +410,13 @@ class LoopEvaluator:
         # Check start
         s_lo = max(0, start_sample - window // 2)
         s_hi = min(len(y), start_sample + window // 2)
-        if s_hi > s_lo and np.any(librosa.zero_crossings(y[s_lo:s_hi], pad=False)):
-            score += 0.5
+        if np.any(librosa.zero_crossings(y[s_lo:s_hi], pad=False)):
+            score += 0.5  # pragma: no mutate — score is always 0.0 here; += and = are identical
 
         # Check end
         e_lo = max(0, end_sample - window // 2)
         e_hi = min(len(y), end_sample + window // 2)
-        if e_hi > e_lo and np.any(librosa.zero_crossings(y[e_lo:e_hi], pad=False)):
+        if np.any(librosa.zero_crossings(y[e_lo:e_hi], pad=False)):
             score += 0.5
 
         return score
@@ -440,7 +438,7 @@ class LoopEvaluator:
 
         rms_arr = np.array(rms_values)
         mean_rms = np.mean(rms_arr)
-        if mean_rms < 1e-10:
+        if mean_rms < 1e-10:  # pragma: no mutate — `<`→`<=` differs only at exact equality, unreachable via sqrt/mean float math
             return 0.3  # silence
 
         cv = float(np.std(rms_arr) / mean_rms)

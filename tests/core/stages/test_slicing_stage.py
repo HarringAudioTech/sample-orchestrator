@@ -215,6 +215,7 @@ class TestAudioFileSaving:
             sample_rate=sr,
             output_path=output_path,
             bit_depth=24,
+            normalize=True,
         )
 
         assert os.path.exists(output_path)
@@ -230,6 +231,7 @@ class TestAudioFileSaving:
             sample_rate=sr,
             output_path=output_path,
             bit_depth=16,
+            normalize=True,
         )
 
         assert os.path.exists(output_path)
