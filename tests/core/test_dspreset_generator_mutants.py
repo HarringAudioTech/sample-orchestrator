@@ -46,9 +46,7 @@ def _add_recording(session: Session, pm: ProjectModel) -> RecordingModel:
 
 
 def _add_sample(session: Session, rec: RecordingModel, name: str) -> SampleModel:
-    s = SampleModel(
-        recording_id=rec.id, name=name, file_path=str(FIXTURE_WAV)
-    )
+    s = SampleModel(recording_id=rec.id, name=name, file_path=str(FIXTURE_WAV))
     session.add(s)
     session.commit()
     session.refresh(s)
@@ -85,8 +83,11 @@ class TestGeneratePreset:
         session.refresh(vg)
         session.add(
             SampleMappingItemModel(
-                sample_id=s.id, velocity_group_id=vg.id,
-                key_range_start=36, key_range_end=48, root_note=40,
+                sample_id=s.id,
+                velocity_group_id=vg.id,
+                key_range_start=36,
+                key_range_end=48,
+                root_note=40,
             )
         )
         session.commit()
@@ -171,9 +172,7 @@ class TestGeneratePreset:
         assert sample_el.get("loKey") == "60"
         assert sample_el.get("hiKey") == "60"
 
-    def test_mapped_group_membership_uses_velocity_group_id(
-        self, session, tmp_path
-    ):
+    def test_mapped_group_membership_uses_velocity_group_id(self, session, tmp_path):
         stub = _project_stub(session)
         rec = _add_recording(session, stub.project_model)
         s = _add_sample(session, rec, "s1")
@@ -185,9 +184,7 @@ class TestGeneratePreset:
         session.refresh(vg)
         # Mapping exists but velocity_group_id is NULL -> Unassigned group.
         session.add(
-            SampleMappingItemModel(
-                sample_id=s.id, velocity_group_id=None, root_note=72
-            )
+            SampleMappingItemModel(sample_id=s.id, velocity_group_id=None, root_note=72)
         )
         session.commit()
         _gen(stub, InstrumentData(name="P", author="a"), tmp_path).generate_preset()
@@ -210,9 +207,12 @@ class TestGeneratePreset:
             "WARNING: Sample source file not found, skipping: /nonexistent/x.wav"
             in _out_lines(capsys)
         )
-        unassigned = ET.parse(
-            tmp_path / "p" / "p.dspreset"
-        ).getroot().find("groups").find("group")
+        unassigned = (
+            ET.parse(tmp_path / "p" / "p.dspreset")
+            .getroot()
+            .find("groups")
+            .find("group")
+        )
         assert unassigned.find("sample") is None
 
     def test_copy_error_reports_and_skips(self, session, tmp_path, capsys):
@@ -223,9 +223,7 @@ class TestGeneratePreset:
             "src.core.dspreset_generator.shutil.copy2",
             side_effect=OSError("disk full"),
         ):
-            _gen(
-                stub, InstrumentData(name="P", author="a"), tmp_path
-            ).generate_preset()
+            _gen(stub, InstrumentData(name="P", author="a"), tmp_path).generate_preset()
         assert (
             "ERROR: Could not copy sample file dummy_audio.wav: disk full"
             in _out_lines(capsys)
@@ -237,9 +235,7 @@ class TestGeneratePreset:
             "src.core.dspreset_generator.os.makedirs",
             side_effect=OSError("read-only"),
         ):
-            _gen(
-                stub, InstrumentData(name="P", author="a"), tmp_path
-            ).generate_preset()
+            _gen(stub, InstrumentData(name="P", author="a"), tmp_path).generate_preset()
         assert (
             "ERROR: Could not create instrument directories: read-only"
             in _out_lines(capsys)
@@ -248,16 +244,9 @@ class TestGeneratePreset:
 
     def test_write_failure_reports(self, session, tmp_path, capsys):
         stub = _project_stub(session)
-        with patch.object(
-            ET.ElementTree, "write", side_effect=OSError("no space")
-        ):
-            _gen(
-                stub, InstrumentData(name="P", author="a"), tmp_path
-            ).generate_preset()
-        assert (
-            "ERROR: Could not write .dspreset file: no space"
-            in _out_lines(capsys)
-        )
+        with patch.object(ET.ElementTree, "write", side_effect=OSError("no space")):
+            _gen(stub, InstrumentData(name="P", author="a"), tmp_path).generate_preset()
+        assert "ERROR: Could not write .dspreset file: no space" in _out_lines(capsys)
 
     def test_artwork_copied_and_in_ui(self, session, tmp_path, capsys):
         stub = _project_stub(session)
@@ -265,9 +254,7 @@ class TestGeneratePreset:
         art.write_bytes(b"\x89PNG")
         _gen(
             stub,
-            InstrumentData(
-                name="P", author="a", ui_background_image_path=str(art)
-            ),
+            InstrumentData(name="P", author="a", ui_background_image_path=str(art)),
             tmp_path / "out",
         ).generate_preset()
         inst_dir = tmp_path / "out" / "p"
@@ -288,9 +275,8 @@ class TestGeneratePreset:
             InstrumentData(name="P", author="a", ui_background_image_path=missing),
             tmp_path,
         ).generate_preset()
-        assert (
-            f"WARNING: Artwork source file not found: {missing}"
-            in _out_lines(capsys)
+        assert f"WARNING: Artwork source file not found: {missing}" in _out_lines(
+            capsys
         )
         root = ET.parse(tmp_path / "p" / "p.dspreset").getroot()
         assert root.find("ui").find("tab") is None
@@ -305,15 +291,10 @@ class TestGeneratePreset:
         ):
             _gen(
                 stub,
-                InstrumentData(
-                    name="P", author="a", ui_background_image_path=str(art)
-                ),
+                InstrumentData(name="P", author="a", ui_background_image_path=str(art)),
                 tmp_path / "out",
             ).generate_preset()
-        assert (
-            "ERROR: Could not copy artwork file bg.png: denied"
-            in _out_lines(capsys)
-        )
+        assert "ERROR: Could not copy artwork file bg.png: denied" in _out_lines(capsys)
         root = ET.parse(tmp_path / "out" / "p" / "p.dspreset").getroot()
         assert root.find("ui").find("tab") is None
 
@@ -351,14 +332,77 @@ class TestGeneratePreset:
         assert len(list(groups2)) == 0
 
 
+class TestLoopAttributes:
+    def test_loop_sample_gets_loop_attributes_from_metadata(self, session, tmp_path):
+        import json
+
+        import soundfile as sf
+
+        stub = _project_stub(session)
+        rec = _add_recording(session, stub.project_model)
+        s = _add_sample(session, rec, "loop1")
+        s.sample_type = "loop"
+        s.metadata_json = json.dumps({"loop_start": 100, "loop_end": 2000})
+        session.commit()
+        _gen(stub, InstrumentData(name="P", author="a"), tmp_path).generate_preset()
+        sample_el = (
+            ET.parse(tmp_path / "p" / "p.dspreset")
+            .getroot()
+            .find("groups")
+            .find("group")
+            .find("sample")
+        )
+        assert sample_el.get("loopEnabled") == "true"
+        assert sample_el.get("loopStart") == "100"
+        assert sample_el.get("loopEnd") == "2000"
+
+        frames = sf.info(str(tmp_path / "p" / "Samples" / "dummy_audio.wav")).frames
+        assert frames > 0
+
+    def test_loop_sample_without_metadata_loops_whole_file(self, session, tmp_path):
+        import soundfile as sf
+
+        stub = _project_stub(session)
+        rec = _add_recording(session, stub.project_model)
+        s = _add_sample(session, rec, "loop1")
+        s.sample_type = "loop"
+        session.commit()
+        _gen(stub, InstrumentData(name="P", author="a"), tmp_path).generate_preset()
+        sample_el = (
+            ET.parse(tmp_path / "p" / "p.dspreset")
+            .getroot()
+            .find("groups")
+            .find("group")
+            .find("sample")
+        )
+        frames = sf.info(str(tmp_path / "p" / "Samples" / "dummy_audio.wav")).frames
+        assert sample_el.get("loopEnabled") == "true"
+        assert sample_el.get("loopStart") == "0"
+        assert sample_el.get("loopEnd") == str(frames - 1)
+
+    def test_one_shot_sample_has_no_loop_attributes(self, session, tmp_path):
+        stub = _project_stub(session)
+        rec = _add_recording(session, stub.project_model)
+        _add_sample(session, rec, "hit1")
+        _gen(stub, InstrumentData(name="P", author="a"), tmp_path).generate_preset()
+        sample_el = (
+            ET.parse(tmp_path / "p" / "p.dspreset")
+            .getroot()
+            .find("groups")
+            .find("group")
+            .find("sample")
+        )
+        assert sample_el.get("loopEnabled") is None
+        assert sample_el.get("loopStart") is None
+        assert sample_el.get("loopEnd") is None
+
+
 class TestCreateUiElement:
     def test_requires_both_path_and_copy_success(self, session, tmp_path):
         stub = _project_stub(session)
         g = _gen(
             stub,
-            InstrumentData(
-                name="P", author="a", ui_background_image_path="/x/bg.png"
-            ),
+            InstrumentData(name="P", author="a", ui_background_image_path="/x/bg.png"),
             tmp_path,
         )
         # `and` semantics: either condition alone is insufficient.
@@ -377,9 +421,7 @@ class TestCreateUiElement:
         stub = _project_stub(session)
         g = _gen(
             stub,
-            InstrumentData(
-                name="P", author="a", ui_background_image_path="/x/bg.png"
-            ),
+            InstrumentData(name="P", author="a", ui_background_image_path="/x/bg.png"),
             tmp_path,
         )
         ui = g._create_ui_element(artwork_successfully_copied=True)

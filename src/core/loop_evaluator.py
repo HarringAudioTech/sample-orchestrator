@@ -21,13 +21,14 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 DEFAULT_WEIGHTS: dict[str, float] = {
-    "beat_alignment": 0.20,
-    "spectral_similarity": 0.25,
-    "duration_quantization": 0.20,
+    "beat_alignment": 0.15,
+    "spectral_similarity": 0.20,
+    "duration_quantization": 0.15,
     "zero_crossing_cleanliness": 0.05,
     "rms_energy_consistency": 0.10,
-    "onset_regularity": 0.10,
+    "onset_regularity": 0.05,
     "spectral_stability": 0.10,
+    "boundary_masking": 0.20,
 }
 
 
@@ -55,6 +56,7 @@ class LoopHeuristicScores:
     rms_energy_consistency: float = 0.0
     onset_regularity: float = 0.0
     spectral_stability: float = 0.0
+    boundary_masking: float = 0.0
 
 
 @dataclasses.dataclass
@@ -85,6 +87,7 @@ class LoopDetectionResult:
 # Scoring helpers
 # ---------------------------------------------------------------------------
 
+
 def _clamp(value: float, lo: float = 0.0, hi: float = 1.0) -> float:
     return max(lo, min(hi, value))
 
@@ -101,6 +104,7 @@ def _cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
 # ---------------------------------------------------------------------------
 # LoopEvaluator
 # ---------------------------------------------------------------------------
+
 
 class LoopEvaluator:
     """Detects, scores and selects the best loop candidates from audio."""
@@ -149,20 +153,31 @@ class LoopEvaluator:
             # Beat-grid search: pair beats that are N bars apart
             for n_bars in bar_counts:
                 target_dur = n_bars * bar_duration
-                if target_dur < self.min_loop_duration or target_dur > self.max_loop_duration:
+                if (
+                    target_dur < self.min_loop_duration
+                    or target_dur > self.max_loop_duration
+                ):
                     continue
                 # Tolerance: 15% of bar duration
                 tol = 0.15 * bar_duration
                 for i, start_t in enumerate(beat_times):
-                    for j in range(i + 1, len(beat_times)):  # pragma: no mutate — j=i+1 is one beat period, always < target-tol (>=0.85 bars), so any start >= i+1 is skipped by the dur check
+                    for j in range(
+                        i + 1, len(beat_times)
+                    ):  # pragma: no mutate — j=i+1 is one beat period, always < target-tol (>=0.85 bars), so any start >= i+1 is skipped by the dur check
                         dur = beat_times[j] - start_t
                         if dur < target_dur - tol:
                             continue
                         if dur > target_dur + tol:
                             break  # pragma: no mutate — beat_times sorted, so continue re-enters the same check
-                        candidates.append(self._make_candidate(
-                            start_t, beat_times[j], sr, bpm, bar_duration,
-                        ))
+                        candidates.append(
+                            self._make_candidate(
+                                start_t,
+                                beat_times[j],
+                                sr,
+                                bpm,
+                                bar_duration,
+                            )
+                        )
                         if len(candidates) >= self.max_raw_candidates:
                             return candidates
         else:
@@ -170,15 +185,24 @@ class LoopEvaluator:
             logger.info("Fewer than 4 beats detected; using fixed-interval grid")
             for n_bars in bar_counts:
                 target_dur = n_bars * bar_duration
-                if target_dur < self.min_loop_duration or target_dur > self.max_loop_duration:
+                if (
+                    target_dur < self.min_loop_duration
+                    or target_dur > self.max_loop_duration
+                ):
                     continue
                 step = bar_duration  # step by 1 bar
                 start_t = 0.0
                 while start_t + target_dur <= audio_duration:
                     end_t = start_t + target_dur
-                    candidates.append(self._make_candidate(
-                        start_t, end_t, sr, bpm, bar_duration,
-                    ))
+                    candidates.append(
+                        self._make_candidate(
+                            start_t,
+                            end_t,
+                            sr,
+                            bpm,
+                            bar_duration,
+                        )
+                    )
                     start_t += step
                     if len(candidates) >= self.max_raw_candidates:
                         return candidates
@@ -199,7 +223,7 @@ class LoopEvaluator:
         """Score a single candidate using all heuristics."""
         s = LoopHeuristicScores()
         issues: list[str] = []
-        loop_audio = y[candidate.start_sample:candidate.end_sample]
+        loop_audio = y[candidate.start_sample : candidate.end_sample]
 
         if len(loop_audio) == 0:
             issues.append("Empty loop audio")
@@ -209,15 +233,18 @@ class LoopEvaluator:
         s.spectral_similarity = self._score_spectral_similarity(loop_audio, sr)
         s.duration_quantization = self._score_duration_quantization(candidate)
         s.zero_crossing_cleanliness = self._score_zero_crossings(
-            y, candidate.start_sample, candidate.end_sample, sr,
+            y,
+            candidate.start_sample,
+            candidate.end_sample,
+            sr,
         )
         s.rms_energy_consistency = self._score_rms_consistency(loop_audio)
         s.onset_regularity = self._score_onset_regularity(loop_audio, sr)
         s.spectral_stability = self._score_spectral_stability(loop_audio, sr)
+        s.boundary_masking = self._score_boundary_masking(loop_audio, sr)
 
         overall = sum(
-            self.weights[name] * getattr(s, name)
-            for name in dataclasses.asdict(s)
+            self.weights[name] * getattr(s, name) for name in dataclasses.asdict(s)
         )
         overall = _clamp(overall)
 
@@ -257,7 +284,10 @@ class LoopEvaluator:
         for sc in filtered:
             if len(selected) >= n:
                 break  # pragma: no mutate — break→continue re-enters this check next iteration, same outcome
-            if any(self._overlap_ratio(sc, existing) > overlap_threshold for existing in selected):
+            if any(
+                self._overlap_ratio(sc, existing) > overlap_threshold
+                for existing in selected
+            ):
                 continue
             selected.append(sc)
 
@@ -318,8 +348,9 @@ class LoopEvaluator:
         scored = self.score_candidates(candidates, y, sr)
 
         # Select best N
-        selected = self.select_best(scored, n=n, min_score=min_score,
-                                    overlap_threshold=overlap_threshold)
+        selected = self.select_best(
+            scored, n=n, min_score=min_score, overlap_threshold=overlap_threshold
+        )
 
         return LoopDetectionResult(
             audio_path=audio_path,
@@ -359,7 +390,10 @@ class LoopEvaluator:
         sr: int,
         window_ms: float = 50.0,
     ) -> float:
-        """Cosine similarity of MFCC features at loop start vs end."""
+        """Compare boundary timbre using MFCCs, not waveform continuity.
+
+        Wraparound continuity is measured separately by _score_zero_crossings.
+        """
         window_samples = max(int((window_ms / 1000.0) * sr), 512)
         if len(loop_audio) < window_samples * 2:
             return 0.0
@@ -368,12 +402,22 @@ class LoopEvaluator:
         end_window = loop_audio[-window_samples:]
 
         try:
-            mfcc_start = np.mean(librosa.feature.mfcc(
-                y=start_window, sr=sr, n_mfcc=13,
-            ), axis=1)
-            mfcc_end = np.mean(librosa.feature.mfcc(
-                y=end_window, sr=sr, n_mfcc=13,
-            ), axis=1)
+            mfcc_start = np.mean(
+                librosa.feature.mfcc(
+                    y=start_window,
+                    sr=sr,
+                    n_mfcc=13,
+                ),
+                axis=1,
+            )
+            mfcc_end = np.mean(
+                librosa.feature.mfcc(
+                    y=end_window,
+                    sr=sr,
+                    n_mfcc=13,
+                ),
+                axis=1,
+            )
         except (RuntimeError, ValueError, librosa.ParameterError):
             return 0.0
 
@@ -403,23 +447,28 @@ class LoopEvaluator:
         sr: int,
         window_ms: float = 5.0,
     ) -> float:
-        """Score whether zero crossings exist near the loop boundaries."""
-        window = max(int((window_ms / 1000.0) * sr), 1)
-        score = 0.0
-
-        # Check start
-        s_lo = max(0, start_sample - window // 2)
-        s_hi = min(len(y), start_sample + window // 2)
-        if np.any(librosa.zero_crossings(y[s_lo:s_hi], pad=False)):
-            score += 0.5  # pragma: no mutate — score is always 0.0 here; += and = are identical
-
-        # Check end
-        e_lo = max(0, end_sample - window // 2)
-        e_hi = min(len(y), end_sample + window // 2)
-        if np.any(librosa.zero_crossings(y[e_lo:e_hi], pad=False)):
-            score += 0.5
-
-        return score
+        """Score actual wraparound value and slope continuity, without moving bounds."""
+        if start_sample < 0 or end_sample > len(y):
+            return 0.0
+        audio = y[start_sample:end_sample]
+        if len(audio) < 2:
+            return 0.0
+        window = min(max(int((window_ms / 1000.0) * sr), 2), len(audio))
+        edges = np.concatenate([audio[:window], audio[-window:]])
+        amplitude_scale = max(float(np.sqrt(np.mean(edges**2))), 1e-8)
+        differences = np.concatenate(
+            [
+                np.diff(audio[:window]),
+                np.diff(audio[-window:]),
+            ]
+        )
+        slope_scale = max(float(np.sqrt(np.mean(differences**2))), 1e-8)
+        start_slope = float(audio[1] - audio[0])
+        end_slope = float(audio[-1] - audio[-2])
+        join_step = float(audio[0] - audio[-1])
+        value_error = (join_step - (start_slope + end_slope) / 2) / amplitude_scale
+        slope_error = (start_slope - end_slope) / slope_scale
+        return float(1.0 / (1.0 + 16 * value_error**2 + slope_error**2))
 
     def _score_rms_consistency(
         self,
@@ -433,12 +482,14 @@ class LoopEvaluator:
         frame_len = len(loop_audio) // n_frames
         rms_values = []
         for i in range(n_frames):
-            frame = loop_audio[i * frame_len:(i + 1) * frame_len]
-            rms_values.append(float(np.sqrt(np.mean(frame ** 2))))
+            frame = loop_audio[i * frame_len : (i + 1) * frame_len]
+            rms_values.append(float(np.sqrt(np.mean(frame**2))))
 
         rms_arr = np.array(rms_values)
         mean_rms = np.mean(rms_arr)
-        if mean_rms < 1e-10:  # pragma: no mutate — `<`→`<=` differs only at exact equality, unreachable via sqrt/mean float math
+        if (
+            mean_rms < 1e-10
+        ):  # pragma: no mutate — `<`→`<=` differs only at exact equality, unreachable via sqrt/mean float math
             return 0.3  # silence
 
         cv = float(np.std(rms_arr) / mean_rms)
@@ -452,7 +503,10 @@ class LoopEvaluator:
         """Score regularity of detected onsets within the loop."""
         try:
             onsets = librosa.onset.onset_detect(
-                y=loop_audio, sr=sr, units="time", backtrack=False,
+                y=loop_audio,
+                sr=sr,
+                units="time",
+                backtrack=False,
             )
         except (RuntimeError, ValueError, librosa.ParameterError):
             return 0.3
@@ -489,6 +543,42 @@ class LoopEvaluator:
 
         return _clamp(1.0 - normalised_flux)
 
+    def _score_boundary_masking(
+        self,
+        loop_audio: np.ndarray,
+        sr: int,
+        boundary_ms: float = 100.0,
+        hop_length: int = 512,
+    ) -> float:
+        """Score how well the loop's own content masks the wraparound seam.
+
+        A strong attack just after the loop start perceptually masks the
+        join (the listener hears a new note, not an edit).  High spectral
+        flux at the loop end means a note was truncated mid-attack, which
+        no crossfade can disguise.
+
+        Returns a neutral 0.3 when the onset envelope cannot be measured.
+        """
+        try:
+            env = librosa.onset.onset_strength(
+                y=loop_audio, sr=sr, hop_length=hop_length
+            )
+        except (RuntimeError, ValueError, librosa.ParameterError):
+            return 0.3
+
+        if env.size < 4:
+            return 0.3
+
+        peak = float(env.max())
+        if peak < 1e-8:
+            return 0.3  # silence or steady tone – nothing masks or leaks
+
+        env = env / peak
+        n_edge = max(int(round((boundary_ms / 1000.0) * sr / hop_length)), 1)
+        attack = float(env[:n_edge].max())
+        truncation = float(env[-n_edge:].max())
+        return _clamp(0.2 + 0.8 * attack - 0.4 * truncation)
+
     # ------------------------------------------------------------------
     # Utility
     # ------------------------------------------------------------------
@@ -506,7 +596,11 @@ class LoopEvaluator:
         """Detect BPM with heuristic tempo correction."""
         try:
             tempo, _ = librosa.beat.beat_track(y=y, sr=sr)
-            tempo = float(np.atleast_1d(tempo)[0]) if hasattr(tempo, '__iter__') else float(tempo)
+            tempo = (
+                float(np.atleast_1d(tempo)[0])
+                if hasattr(tempo, "__iter__")
+                else float(tempo)
+            )
             if tempo < 40:
                 tempo *= 2
             elif tempo > 200:

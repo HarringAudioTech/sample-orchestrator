@@ -68,9 +68,13 @@ class TestDefaultsAndProperties:
             "bit_depth": 24,
             "normalize": True,
             "apply_fades": True,
+            "loop_crossfade_ms": 10.0,
+            "seam_search_ms": 10.0,
+            "write_smpl_metadata": True,
             "fade_in_ms": 2,
             "fade_out_ms": 2,
             "min_sample_length_ms": 20,
+            "pre_onset_snap_ms": 5.0,
             "max_sample_length_ms": 10000,
             "librosa_onset_params": {
                 "units": "time",
@@ -113,25 +117,23 @@ class TestContextValidation:
         with pytest.raises(
             ValueError, match="^File path not found in data or context$"
         ):
-            stage.process({"not": "a path"}, {"slice_points": [{"start": 0, "end": 1}]}, ctx)
+            stage.process(
+                {"not": "a path"}, {"slice_points": [{"start": 0, "end": 1}]}, ctx
+            )
 
     def test_recording_not_found(self, stage, input_file, tmp_path):
         db = MagicMock()
         db.get.return_value = None
         ctx = _make_context(tmp_path, db_session=db, recording_id=42)
         ctx["file_path"] = input_file
-        with pytest.raises(
-            ValueError, match="^Recording with id 42 not found$"
-        ):
+        with pytest.raises(ValueError, match="^Recording with id 42 not found$"):
             stage.process(input_file, {"slice_points": [{"start": 0, "end": 0.5}]}, ctx)
 
     def test_nonexistent_file_raises(self, stage, tmp_path):
         ctx = _make_context(tmp_path)
         ctx["file_path"] = str(tmp_path / "gone.wav")
         ctx["db_session"].get.return_value = MagicMock()
-        with pytest.raises(
-            FileNotFoundError, match="^Input audio file not found"
-        ):
+        with pytest.raises(FileNotFoundError, match="^Input audio file not found"):
             stage.process(
                 str(tmp_path / "gone.wav"),
                 {"slice_points": [{"start": 0, "end": 0.5}]},
@@ -151,9 +153,7 @@ class TestSliceFiltering:
         )
         assert samples == []
 
-    def test_missing_one_bound_skipped_without_crash(
-        self, stage, input_file, tmp_path
-    ):
+    def test_missing_one_bound_skipped_without_crash(self, stage, input_file, tmp_path):
         samples = _run(
             stage,
             input_file,
@@ -187,9 +187,7 @@ class TestSliceFiltering:
         assert _run(stage, path, tmp_path, params) == []
 
     def test_max_length_skips_non_loop(self, stage, tmp_path):
-        path = _write_wav(
-            tmp_path / "in.wav", np.full(SR * 12, 0.5, dtype=np.float32)
-        )
+        path = _write_wav(tmp_path / "in.wav", np.full(SR * 12, 0.5, dtype=np.float32))
         params = {
             "slice_points": [{"start": 0.0, "end": 11.0, "type": "one_shot"}],
             "apply_fades": False,
@@ -198,9 +196,7 @@ class TestSliceFiltering:
 
     def test_max_length_boundary_exactly_10s_kept(self, stage, tmp_path):
         # Duration exactly == max (10 s) is kept (`>` not `>=`).
-        path = _write_wav(
-            tmp_path / "in.wav", np.full(SR * 12, 0.5, dtype=np.float32)
-        )
+        path = _write_wav(tmp_path / "in.wav", np.full(SR * 12, 0.5, dtype=np.float32))
         params = {
             "slice_points": [{"start": 0.0, "end": 10.0, "type": "one_shot"}],
             "apply_fades": False,
@@ -211,9 +207,7 @@ class TestSliceFiltering:
     def test_max_length_just_over_default_skipped(self, stage, tmp_path):
         # 440700 samples = 9.9932 s: under the real 10.0 s max but over the
         # mutated 10000/1001 = 9.99001 s — pins the /1000.0 divisor.
-        path = _write_wav(
-            tmp_path / "in.wav", np.full(440700, 0.5, dtype=np.float32)
-        )
+        path = _write_wav(tmp_path / "in.wav", np.full(440700, 0.5, dtype=np.float32))
         params = {
             "slice_points": [{"start": 0.0, "end": 440700 / SR, "type": "one_shot"}],
             "apply_fades": False,
@@ -232,9 +226,7 @@ class TestSliceFiltering:
         assert len(samples) == 1
 
     def test_loop_exempt_from_max_length(self, stage, tmp_path):
-        path = _write_wav(
-            tmp_path / "in.wav", np.full(SR * 12, 0.5, dtype=np.float32)
-        )
+        path = _write_wav(tmp_path / "in.wav", np.full(SR * 12, 0.5, dtype=np.float32))
         params = {
             "slice_points": [{"start": 0.0, "end": 11.0, "type": "loop"}],
             "apply_fades": False,
@@ -260,9 +252,7 @@ class TestSliceFiltering:
 class TestOutputArtifacts:
     """Filename, subtype, normalization, and metadata assertions."""
 
-    def test_normalize_scales_to_just_under_clipping(
-        self, stage, input_file, tmp_path
-    ):
+    def test_normalize_scales_to_just_under_clipping(self, stage, input_file, tmp_path):
         samples = _run(
             stage,
             input_file,
@@ -374,9 +364,7 @@ class TestOutputArtifacts:
         assert meta["sample_rate"] == SR
         assert meta["key"] == "k"
 
-    def test_processed_slice_count_logged(
-        self, stage, input_file, tmp_path, caplog
-    ):
+    def test_processed_slice_count_logged(self, stage, input_file, tmp_path, caplog):
         import logging
 
         with caplog.at_level(logging.INFO):
@@ -446,9 +434,7 @@ class TestLogAndErrorText:
             in self._messages(caplog)
         )
 
-    def test_unsupported_bit_depth_warning(
-        self, stage, input_file, tmp_path, caplog
-    ):
+    def test_unsupported_bit_depth_warning(self, stage, input_file, tmp_path, caplog):
         import logging
 
         with caplog.at_level(logging.WARNING):
@@ -462,9 +448,8 @@ class TestLogAndErrorText:
                     "bit_depth": 12,
                 },
             )
-        assert (
-            "Unsupported bit depth 12, defaulting to 24-bit"
-            in self._messages(caplog)
+        assert "Unsupported bit depth 12, defaulting to 24-bit" in self._messages(
+            caplog
         )
         assert sf.info(samples[0]["file_path"]).subtype == "PCM_24"
 
@@ -491,10 +476,7 @@ class TestLogAndErrorText:
                 {"apply_fades": False, "min_sample_length_ms": 0},
             )
         messages = self._messages(caplog)
-        assert (
-            "No slice points provided, detecting onsets automatically."
-            in messages
-        )
+        assert "No slice points provided, detecting onsets automatically." in messages
         assert "Detected 2 slices from audio file." in messages
 
     def test_failed_onset_detection_error(self, stage, input_file, tmp_path):
@@ -503,9 +485,7 @@ class TestLogAndErrorText:
         with patch.object(
             librosa.onset, "onset_strength", side_effect=RuntimeError("boom")
         ):
-            with pytest.raises(
-                RuntimeError, match="^Failed to detect onsets: boom$"
-            ):
+            with pytest.raises(RuntimeError, match="^Failed to detect onsets: boom$"):
                 _run(
                     stage,
                     input_file,
@@ -551,9 +531,7 @@ class TestFades:
         fade_in_n = int(0.1 * SR)
         assert y[fade_in_n - 1] == pytest.approx(0.5, abs=2e-2)
 
-    def test_fades_off_by_default_param_override(
-        self, stage, input_file, tmp_path
-    ):
+    def test_fades_off_by_default_param_override(self, stage, input_file, tmp_path):
         samples = _run(
             stage,
             input_file,
@@ -567,9 +545,7 @@ class TestFades:
         y, _ = sf.read(samples[0]["file_path"])
         assert y[0] == pytest.approx(0.5, abs=1e-3)
 
-    def test_fades_applied_when_param_omitted(
-        self, stage, input_file, tmp_path
-    ):
+    def test_fades_applied_when_param_omitted(self, stage, input_file, tmp_path):
         # apply_fades not supplied -> default True -> fade-in present.
         samples = _run(
             stage,
@@ -731,9 +707,7 @@ class TestAutoOnsetPath:
         assert len(samples) == 1
         assert samples[0]["end_time"] == pytest.approx(1.0, abs=0.02)
 
-    def test_single_onset_produces_bounded_slices(
-        self, stage, input_file, tmp_path
-    ):
+    def test_single_onset_produces_bounded_slices(self, stage, input_file, tmp_path):
         import librosa
 
         # One onset at 0.5s -> 0.0 prepended? No: onset[0]=0.5 > 0.1 -> insert
@@ -768,9 +742,7 @@ class TestAutoOnsetPath:
         # frames_to_time is mocked so the boundary value is hit precisely.
         with (
             patch.object(librosa.onset, "onset_strength", return_value=np.ones(64)),
-            patch.object(
-                librosa.onset, "onset_detect", return_value=np.array([10])
-            ),
+            patch.object(librosa.onset, "onset_detect", return_value=np.array([10])),
             patch.object(librosa, "frames_to_time", return_value=np.array([0.9])),
         ):
             samples = _run(
@@ -801,14 +773,14 @@ class TestAutoOnsetPath:
 class TestFilePathResolution:
     """context['file_path'] takes precedence over a string `data`."""
 
-    def test_context_file_path_wins_over_data(
-        self, stage, tmp_path, input_file
-    ):
+    def test_context_file_path_wins_over_data(self, stage, tmp_path, input_file):
         other = _write_wav(tmp_path / "other.wav", np.full(SR, 0.5, dtype=np.float32))
         ctx = _make_context(tmp_path)
         ctx["file_path"] = input_file  # context, not `data`
         samples = stage.process(
-            other, {"slice_points": [{"start": 0, "end": 0.5}], "apply_fades": False}, ctx
+            other,
+            {"slice_points": [{"start": 0, "end": 0.5}], "apply_fades": False},
+            ctx,
         )
         # Slice audio comes from context["file_path"], while the output
         # basename is derived from the string `data` argument.
@@ -1012,10 +984,10 @@ class TestFilePathResolution:
         path = _write_wav(tmp_path / "in.wav", np.full(SR, 0.5, dtype=np.float32))
         with (
             patch.object(librosa.onset, "onset_strength", return_value=np.ones(64)),
-            patch.object(librosa.onset, "onset_detect", return_value=np.array([10, 60])),
             patch.object(
-                librosa, "frames_to_time", return_value=np.array([0.1, 0.6])
+                librosa.onset, "onset_detect", return_value=np.array([10, 60])
             ),
+            patch.object(librosa, "frames_to_time", return_value=np.array([0.1, 0.6])),
         ):
             samples = _run(stage, path, tmp_path, {"slice_points": []})
         assert samples[0]["start_time"] == pytest.approx(0.1, abs=1e-6)
@@ -1139,9 +1111,7 @@ class TestFilePathResolution:
     def test_late_slice_above_max_length_skipped(self, stage, tmp_path):
         # (end + start) would report ~10.1s for a [5.0, 5.1] slice — the
         # difference must be what is compared against max_length.
-        path = _write_wav(
-            tmp_path / "in.wav", np.full(6 * SR, 0.5, dtype=np.float32)
-        )
+        path = _write_wav(tmp_path / "in.wav", np.full(6 * SR, 0.5, dtype=np.float32))
         samples = _run(
             stage,
             path,
@@ -1156,9 +1126,7 @@ class TestFilePathResolution:
 
 
 class TestFilePathAndFadeSurvivors:
-    def test_context_file_path_wins_over_str_data(
-        self, stage, input_file, tmp_path
-    ):
+    def test_context_file_path_wins_over_str_data(self, stage, input_file, tmp_path):
         ctx = _make_context(tmp_path)
         ctx["file_path"] = input_file
         # data is a different nonexistent path: real code keeps the ctx path
@@ -1169,9 +1137,7 @@ class TestFilePathAndFadeSurvivors:
         )
         assert len(samples) == 1
 
-    def test_str_data_used_when_no_context_path(
-        self, stage, input_file, tmp_path
-    ):
+    def test_str_data_used_when_no_context_path(self, stage, input_file, tmp_path):
         ctx = _make_context(tmp_path)  # no file_path key
         samples = stage.process(
             input_file,

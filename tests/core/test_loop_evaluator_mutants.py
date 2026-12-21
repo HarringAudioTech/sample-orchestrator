@@ -47,13 +47,14 @@ def _sc(start, end, score):
 class TestConstants:
     def test_default_weights_exact(self):
         assert DEFAULT_WEIGHTS == {
-            "beat_alignment": 0.20,
-            "spectral_similarity": 0.25,
-            "duration_quantization": 0.20,
+            "beat_alignment": 0.15,
+            "spectral_similarity": 0.20,
+            "duration_quantization": 0.15,
             "zero_crossing_cleanliness": 0.05,
             "rms_energy_consistency": 0.10,
-            "onset_regularity": 0.10,
+            "onset_regularity": 0.05,
             "spectral_stability": 0.10,
+            "boundary_masking": 0.20,
         }
 
     def test_heuristic_scores_defaults_zero(self):
@@ -62,9 +63,7 @@ class TestConstants:
             assert v == 0.0
 
     def test_scored_candidate_defaults(self):
-        sc = ScoredLoopCandidate(
-            candidate=_cand(0, 1), scores=LoopHeuristicScores()
-        )
+        sc = ScoredLoopCandidate(candidate=_cand(0, 1), scores=LoopHeuristicScores())
         assert sc.overall_score == 0.0
         assert sc.issues == []
         assert sc.rank == 0
@@ -84,7 +83,7 @@ class TestConstants:
     def test_weights_update(self):
         ev = LoopEvaluator(weights={"beat_alignment": 0.99})
         assert ev.weights["beat_alignment"] == 0.99
-        assert ev.weights["spectral_similarity"] == 0.25
+        assert ev.weights["spectral_similarity"] == 0.20
 
 
 class TestCosineSimilarity:
@@ -203,9 +202,7 @@ class TestDetectCandidates:
         with patch.object(ev, "_get_beat_times", return_value=beats):
             cands = ev.detect_candidates(np.zeros(int(SR * 20)), SR, 120.0)
         # no 10s candidate for the 1-bar target
-        assert not any(
-            c.start_time == 0.0 and c.end_time == 10.0 for c in cands
-        )
+        assert not any(c.start_time == 0.0 and c.end_time == 10.0 for c in cands)
 
     def test_max_raw_candidates_boundary(self):
         ev = LoopEvaluator(max_raw_candidates=2)
@@ -224,8 +221,7 @@ class TestDetectCandidates:
         ):
             ev.detect_candidates(np.zeros(int(SR * 6)), SR, 120.0)
         assert any(
-            r.getMessage()
-            == "Fewer than 4 beats detected; using fixed-interval grid"
+            r.getMessage() == "Fewer than 4 beats detected; using fixed-interval grid"
             for r in caplog.records
         )
 
@@ -293,7 +289,9 @@ class TestEvaluate:
         assert r.sample_rate == 0
         assert r.duration == 0.0
         assert r.detected_bpm == 0.0
-        assert r.issues == ["Failed to load audio: [Errno 2] No such file or directory: '/nonexistent/x.wav'"] or r.issues[0].startswith("Failed to load audio:")
+        assert r.issues == [
+            "Failed to load audio: [Errno 2] No such file or directory: '/nonexistent/x.wav'"
+        ] or r.issues[0].startswith("Failed to load audio:")
 
     def test_load_failure_message_prefix(self):
         ev = LoopEvaluator()
@@ -305,12 +303,8 @@ class TestEvaluate:
         y = np.zeros(int(SR * 4))
         with (
             patch(f"{MOD}.librosa.load", return_value=(y, SR)),
-            patch.object(
-                LoopEvaluator, "_detect_bpm", return_value=0.0
-            ),
-            patch.object(
-                LoopEvaluator, "_get_beat_times", return_value=np.array([])
-            ),
+            patch.object(LoopEvaluator, "_detect_bpm", return_value=0.0),
+            patch.object(LoopEvaluator, "_get_beat_times", return_value=np.array([])),
         ):
             r = ev.evaluate("x.wav")
         assert r.detected_bpm == 120.0
@@ -321,9 +315,7 @@ class TestEvaluate:
         y = np.zeros(int(SR * 4))
         with (
             patch(f"{MOD}.librosa.load", return_value=(y, SR)),
-            patch.object(
-                LoopEvaluator, "detect_candidates", return_value=[]
-            ),
+            patch.object(LoopEvaluator, "detect_candidates", return_value=[]),
             patch.object(LoopEvaluator, "_detect_bpm", return_value=120.0),
         ):
             r = ev.evaluate("x.wav")
@@ -391,9 +383,7 @@ class TestSpectralSimilarity:
     def test_mfcc_failure_returns_zero(self):
         ev = LoopEvaluator()
         y = np.zeros(2204)
-        with patch(
-            f"{MOD}.librosa.feature.mfcc", side_effect=ValueError("bad")
-        ):
+        with patch(f"{MOD}.librosa.feature.mfcc", side_effect=ValueError("bad")):
             assert ev._score_spectral_similarity(y, SR) == 0.0
 
     def test_mfcc_call_params(self):
@@ -435,47 +425,31 @@ class TestDurationQuantization:
 
 class TestZeroCrossings:
     def test_window_and_slices(self):
+        """Only the selected boundaries determine continuity."""
         ev = LoopEvaluator()
         y = np.ones(1000)
-        slices = []
-        with patch(
-            f"{MOD}.librosa.zero_crossings",
-            side_effect=lambda seg, pad: slices.append((seg.copy(), pad))
-            or np.array([True]),
-        ):
-            score = ev._score_zero_crossings(y, 200, 800, SR)
-        assert score == 1.0
-        w = int(0.005 * SR)  # 110
-        s_lo, s_hi = 200 - w // 2, 200 + w // 2
-        e_lo, e_hi = 800 - w // 2, 800 + w // 2
-        assert len(slices[0][0]) == s_hi - s_lo
-        assert len(slices[1][0]) == e_hi - e_lo
-        assert slices[0][1] is False
+        assert ev._score_zero_crossings(y, 200, 800, SR) == 1.0
+        y[:200] = -10
+        y[800:] = 10
+        assert ev._score_zero_crossings(y, 200, 800, SR) == 1.0
 
-    def test_clamps_to_audio_bounds(self):
-        ev = LoopEvaluator()
-        y = np.ones(100)
-        slices = []
-        with patch(
-            f"{MOD}.librosa.zero_crossings",
-            side_effect=lambda seg, pad: slices.append(seg.copy())
-            or np.array([False]),
-        ):
-            ev._score_zero_crossings(y, 0, 100, SR)
-        assert len(slices[0]) == 55  # start: [0, 55)
-        assert len(slices[1]) == 55  # end: [45, 100)
+    @pytest.mark.parametrize("start,end", [(-1, 100), (0, 101), (50, 0)])
+    def test_rejects_invalid_bounds(self, start: int, end: int):
+        """Invalid intervals cannot establish continuity."""
+        assert LoopEvaluator()._score_zero_crossings(np.ones(100), start, end, SR) == 0
 
-    def test_no_crossing_scores_zero(self):
+    def test_constant_without_crossing_is_continuous(self):
+        """A constant waveform has no join discontinuity."""
         ev = LoopEvaluator()
         y = np.ones(1000)
-        assert ev._score_zero_crossings(y, 200, 800, SR) == 0.0
+        assert ev._score_zero_crossings(y, 200, 800, SR) == 1.0
 
     def test_only_end_crossing_half(self):
         ev = LoopEvaluator()
         y = np.ones(1000)
         y[790:810] = -1.0  # crossing near end only
         score = ev._score_zero_crossings(y, 200, 800, SR)
-        assert score == pytest.approx(0.5)
+        assert score < 0.1
 
 
 class TestRmsConsistency:
@@ -499,9 +473,7 @@ class TestRmsConsistency:
         y = np.concatenate([np.ones(800), np.zeros(800)])
         rms = np.array([1.0] * 8 + [0.0] * 8)
         cv = np.std(rms) / np.mean(rms)
-        assert ev._score_rms_consistency(y) == pytest.approx(
-            _clamp(1.0 - cv)
-        )
+        assert ev._score_rms_consistency(y) == pytest.approx(_clamp(1.0 - cv))
 
     def test_frame_partition(self):
         # (i+1)*len → (i+2)*len overlap changes cv on varied signal
@@ -511,7 +483,7 @@ class TestRmsConsistency:
         score = ev._score_rms_consistency(y)
         fl = 100
         rms = np.array(
-            [np.sqrt(np.mean(y[i * fl:(i + 1) * fl] ** 2)) for i in range(16)]
+            [np.sqrt(np.mean(y[i * fl : (i + 1) * fl] ** 2)) for i in range(16)]
         )
         assert score == pytest.approx(_clamp(1.0 - np.std(rms) / np.mean(rms)))
 
@@ -549,12 +521,10 @@ class TestOnsetRegularity:
         onsets = np.array([0.0, 0.1, 0.4])
         iois = np.diff(onsets)
         cv = np.std(iois) / np.mean(iois)
-        with patch(
-            f"{MOD}.librosa.onset.onset_detect", return_value=onsets
-        ):
-            assert ev._score_onset_regularity(
-                np.zeros(100), SR
-            ) == pytest.approx(_clamp(1.0 - cv))
+        with patch(f"{MOD}.librosa.onset.onset_detect", return_value=onsets):
+            assert ev._score_onset_regularity(np.zeros(100), SR) == pytest.approx(
+                _clamp(1.0 - cv)
+            )
 
 
 class TestSpectralStability:
@@ -587,9 +557,7 @@ class TestSpectralStability:
         ev = LoopEvaluator()
         S = np.ones((64, 2)) * 0.5
         # flux=0 → normalised_flux=0 → score 1.0
-        with patch(
-            f"{MOD}.librosa.feature.melspectrogram", return_value=S
-        ):
+        with patch(f"{MOD}.librosa.feature.melspectrogram", return_value=S):
             assert ev._score_spectral_stability(np.zeros(100), SR) == 1.0
 
     def test_flux_math(self):
@@ -599,12 +567,10 @@ class TestSpectralStability:
         flux = np.mean(np.abs(np.diff(S, axis=1)))
         mean_e = np.mean(S) + 1e-10
         expected = _clamp(1.0 - flux / mean_e)
-        with patch(
-            f"{MOD}.librosa.feature.melspectrogram", return_value=S
-        ):
-            assert ev._score_spectral_stability(
-                np.zeros(100), SR
-            ) == pytest.approx(expected)
+        with patch(f"{MOD}.librosa.feature.melspectrogram", return_value=S):
+            assert ev._score_spectral_stability(np.zeros(100), SR) == pytest.approx(
+                expected
+            )
 
 
 class TestDetectBpm:
@@ -623,14 +589,12 @@ class TestDetectBpm:
             f"{MOD}.librosa.beat.beat_track",
             return_value=(np.array([reported]), None),
         ):
-            assert LoopEvaluator._detect_bpm(
-                np.zeros(100), SR
-            ) == pytest.approx(expected)
+            assert LoopEvaluator._detect_bpm(np.zeros(100), SR) == pytest.approx(
+                expected
+            )
 
     def test_error_zero(self):
-        with patch(
-            f"{MOD}.librosa.beat.beat_track", side_effect=ValueError("x")
-        ):
+        with patch(f"{MOD}.librosa.beat.beat_track", side_effect=ValueError("x")):
             assert LoopEvaluator._detect_bpm(np.zeros(100), SR) == 0.0
 
 
@@ -651,9 +615,7 @@ class TestGetBeatTimes:
         assert list(out) == [0.05, 0.1]
 
     def test_error_returns_empty(self):
-        with patch(
-            f"{MOD}.librosa.beat.beat_track", side_effect=RuntimeError("x")
-        ):
+        with patch(f"{MOD}.librosa.beat.beat_track", side_effect=RuntimeError("x")):
             assert len(LoopEvaluator()._get_beat_times(np.zeros(10), SR)) == 0
 
 
@@ -752,8 +714,7 @@ class TestSurvivorKillsRound2:
         with patch.object(ev, "_get_beat_times", return_value=beats):
             cands = ev.detect_candidates(np.zeros(int(SR * 4)), SR, 120.0)
         assert any(
-            c.start_time == 0.0 and c.end_time == pytest.approx(2.3)
-            for c in cands
+            c.start_time == 0.0 and c.end_time == pytest.approx(2.3) for c in cands
         )
 
     # --- 725: `n_bars * bar_duration` → `/` ----------------------------------
@@ -765,8 +726,7 @@ class TestSurvivorKillsRound2:
         for c in cands:
             # every candidate must be a 1/2/4/8/16-bar duration ±tol
             assert any(
-                abs(c.duration - n * 2.0) <= 0.31
-                for n in (1, 2, 4, 8, 16)
+                abs(c.duration - n * 2.0) <= 0.31 for n in (1, 2, 4, 8, 16)
             ), c.duration
         # mutant `/` yields target 0.5 for n_bars=1 → 0.5s candidates appear
         assert not any(abs(c.duration - 0.5) < 0.2 for c in cands)
@@ -788,12 +748,8 @@ class TestSurvivorKillsRound2:
             patch.object(
                 LoopEvaluator, "detect_candidates", return_value=[_cand(0, 2)]
             ),
-            patch.object(
-                LoopEvaluator, "score_candidates", return_value=fake_scored
-            ),
-            patch.object(
-                LoopEvaluator, "select_best", return_value=fake_scored
-            ) as sb,
+            patch.object(LoopEvaluator, "score_candidates", return_value=fake_scored),
+            patch.object(LoopEvaluator, "select_best", return_value=fake_scored) as sb,
         ):
             ev.evaluate("x.wav")
         assert sb.call_args.kwargs["overlap_threshold"] == 0.5
@@ -807,9 +763,7 @@ class TestSurvivorKillsRound2:
         with (
             patch(f"{MOD}.librosa.load", return_value=(y, SR)),
             patch.object(LoopEvaluator, "_detect_bpm", return_value=0.5),
-            patch.object(
-                LoopEvaluator, "detect_candidates", return_value=[]
-            ),
+            patch.object(LoopEvaluator, "detect_candidates", return_value=[]),
         ):
             r = ev.evaluate("x.wav")
         assert r.detected_bpm == 0.5
@@ -886,28 +840,16 @@ class TestSurvivorKillsRound2:
         # sr=400: int(0.005*400)=2 (mutant /1001 → int(1.998)=1)
         ev = LoopEvaluator()
         y = np.ones(100)
-        slices = []
-        with patch(
-            f"{MOD}.librosa.zero_crossings",
-            side_effect=lambda seg, pad: slices.append(len(seg))
-            or np.array([False]),
-        ):
-            ev._score_zero_crossings(y, 50, 90, 400)
-        assert slices[0] == 2  # window=2: [50-1, 50+1) → len 2
+        assert ev._score_zero_crossings(y, 50, 90, 400) == 1.0
+        y[50] = -1
+        assert ev._score_zero_crossings(y, 50, 90, 400) < 0.1
 
     def test_window_floor_one(self):
         # sr=200: int(1.0)=1 → window 1; mutant max(...,2) → window 2
         ev = LoopEvaluator()
         y = np.ones(100)
-        slices = []
-        with patch(
-            f"{MOD}.librosa.zero_crossings",
-            side_effect=lambda seg, pad: slices.append(len(seg))
-            or np.array([False]),
-        ):
-            ev._score_zero_crossings(y, 50, 90, 200)
-        assert slices[0] == 0  # [50, 50+0) — window//2 == 0
-        assert slices[1] == 0
+        assert ev._score_zero_crossings(y, 50, 90, 200) == 1.0
+        assert ev._score_zero_crossings(y, 50, 90, 200, window_ms=0) == 1.0
 
     # --- 888: `score += 0.5` → `score =` ---------------------------------------
     def test_both_crossings_sum_to_one(self):
@@ -921,16 +863,8 @@ class TestSurvivorKillsRound2:
     def test_end_lo_clamps_to_zero(self):
         ev = LoopEvaluator()
         y = np.ones(100)
-        slices = []
-        with patch(
-            f"{MOD}.librosa.zero_crossings",
-            side_effect=lambda seg, pad: slices.append(seg.copy())
-            or np.array([False]),
-        ):
-            ev._score_zero_crossings(y, 50, 0, SR)
-        # end_sample=0: e_lo=max(0, -55)=0 → slice y[0:55]
-        assert len(slices[1]) == 55
-        assert slices[1][0] == y[0]
+        assert ev._score_zero_crossings(y, 50, 0, SR) == 0.0
+        assert ev._score_zero_crossings(y, 0, 100, SR) == 1.0
 
     # --- 921/922: mean_rms boundary -------------------------------------------
     def test_mean_rms_exactly_threshold_computes(self):
@@ -949,26 +883,20 @@ class TestSurvivorKillsRound2:
     def test_mean_ioi_exactly_threshold_computes(self):
         ev = LoopEvaluator()
         onsets = np.array([0.0, 1e-10])
-        with patch(
-            f"{MOD}.librosa.onset.onset_detect", return_value=onsets
-        ):
+        with patch(f"{MOD}.librosa.onset.onset_detect", return_value=onsets):
             # mean_ioi=1e-10: real computes cv=0 → 1.0; `<=` → 0.3
             assert ev._score_onset_regularity(np.zeros(100), SR) == 1.0
 
     def test_mean_ioi_below_threshold_returns_neutral(self):
         ev = LoopEvaluator()
         onsets = np.array([0.0, 5e-11])
-        with patch(
-            f"{MOD}.librosa.onset.onset_detect", return_value=onsets
-        ):
+        with patch(f"{MOD}.librosa.onset.onset_detect", return_value=onsets):
             assert ev._score_onset_regularity(np.zeros(100), SR) == 0.3
 
     def test_mean_ioi_in_boundary_band(self):
         ev = LoopEvaluator()
         onsets = np.array([0.0, 1.5e-10])
-        with patch(
-            f"{MOD}.librosa.onset.onset_detect", return_value=onsets
-        ):
+        with patch(f"{MOD}.librosa.onset.onset_detect", return_value=onsets):
             # mean_ioi=1.5e-10 ≥1e-10 → computes; `<2e-10` mutant → 0.3
             assert ev._score_onset_regularity(np.zeros(100), SR) == 1.0
 
@@ -977,12 +905,10 @@ class TestSurvivorKillsRound2:
         ev = LoopEvaluator()
         onsets = np.array([0.0, 1.0, 3.0])  # iois [1,2], cv = 0.5/1.5
         cv = np.std([1.0, 2.0]) / np.mean([1.0, 2.0])
-        with patch(
-            f"{MOD}.librosa.onset.onset_detect", return_value=onsets
-        ):
-            assert ev._score_onset_regularity(
-                np.zeros(100), SR
-            ) == pytest.approx(_clamp(1.0 - cv))
+        with patch(f"{MOD}.librosa.onset.onset_detect", return_value=onsets):
+            assert ev._score_onset_regularity(np.zeros(100), SR) == pytest.approx(
+                _clamp(1.0 - cv)
+            )
 
     # --- 953/954: `+ 1e-10` epsilon sign/magnitude ------------------------------
     def test_spectral_stability_epsilon_sign(self):
@@ -990,9 +916,7 @@ class TestSurvivorKillsRound2:
         # negative → ratio flips sign → clamped score differs
         ev = LoopEvaluator()
         S = np.array([[1e-10, 0.0], [1e-10, 0.0]])
-        with patch(
-            f"{MOD}.librosa.feature.melspectrogram", return_value=S
-        ):
+        with patch(f"{MOD}.librosa.feature.melspectrogram", return_value=S):
             score = ev._score_spectral_stability(np.zeros(100), SR)
         # mean=5e-11 → mean_energy=1.5e-10; flux=5e-11 → ratio≈0.333
         flux = np.mean(np.abs(np.diff(S, axis=1)))
@@ -1030,12 +954,12 @@ class TestSurvivorKillsRound3:
         a2 = np.array([1.0, 1.0])
         b2 = np.array([2.0, 0.0])
         # dot=2, |a|=√2, |b|=2 → 2/(2√2)=0.7071
-        assert _cosine_similarity(a2, b2) == pytest.approx(2 / (2 * 2 ** 0.5))
+        assert _cosine_similarity(a2, b2) == pytest.approx(2 / (2 * 2**0.5))
         # norm_a/norm_b mutant: 2/(√2/2)=2.828→clamp 1.0 — use orthogonal-ish pair
         a3 = np.array([3.0, 0.0])
         b3 = np.array([1.0, 4.0])
         # dot=3, |a|=3, |b|=√17 → 3/(3√17)=0.2425
-        assert _cosine_similarity(a3, b3) == pytest.approx(3 / (3 * 17 ** 0.5))
+        assert _cosine_similarity(a3, b3) == pytest.approx(3 / (3 * 17**0.5))
 
     def test_detect_pairs_start_at_i_plus_1(self, mocker):
         ev = LoopEvaluator()
@@ -1056,9 +980,7 @@ class TestSurvivorKillsRound3:
         # real `dur < 1.7` skips → dur==1.7 kept; `<=` mutant drops it
         mocker.patch.object(ev, "_get_beat_times", return_value=beats)
         cands = ev.detect_candidates(np.zeros(1), SR, 120.0)
-        assert any(
-            c.start_time == 0.0 and c.end_time == 1.7 for c in cands
-        )
+        assert any(c.start_time == 0.0 and c.end_time == 1.7 for c in cands)
 
     def test_detect_target_dur_is_bar_multiple(self, mocker):
         ev = LoopEvaluator()
@@ -1080,18 +1002,14 @@ class TestSurvivorKillsRound3:
 
     def test_max_raw_candidates_boundary_fallback_grid(self, mocker):
         ev = LoopEvaluator(max_raw_candidates=2)
-        mocker.patch.object(
-            ev, "_get_beat_times", return_value=np.array([0.0, 0.5])
-        )
+        mocker.patch.object(ev, "_get_beat_times", return_value=np.array([0.0, 0.5]))
         # <4 beats → fixed-grid path; 10s audio fits >2 two-second candidates
         cands = ev.detect_candidates(np.zeros(10 * SR), SR, 120.0)
         assert len(cands) == 2
 
     def test_fallback_grid_targets_are_bar_multiples(self, mocker):
         ev = LoopEvaluator()
-        mocker.patch.object(
-            ev, "_get_beat_times", return_value=np.array([0.0, 0.5])
-        )
+        mocker.patch.object(ev, "_get_beat_times", return_value=np.array([0.0, 0.5]))
         cands = ev.detect_candidates(np.zeros(10 * SR), SR, 120.0)
         # 120bpm → bar 2s; targets 2/4/8 (16 exceeds 10s audio)
         # `n_bars / bar_duration` mutant → 0.5/1/2/4/8 targets
@@ -1099,21 +1017,24 @@ class TestSurvivorKillsRound3:
 
     def test_select_best_ranks_one_based(self):
         ev = LoopEvaluator()
+
         def mk(score, start):
             return ScoredLoopCandidate(
                 candidate=LoopCandidate(
-                    start_sample=0, end_sample=1,
-                    start_time=start, end_time=start + 1,
-                    duration=1.0, duration_bars=1.0, bpm=120.0,
+                    start_sample=0,
+                    end_sample=1,
+                    start_time=start,
+                    end_time=start + 1,
+                    duration=1.0,
+                    duration_bars=1.0,
+                    bpm=120.0,
                 ),
                 scores=LoopHeuristicScores(),
                 overall_score=score,
             )
 
         # non-overlapping candidates so NMS keeps all three
-        sel = ev.select_best(
-            [mk(0.9, 0), mk(0.8, 10), mk(0.7, 20)], n=3
-        )
+        sel = ev.select_best([mk(0.9, 0), mk(0.8, 10), mk(0.7, 20)], n=3)
         assert [s.rank for s in sel] == [1, 2, 3]
 
     def test_evaluate_loads_mono(self, mocker):

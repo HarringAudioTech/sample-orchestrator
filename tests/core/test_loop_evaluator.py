@@ -40,9 +40,7 @@ def _click_track(bpm: float, duration: float, sr: int = SR) -> np.ndarray:
     while t < duration:
         idx = int(t * sr)
         end = min(idx + click_len, n_samples)
-        y[idx:end] = 0.8 * np.sin(
-            2 * np.pi * 1000 * np.arange(end - idx) / sr
-        )
+        y[idx:end] = 0.8 * np.sin(2 * np.pi * 1000 * np.arange(end - idx) / sr)
         t += beat_interval
     return y
 
@@ -226,9 +224,13 @@ class TestHeuristics:
         """Exactly 4 bars at 120 BPM → high score."""
         bar_dur = 2.0  # 120 BPM, 4/4
         c = LoopCandidate(
-            start_sample=0, end_sample=int(4 * bar_dur * SR),
-            start_time=0.0, end_time=4 * bar_dur,
-            duration=4 * bar_dur, duration_bars=4.0, bpm=120.0,
+            start_sample=0,
+            end_sample=int(4 * bar_dur * SR),
+            start_time=0.0,
+            end_time=4 * bar_dur,
+            duration=4 * bar_dur,
+            duration_bars=4.0,
+            bpm=120.0,
         )
         score = evaluator._score_duration_quantization(c)
         assert score > 0.9
@@ -237,18 +239,46 @@ class TestHeuristics:
         """3.5 bars → lower score than whole bars."""
         bar_dur = 2.0
         c = LoopCandidate(
-            start_sample=0, end_sample=int(3.5 * bar_dur * SR),
-            start_time=0.0, end_time=3.5 * bar_dur,
-            duration=3.5 * bar_dur, duration_bars=3.5, bpm=120.0,
+            start_sample=0,
+            end_sample=int(3.5 * bar_dur * SR),
+            start_time=0.0,
+            end_time=3.5 * bar_dur,
+            duration=3.5 * bar_dur,
+            duration_bars=3.5,
+            bpm=120.0,
         )
         score = evaluator._score_duration_quantization(c)
         assert score < 0.9
 
     def test_zero_crossings_sine_wave(self, evaluator):
-        """A sine wave has many zero crossings → should score 1.0."""
+        """A periodic sine should have a nearly continuous wraparound."""
         y = _sine_wave(440.0, 2.0)
         score = evaluator._score_zero_crossings(y, 0, len(y), SR)
-        assert score == pytest.approx(1.0)
+        assert score > 0.99
+
+    def test_nearby_crossings_do_not_hide_value_jump(self, evaluator):
+        """Crossings near both ends must not conceal a discontinuous join."""
+        y = _sine_wave(440.0, 2.0)
+        y[0] = 0.5
+        y[-1] = -0.5
+        assert evaluator._score_zero_crossings(y, 0, len(y), SR) < 0.2
+
+    def test_equal_values_with_opposite_slopes(self, evaluator):
+        """Matching values alone do not make a slope reversal clean."""
+        y = _sine_wave(440.0, 2.0)
+        y[-100:] = y[:100][::-1]
+        assert evaluator._score_zero_crossings(y, 0, len(y), SR) < 0.5
+
+    def test_continuity_uses_only_selected_audio(self, evaluator):
+        """Outside crossings cannot affect the selected join."""
+        y = np.concatenate([np.ones(100), np.full(100, 0.4), -np.ones(100)])
+        assert evaluator._score_zero_crossings(y, 100, 200, SR) == 1.0
+
+    @pytest.mark.parametrize("length", [0, 1])
+    def test_continuity_requires_two_samples(self, evaluator, length: int):
+        """Insufficient audio cannot establish a slope."""
+        y = np.zeros(length)
+        assert evaluator._score_zero_crossings(y, 0, length, SR) == 0.0
 
     def test_rms_consistency_constant_tone(self, evaluator):
         """A constant-amplitude sine wave should have high RMS consistency."""
@@ -260,7 +290,7 @@ class TestHeuristics:
         """A loud spike should reduce RMS consistency."""
         loop = _sine_wave(440.0, 2.0)
         spike_start = len(loop) // 4
-        loop[spike_start:spike_start + 500] = 5.0  # big spike
+        loop[spike_start : spike_start + 500] = 5.0  # big spike
         score = evaluator._score_rms_consistency(loop)
         score_clean = evaluator._score_rms_consistency(_sine_wave(440.0, 2.0))
         assert score < score_clean
@@ -283,6 +313,43 @@ class TestHeuristics:
         loop = _sine_wave(440.0, 2.0)
         score = evaluator._score_spectral_stability(loop, SR)
         assert score > 0.5
+
+    def test_boundary_masking_attack_start_decaying_end(self, evaluator):
+        """Loop starting on an attack with a decaying tail should score high."""
+        # Attack at the very start, exponential decay to the end
+        n = int(SR * 1.0)
+        t = np.arange(n) / SR
+        loop = 0.8 * np.sin(2 * np.pi * 440 * t) * np.exp(-t * 4.0)
+        score = evaluator._score_boundary_masking(loop, SR)
+        assert score > 0.7
+
+    def test_boundary_masking_truncated_attack_penalized(self, evaluator):
+        """Loop ending mid-attack should score lower than one ending in decay."""
+        n = int(SR * 1.0)
+        t = np.arange(n) / SR
+        decaying = 0.8 * np.sin(2 * np.pi * 440 * t) * np.exp(-t * 4.0)
+        # Crescendo into the cut: the end lands mid-attack
+        swelling = 0.8 * np.sin(2 * np.pi * 440 * t) * np.minimum(t * 8.0, 1.0)
+        assert evaluator._score_boundary_masking(
+            decaying, SR
+        ) > evaluator._score_boundary_masking(swelling, SR)
+
+    def test_boundary_masking_silence_is_neutral(self, evaluator):
+        loop = np.zeros(int(SR * 2.0))
+        assert evaluator._score_boundary_masking(loop, SR) == pytest.approx(0.3)
+
+    def test_boundary_masking_tiny_audio_is_neutral(self, evaluator):
+        loop = np.zeros(64)
+        assert evaluator._score_boundary_masking(loop, SR) == pytest.approx(0.3)
+
+    def test_default_weights_sum_to_one(self):
+        total = sum(LoopEvaluator().weights.values())
+        assert total == pytest.approx(1.0)
+
+    def test_weight_keys_match_heuristic_fields(self):
+        assert set(LoopEvaluator().weights) == set(
+            dataclasses.asdict(LoopHeuristicScores())
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -322,9 +389,12 @@ class TestScoring:
 class TestSelection:
     def _make_scored(self, start, end, score, bpm=120.0):
         c = LoopCandidate(
-            start_sample=int(start * SR), end_sample=int(end * SR),
-            start_time=start, end_time=end,
-            duration=end - start, duration_bars=(end - start) / 2.0,
+            start_sample=int(start * SR),
+            end_sample=int(end * SR),
+            start_time=start,
+            end_time=end,
+            duration=end - start,
+            duration_bars=(end - start) / 2.0,
             bpm=bpm,
         )
         return ScoredLoopCandidate(

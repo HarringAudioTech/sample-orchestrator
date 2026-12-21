@@ -2,10 +2,13 @@ import os
 import shutil
 import xml.etree.ElementTree as ET
 
+import soundfile as sf
+
 from src.core.instrument_data import InstrumentData
 from src.core.project import Project
 from src.database.models import (
     SampleModel,
+    SampleType,
 )
 
 
@@ -206,7 +209,10 @@ class DecentSamplerPresetGenerator:
             potentially including a background image definition.
         """
         ui_element: ET.Element = ET.Element("ui")
-        if self.instrument_data.ui_background_image_path and artwork_successfully_copied:
+        if (
+            self.instrument_data.ui_background_image_path
+            and artwork_successfully_copied
+        ):
             source_artwork_path: str = self.instrument_data.ui_background_image_path
             artwork_filename: str = os.path.basename(source_artwork_path)
             # XML path should be relative to the .dspreset file location
@@ -243,15 +249,15 @@ class DecentSamplerPresetGenerator:
         groups_element = ET.Element("groups")
         project_model = self.project.project_model
 
-        if not project_model or not hasattr(project_model, 'velocity_groups'):
-            print("INFO: Project is not a virtual instrument or has no velocity groups.")
+        if not project_model or not hasattr(project_model, "velocity_groups"):
+            print(
+                "INFO: Project is not a virtual instrument or has no velocity groups."
+            )
             return groups_element
 
         # Collect all samples; those without mapping items are placed in the
         # default group with default key ranges.
-        all_samples = [
-            s for rec in project_model.recordings for s in rec.samples
-        ]
+        all_samples = [s for rec in project_model.recordings for s in rec.samples]
 
         # Group samples by their velocity_group_id
         samples_by_group = {}
@@ -275,7 +281,9 @@ class DecentSamplerPresetGenerator:
             group_element.set("hiVel", str(vel_group.high_vel))
 
             for sample_model in samples_by_group.get(vel_group.id, []):
-                self._add_sample_to_group(group_element, sample_model, samples_output_dir)
+                self._add_sample_to_group(
+                    group_element, sample_model, samples_output_dir
+                )
 
         # Create a default group for unassigned samples
         if unassigned_samples:
@@ -283,18 +291,27 @@ class DecentSamplerPresetGenerator:
             default_group.set("loVel", "0")
             default_group.set("hiVel", "127")
             for sample_model in unassigned_samples:
-                self._add_sample_to_group(default_group, sample_model, samples_output_dir)
+                self._add_sample_to_group(
+                    default_group, sample_model, samples_output_dir
+                )
 
         return groups_element
 
-    def _add_sample_to_group(self, group_element: ET.Element, sample_model: SampleModel, samples_output_dir: str):
+    def _add_sample_to_group(
+        self,
+        group_element: ET.Element,
+        sample_model: SampleModel,
+        samples_output_dir: str,
+    ):
         """Copies a sample file and adds its XML representation to a group element."""
         source_sample_path = sample_model.file_path
         sample_filename = os.path.basename(source_sample_path)
         dest_sample_path = os.path.join(samples_output_dir, sample_filename)
 
         if not os.path.exists(source_sample_path):
-            print(f"WARNING: Sample source file not found, skipping: {source_sample_path}")
+            print(
+                f"WARNING: Sample source file not found, skipping: {source_sample_path}"
+            )
             return
 
         try:
@@ -312,17 +329,49 @@ class DecentSamplerPresetGenerator:
             if sample_model.sample_mapping_items
             else None
         )
-        root_note_str = str(
-            (mapping_item.root_note if mapping_item else None) or 60
-        )
+        root_note_str = str((mapping_item.root_note if mapping_item else None) or 60)
 
         sample_element.set("rootNote", root_note_str)
         sample_element.set(
             "loKey",
-            str((mapping_item.key_range_start if mapping_item else None) or root_note_str),
+            str(
+                (mapping_item.key_range_start if mapping_item else None)
+                or root_note_str
+            ),
         )
         sample_element.set(
             "hiKey",
-            str((mapping_item.key_range_end if mapping_item else None) or root_note_str),
+            str(
+                (mapping_item.key_range_end if mapping_item else None) or root_note_str
+            ),
         )
 
+        if sample_model.sample_type == SampleType.LOOP.value:
+            self._set_loop_attributes(sample_element, sample_model, dest_sample_path)
+
+    @staticmethod
+    def _set_loop_attributes(
+        sample_element: ET.Element,
+        sample_model: SampleModel,
+        dest_sample_path: str,
+    ) -> None:
+        """Emit Decent Sampler loop attributes for a loop-type sample.
+
+        File-relative ``loop_start``/``loop_end`` sample frames are read from
+        the sample's stored metadata when present (written by the slicing
+        stage); otherwise the whole file is looped.
+        """
+        meta = sample_model.meta_data
+        loop_start = meta.get("loop_start")
+        loop_end = meta.get("loop_end")
+        if loop_start is None or loop_end is None:
+            loop_start = 0
+            try:
+                loop_end = sf.info(dest_sample_path).frames - 1
+            except (OSError, RuntimeError):
+                duration = sample_model.duration or 0.0
+                rate = meta.get("sample_rate") or 0
+                loop_end = int(duration * rate) - 1
+        sample_element.set("loopEnabled", "true")
+        sample_element.set("loopStart", str(max(int(loop_start), 0)))
+        sample_element.set("loopEnd", str(max(int(loop_end), 0)))
