@@ -29,11 +29,18 @@ async def create_project(
     db: Session = Depends(get_db)
 ):
     """Creates a new project."""
+    if not project.name or not project.name.strip():
+        raise HTTPException(status_code=422, detail="Project name is required")
+    try:
+        project.project_type = ProjectType(project.project_type)
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid project type")
+
     try:
         db.add(project)
         db.commit()
         db.refresh(project)
-        
+
         # Create project directory
         ProjectManager.create_project_directory(
             project_id=project.id,
@@ -80,10 +87,15 @@ async def add_project_recording(
         raise HTTPException(status_code=404, detail="Project not found")
 
     # Save file
+    if not file.filename:
+        raise HTTPException(status_code=400, detail="Uploaded file must have a filename")
+
     project_upload_dir = Path(f"data/uploads/project_{project_id}")
     project_upload_dir.mkdir(parents=True, exist_ok=True)
-    
-    file_path = project_upload_dir / file.filename
+
+    # Strip any directory components so a crafted filename cannot escape
+    # the project's upload directory.
+    file_path = project_upload_dir / Path(file.filename).name
     file_path.write_bytes(await file.read())
 
     try:

@@ -70,18 +70,28 @@ async def root():
     return {"message": "Welcome to the Audio Processing and Sample Management API!"}
 
 # --- Error Handlers ---
+def _error_content(exc: Exception, error: str, fallback: str) -> dict:
+    """Use the HTTPException detail when present so API errors stay specific."""
+    detail = getattr(exc, "detail", None)
+    return {"error": error, "message": detail if detail else fallback}
+
+
 @app.exception_handler(404)
 async def not_found_exception_handler(request: Request, exc: Exception):
     return JSONResponse(
         status_code=404,
-        content={"error": "Not Found", "message": "The requested resource was not found."},
+        content=_error_content(
+            exc, "Not Found", "The requested resource was not found."
+        ),
     )
 
 @app.exception_handler(500)
 async def internal_server_error_handler(request: Request, exc: Exception):
     return JSONResponse(
         status_code=500,
-        content={"error": "Internal Server Error", "message": "An unexpected error occurred."},
+        content=_error_content(
+            exc, "Internal Server Error", "An unexpected error occurred."
+        ),
     )
 
 if __name__ == "__main__":

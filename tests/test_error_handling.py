@@ -135,6 +135,7 @@ def test_deleting_used_velocity_group_nulls_mapping(
         )
     )
     session.commit()
+    group_id = group.id
 
     response = client.post(
         f"/projects/{project.id}/dspreset_settings",
@@ -153,7 +154,14 @@ def test_deleting_used_velocity_group_nulls_mapping(
     assert response.status_code == 303
     session.expire_all()
 
-    assert session.get(VelocityGroupModel, group.id) is None
+    # Query (not session.get): the identity map still holds the deleted
+    # instance, and refreshing it would raise ObjectDeletedError.
+    assert (
+        session.exec(
+            select(VelocityGroupModel).where(VelocityGroupModel.id == group_id)
+        ).first()
+        is None
+    )
     mapping = session.get(SampleModel, sample.id).sample_mapping_items[0]
     # The mapping exists but must not reference the deleted group
     assert mapping.velocity_group_id is None

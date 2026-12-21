@@ -36,10 +36,10 @@ async def view_recording(project_id: int, recording_id: int, request: Request, d
     )
 
 @data_router.get("/samples/{sample_id}", response_class=HTMLResponse)
-async def view_sample(sample_id: int, request: Request, db: Session = Depends(get_db)):
+async def view_sample(project_id: int, sample_id: int, request: Request, db: Session = Depends(get_db)):
     """Renders the page for viewing a single sample."""
     sample = db.get(SampleModel, sample_id)
-    if not sample:
+    if not sample or not sample.recording or sample.recording.project_id != project_id:
         raise HTTPException(status_code=404, detail=f"Sample with ID {sample_id} not found.")
 
     return templates.TemplateResponse(

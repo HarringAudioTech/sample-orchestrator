@@ -74,3 +74,33 @@ def test_view_sample_loads_with_sample(client: TestClient, session: Session):
     assert response.status_code == 200
     response_text = response.text
     assert "sample" in response_text
+
+def test_view_sample_cross_project_rejected(client: TestClient, session: Session):
+    """A sample must not be visible under a different project's URL."""
+    project = ProjectModel(name="Owner", project_type=ProjectType.SAMPLE_PACK.value)
+    other = ProjectModel(name="Other", project_type=ProjectType.SAMPLE_PACK.value)
+    session.add_all([project, other])
+    session.commit()
+
+    recording = RecordingModel(name="rec", project_id=project.id, file_path="/r.wav")
+    session.add(recording)
+    session.commit()
+    sample = SampleModel(name="s", recording_id=recording.id, file_path="/s.wav")
+    session.add(sample)
+    session.commit()
+
+    response = client.get(f"/ui/projects/{other.id}/samples/{sample.id}")
+    assert response.status_code == 404
+
+def test_view_recording_cross_project_rejected(client: TestClient, session: Session):
+    project = ProjectModel(name="Owner2", project_type=ProjectType.SAMPLE_PACK.value)
+    other = ProjectModel(name="Other2", project_type=ProjectType.SAMPLE_PACK.value)
+    session.add_all([project, other])
+    session.commit()
+
+    recording = RecordingModel(name="rec2", project_id=project.id, file_path="/r.wav")
+    session.add(recording)
+    session.commit()
+
+    response = client.get(f"/ui/projects/{other.id}/recordings/{recording.id}")
+    assert response.status_code == 404

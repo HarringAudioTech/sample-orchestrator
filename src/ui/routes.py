@@ -22,6 +22,7 @@ from fastapi.templating import Jinja2Templates
 from sqlmodel import Session, select
 
 from src.core.loop_orchestrator import LoopOrchestrator
+from src.core.project_manager import ProjectManager
 from src.core.stage_runner import STAGE_REGISTRY
 from src.core.workflows import WORKFLOW_REGISTRY
 from src.database.models import (
@@ -53,7 +54,6 @@ templates = Jinja2Templates(directory="src/templates")
 
 # Custom filters for Jinja2 (matching Flask's behavior if needed)
 templates.env.filters["replace"] = lambda s, old, new: s.replace(old, new)
-templates.env.filters["title"] = lambda s: s.title()
 
 ui_router = APIRouter(tags=["UI"])
 
@@ -65,7 +65,7 @@ async def index(request: Request, db: Session = Depends(get_db)):
     return templates.TemplateResponse(
         request=request,
         name="ui/project_list.html", 
-        context={"title": "My Projects", "projects": projects, "now": datetime.now(UTC)}
+        context={"projects": projects, "now": datetime.now(UTC)}
     )
 
 @ui_router.get("/projects/new", response_class=HTMLResponse)
@@ -104,7 +104,12 @@ async def create_project_submit(
     db.add(new_project)
     db.commit()
     db.refresh(new_project)
-    
+    ProjectManager.create_project_directory(
+        project_id=new_project.id,
+        project_type=new_project.project_type,
+        app_config={},
+    )
+
     # Redirect to dashboard
     return RedirectResponse(
         url=f"/projects/{new_project.id}", 
@@ -138,7 +143,7 @@ async def styleguide(request: Request):
     return templates.TemplateResponse(
         request=request,
         name="ui/styleguide.html",
-        context={"title": "Design System Styleguide", "now": datetime.now(UTC)}
+        context={"now": datetime.now(UTC)}
     )
 
 @ui_router.get("/projects/{project_id}/import_audio", response_class=HTMLResponse)
@@ -392,7 +397,7 @@ async def dspreset_settings_submit(
     for raw_id in form.getlist("layer_id"):
         if raw_id in deleted:
             if not raw_id.startswith("new_"):
-                group = db.get(VelocityGroupModel, int(raw_id))
+                group = db.get(VelocityGroupModel, _parse_int(raw_id, "layer_id"))
                 if group and group.project_id == project_id:
                     for item in db.exec(
                         select(SampleMappingItemModel).where(
@@ -412,7 +417,7 @@ async def dspreset_settings_submit(
                 )
             )
         else:
-            group = db.get(VelocityGroupModel, int(raw_id))
+            group = db.get(VelocityGroupModel, _parse_int(raw_id, "layer_id"))
             if group and group.project_id == project_id:
                 group.name = name
                 group.low_vel = low

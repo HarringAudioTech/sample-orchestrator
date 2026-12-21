@@ -17,6 +17,27 @@ from sqlalchemy.orm import relationship
 from sqlmodel import Field, Relationship, SQLModel
 
 
+def _json_dict_field(value: str | None) -> Dict[str, Any]:
+    """Parse a JSON text column into a dict; corrupt or non-dict JSON yields {}."""
+    if value:
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
+    return {}
+
+
+def _json_list_field(value: str | None) -> List[Dict[str, Any]]:
+    """Parse a JSON text column into a list; corrupt or non-list JSON yields []."""
+    if value:
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            return []
+        return parsed if isinstance(parsed, list) else []
+    return []
+
 class ProjectType(str, enum.Enum):
     """Enum for project types."""
     SAMPLE_PACK = "sample_pack"
@@ -52,7 +73,7 @@ class SampleType(str, enum.Enum):
 class ProjectBase(SQLModel):
     name: str = Field(max_length=255)
     description: Optional[str] = Field(default=None, sa_column=Column(Text))
-    project_type: ProjectType = Field(sa_column=Column(String(50)))
+    project_type: ProjectType = Field(sa_column=Column(String(50), nullable=False))
     metadata_json: Optional[str] = Field(default=None, sa_column=Column(Text))
     
     # Optional fields for VirtualInstrument (Single Table Inheritance)
@@ -86,12 +107,7 @@ class ProjectModel(ProjectBase, table=True):
     @property
     def meta_data(self) -> Dict[str, Any]:
         """Parse and return metadata JSON as a dictionary."""
-        if self.metadata_json:
-            try:
-                return json.loads(self.metadata_json)
-            except json.JSONDecodeError:
-                return {}
-        return {}
+        return _json_dict_field(self.metadata_json)
 
 
 # Type aliases for compatibility with legacy code
@@ -131,12 +147,7 @@ class RecordingModel(RecordingBase, table=True):
     @property
     def meta_data(self) -> Dict[str, Any]:
         """Parse and return metadata JSON as a dictionary."""
-        if self.metadata_json:
-            try:
-                return json.loads(self.metadata_json)
-            except json.JSONDecodeError:
-                return {}
-        return {}
+        return _json_dict_field(self.metadata_json)
 
 
 class SampleBase(SQLModel):
@@ -168,12 +179,7 @@ class SampleModel(SampleBase, table=True):
     @property
     def meta_data(self) -> Dict[str, Any]:
         """Parse and return metadata JSON as a dictionary."""
-        if self.metadata_json:
-            try:
-                return json.loads(self.metadata_json)
-            except json.JSONDecodeError:
-                return {}
-        return {}
+        return _json_dict_field(self.metadata_json)
 
 
 class VelocityGroupModel(SQLModel, table=True):
@@ -235,12 +241,7 @@ class MidiDeviceModel(SQLModel, table=True):
     @property
     def meta_data(self) -> Dict[str, Any]:
         """Parse and return metadata JSON as a dictionary."""
-        if self.metadata_json:
-            try:
-                return json.loads(self.metadata_json)
-            except json.JSONDecodeError:
-                return {}
-        return {}
+        return _json_dict_field(self.metadata_json)
 
 
 class MidiCaptureSessionModel(SQLModel, table=True):
@@ -308,11 +309,11 @@ class LoopGenerationConfigModel(SQLModel, table=True):
 
     @property
     def engine_options(self) -> Dict[str, Any]:
-        return json.loads(self.engine_options_json) if self.engine_options_json else {}
+        return _json_dict_field(self.engine_options_json)
 
     @property
     def chords(self) -> List[Dict[str, str]]:
-        return json.loads(self.chords_json) if self.chords_json else []
+        return _json_list_field(self.chords_json)
 
 
 class LoopRenderingConfigModel(SQLModel, table=True):
@@ -333,7 +334,7 @@ class LoopRenderingConfigModel(SQLModel, table=True):
 
     @property
     def patch_data(self) -> Dict[str, Any]:
-        return json.loads(self.patch_data_json) if self.patch_data_json else {}
+        return _json_dict_field(self.patch_data_json)
 
 
 class ManifestModel(SQLModel, table=True):
@@ -381,9 +382,4 @@ class ManifestRuleModel(SQLModel, table=True):
     @property
     def required_tags(self) -> Dict[str, Any]:
         """Parse and return required tags JSON as a dictionary."""
-        if self.required_tags_json:
-            try:
-                return json.loads(self.required_tags_json)
-            except json.JSONDecodeError:
-                return {}
-        return {}
+        return _json_dict_field(self.required_tags_json)

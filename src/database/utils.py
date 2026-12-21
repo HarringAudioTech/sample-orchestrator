@@ -28,8 +28,9 @@ def get_engine():
         # Ensure the directory exists for SQLite
         if DATABASE_URL.startswith("sqlite:///"):
             db_path = DATABASE_URL.replace("sqlite:///", "").split("?")[0]
-            if db_path != ":memory:":
-                os.makedirs(os.path.dirname(db_path), exist_ok=True)
+            db_dir = os.path.dirname(db_path)
+            if db_dir:
+                os.makedirs(db_dir, exist_ok=True)
 
         # Create engine with connection pool settings
         engine = create_engine(

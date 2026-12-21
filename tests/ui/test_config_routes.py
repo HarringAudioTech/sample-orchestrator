@@ -271,7 +271,7 @@ def test_manifest_status_missing_project_404(client: TestClient):
 
 def test_fulfill_rule_missing_rule_404(client: TestClient, session: Session):
     """Fulfilling a nonexistent rule is a 404, not a 500."""
-    project = _project(session)
+    project = _project(session, ProjectType.CONSTRUCTION_KIT)
     render = LoopRenderingConfigModel(name="r", midi_port="p")
     session.add(render)
     session.commit()
@@ -293,6 +293,8 @@ def test_export_kit_exporter_value_error_400(
 ):
     """A ValueError from the exporter (e.g. nothing to export) is a 400."""
     project = _project(session)
+    project.project_type = ProjectType.CONSTRUCTION_KIT.value
+    session.commit()
     with patch(
         "src.ui.manifest_routes.ConstructionKitExporter"
     ) as mock_cls:
