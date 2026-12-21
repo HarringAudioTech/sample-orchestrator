@@ -3,7 +3,10 @@
 {% block title %}Error{% if error and error.code %} - {{ error.code }}{% endif %}{% endblock %}
 
 {% block content %}
-  <h2>Error {% if error and error.code %}{{ error.code }}{% else %}Encountered{% endif %}</h2>
-  <p>{{ error.description if error and error.description else 'An unexpected error occurred.' }}</p>
-  <p><a href="{{ url_for('index') }}">Go to Homepage</a></p>
+<section class="mx-auto max-w-xl empty-state">
+    <p class="eyebrow">Something went wrong</p>
+    <h1>Error {% if error and error.code %}{{ error.code }}{% else %}Encountered{% endif %}</h1>
+    <p role="alert">{{ error.description if error and error.description else 'An unexpected error occurred.' }}</p>
+    <a class="btn btn-primary" href="{{ url_for('index') }}">Back to Projects</a>
+</section>
 {% endblock %}

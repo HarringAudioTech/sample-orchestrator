@@ -1,3 +1,102 @@
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
+@layer base {
+  html { color-scheme: light; }
+  body { @apply antialiased; }
+  h1 { @apply text-3xl font-semibold tracking-tight; overflow-wrap: anywhere; }
+  h2 { @apply text-2xl font-semibold tracking-tight; overflow-wrap: anywhere; }
+  h3 { @apply text-xl font-semibold; }
+  h4, h5 { @apply text-lg font-semibold; }
+  :focus-visible { outline: 3px solid #1d5c50; outline-offset: 3px; }
+  main p { @apply leading-relaxed; overflow-wrap: anywhere; }
+  main > h1, main > h2 { @apply mb-4; }
+  main > h3 { @apply mt-8 mb-4; }
+  main > p { @apply my-4; }
+  main a:not(.btn):not(.badge) { @apply underline-offset-4; }
+  main p a:not(.btn) { @apply text-primary underline; }
+  hr { @apply my-8 border-base-300; }
+  label { @apply text-sm font-medium; }
+  input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="file"]):not([type="range"]),
+  select, textarea {
+    @apply w-full rounded-md border border-base-300 bg-base-100 px-3 py-2 text-base text-base-content;
+    min-height: 2.75rem;
+  }
+  textarea { @apply leading-relaxed; }
+  input[type="file"] { @apply w-full rounded-md border border-base-300 bg-base-100 text-sm; min-height: 2.75rem; }
+  input[type="file"]::file-selector-button { @apply mr-3 border-0 border-r border-base-300 bg-base-200 px-4 py-3 font-medium; }
+  input[type="checkbox"], input[type="radio"] { accent-color: #1d5c50; width: 1.125rem; height: 1.125rem; }
+  input::placeholder, textarea::placeholder { color: #697970; opacity: 1; }
+  form > div:not([class]) { @apply mb-5; }
+  form > div:not([class]) > label { @apply mb-2 block; }
+  form > button:not([class]), .velocity-layer button { @apply btn btn-outline; }
+  form > button[type="submit"]:not([class]) { @apply btn-primary; }
+  form > h3 { @apply mt-8 mb-4; }
+  progress { accent-color: #1d5c50; }
+  audio { @apply w-full max-w-lg; }
+}
+
+@layer components {
+  .app-header { @apply border-b border-base-300 bg-base-100; }
+  .app-navbar { @apply mx-auto flex max-w-7xl flex-wrap items-center gap-x-6 gap-y-3 px-4 py-4 sm:px-6 lg:px-8; }
+  .app-brand { @apply mr-auto flex min-w-0 items-center gap-2 text-base font-semibold tracking-tight sm:text-lg; }
+  .app-brand i { @apply text-2xl; }
+  .primary-nav { @apply order-last flex w-full flex-wrap gap-1 sm:order-none sm:w-auto; }
+  .nav-link { @apply inline-flex min-h-11 items-center whitespace-nowrap rounded-md px-3 py-2 text-sm font-medium text-base-content/80 hover:bg-base-200 hover:text-base-content; }
+  .nav-link.active { @apply bg-primary/10 text-primary; }
+  .primary-nav .nav-link { @apply px-2 sm:px-3; }
+  .project-bar { @apply mx-auto max-w-7xl px-4 sm:px-6 lg:px-8; }
+  .project-context { @apply flex min-w-0 items-center gap-2 border-t border-base-200 pt-4 text-sm text-base-content/80; }
+  .project-context a { @apply hover:underline; }
+  .project-nav { @apply flex flex-wrap gap-1 py-3; }
+  .app-main { @apply mx-auto w-full min-w-0 max-w-7xl px-4 py-8 sm:px-6 lg:px-8 lg:py-10; }
+  .app-footer { @apply mx-auto flex w-full max-w-7xl flex-wrap items-center gap-x-6 gap-y-2 border-t border-base-300 px-4 py-5 text-xs text-base-content/80 sm:px-6 lg:px-8; }
+  .app-footer p { @apply mr-auto; }
+  .skip-link { @apply fixed left-4 top-4 z-50 -translate-y-24 rounded-md bg-primary px-4 py-3 font-medium text-primary-content focus:translate-y-0; }
+  .page-heading { @apply mb-8 flex flex-col justify-between gap-4 sm:flex-row sm:items-start; }
+  .page-description { @apply mt-2 max-w-2xl text-base-content/80; }
+  .eyebrow { @apply mb-2 text-xs font-semibold uppercase tracking-widest text-primary; }
+  .card { @apply min-w-0 border border-base-300 bg-base-100 shadow-sm; }
+  .card-body { @apply min-w-0 gap-4 p-5 sm:p-6; }
+  .panel-heading { @apply flex flex-wrap items-center justify-between gap-3 border-b border-base-300 px-5 py-4 sm:px-6; }
+  .panel-footer { @apply flex flex-wrap justify-end gap-3 border-t border-base-300 px-5 py-4 sm:px-6; }
+  .field { @apply space-y-2; }
+  .form-help { @apply mt-2 text-sm text-base-content/80; }
+  .form-actions { @apply flex flex-wrap items-center justify-between gap-3 pt-5; }
+  .table-region { @apply w-full min-w-0 overflow-x-auto rounded-lg border border-base-300 bg-base-100; }
+  .table { @apply w-full text-sm; }
+  .table th { @apply bg-base-200 text-xs font-semibold text-base-content/80; }
+  .table td { @apply align-top; max-width: 28rem; overflow-wrap: anywhere; }
+  .table input:not([type="checkbox"]), .table select { min-width: 7rem; }
+  .table .btn { white-space: nowrap; }
+  .detail-grid { @apply grid gap-5 sm:grid-cols-2; }
+  .detail-grid dt { @apply mb-1 text-sm text-base-content/80; }
+  .detail-grid dd { @apply font-medium; overflow-wrap: anywhere; }
+  .empty-state { @apply rounded-xl border border-dashed border-base-300 bg-base-100 px-5 py-14 text-center; }
+  .empty-state p { @apply mx-auto mb-6 mt-3 max-w-md text-base-content/80; }
+  .velocity-layer { @apply mb-3 grid items-end gap-3 rounded-lg border border-base-300 bg-base-100 p-4 sm:grid-cols-2 lg:grid-cols-4; }
+  .velocity-layer label { @apply space-y-2; }
+  .sample-mapping-table { @apply my-4 w-full overflow-x-auto rounded-lg border border-base-300; }
+  .sample-mapping-table table { @apply table; }
+  .sample-mapping-table th { @apply text-left; }
+  .sample-mapping-table td { @apply min-w-28; }
+  .config-list { @apply divide-y divide-base-300; }
+  .config-list li { @apply flex items-center justify-between gap-3 px-5 py-3; }
+  .btn { @apply font-medium; text-transform: none; min-height: 2.75rem; height: auto; }
+  .btn-sm, .btn-xs { min-height: 2.75rem; }
+  .stats { @apply min-w-0 shadow-none; }
+  .stat { @apply min-w-0 p-5; }
+  .stat-value { @apply text-2xl font-semibold; overflow-wrap: anywhere; }
+  .stat-title, .stat-desc { @apply text-base-content/80; white-space: normal; }
+  .badge { height: auto; min-height: 1.5rem; white-space: normal; }
+}
+
+@media (max-width: 639px) {
+  main h1 { font-size: 1.875rem; line-height: 1.2; }
+  .card-actions .btn { flex-grow: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; scroll-behavior: auto !important; }
+}

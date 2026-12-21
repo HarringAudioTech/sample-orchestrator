@@ -57,3 +57,12 @@ This phase focuses on building out features for managing collections of samples.
 
 3.  **Propose Implementation Plan:**
     *   Based on the research, present a final plan. This will either be a plan to integrate an existing tool or a plan to build the librarian functionality from scratch.
+
+## UI Development and Verification
+
+- The active web UI uses Jinja templates, Tailwind CSS 3, and DaisyUI 4. Reuse `src/templates/macros/ui.html` and the shared components in `src/static/css/input.css`; Bootstrap is not installed.
+- The `studio` theme is defined in `tailwind.config.js`. Rebuild the tracked stylesheet with `npm run build:css` after changing templates, styles, or theme tokens.
+- Use `request.url.path` and `request.path_params` for navigation in templates; Flask's `request.path` and `request.endpoint` are not available.
+- Run UI integration and real-browser tests with `.venv/bin/python -m pytest tests/ui tests/e2e -q -o log_cli=false`. The E2E fixtures start an isolated server and SQLite database with hardware libraries stubbed; Chromium must already be installed for Playwright.
+- Responsive browser checks cover 320, 390, 768, and 1280 pixel widths, keyboard skip navigation, form labels, contained table overflow, and project/configuration navigation.
+- Format changed Python tests with `.venv/bin/python -m black <files>` and lint with `ruff check <files>` (Ruff is available on PATH, not in the current virtualenv).

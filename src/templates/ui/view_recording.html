@@ -1,51 +1,40 @@
 {% extends "base.html" %}
 
+{% block title %}{{ title }} - Sample Orchestrator{% endblock %}
+
 {% block content %}
-<div class="container">
-    <h1 class="my-4">{{ title }}</h1>
-
-    <div class="card mb-4">
-        <div class="card-header">
-            Recording Details
-        </div>
-        <div class="card-body">
-            <p><strong>ID:</strong> {{ recording.id }}</p>
-            <p><strong>Name:</strong> {{ recording.name }}</p>
-            <p><strong>File Path:</strong> {{ recording.file_path }}</p>
-            <p><strong>Status:</strong> {{ recording.status }}</p>
-            <p><strong>Created At:</strong> {{ recording.created_at.strftime('%Y-%m-%d %H:%M:%S') }}</p>
-        </div>
+<div class="space-y-6">
+    <div class="page-heading">
+        <div><p class="eyebrow">Recording</p><h1>{{ title }}</h1><p class="page-description">Review recording details and the samples generated from it.</p></div>
+        <a href="{{ url_for('process_recording_ui', project_id=recording.project_id, recording_id=recording.id) }}" class="btn btn-primary">Process recording</a>
     </div>
-
-    <h2 class="my-4">Samples</h2>
+    <section class="card">
+        <div class="panel-heading"><h2 class="text-lg">Recording Details</h2></div>
+        <div class="card-body">
+            <dl class="detail-grid">
+                <div><dt>ID</dt><dd>{{ recording.id }}</dd></div>
+                <div><dt>Name</dt><dd>{{ recording.name }}</dd></div>
+                <div><dt>Status</dt><dd>{{ (recording.status.value|default(recording.status))|replace('_', ' ')|title }}</dd></div>
+                <div><dt>Created At</dt><dd>{{ recording.created_at.strftime('%Y-%m-%d %H:%M:%S') }}</dd></div>
+                <div class="sm:col-span-2"><dt>File Path</dt><dd class="font-mono text-sm">{{ recording.file_path }}</dd></div>
+            </dl>
+        </div>
+    </section>
+    <h2 id="samples-heading">Samples</h2>
     {% if samples %}
-        <table class="table table-striped">
-            <thead>
-                <tr>
-                    <th>ID</th>
-                    <th>Name</th>
-                    <th>File Path</th>
-                    <th>Actions</th>
-                </tr>
-            </thead>
+    <div class="table-region" role="region" aria-labelledby="samples-heading" tabindex="0">
+        <table class="table">
+            <thead><tr><th scope="col">ID</th><th scope="col">Name</th><th scope="col">File Path</th><th scope="col">Actions</th></tr></thead>
             <tbody>
                 {% for sample in samples %}
-                    <tr>
-                        <td>{{ sample.id }}</td>
-                        <td>{{ sample.name }}</td>
-                        <td>{{ sample.file_path }}</td>
-                        <td>
-                            <a href="{{ url_for('view_sample', project_id=recording.project_id, sample_id=sample.id) }}" class="btn btn-sm btn-info">View</a>
-
-                        </td>
-                    </tr>
+                <tr><td>{{ sample.id }}</td><td>{{ sample.name }}</td><td class="font-mono text-xs">{{ sample.file_path }}</td><td><a href="{{ url_for('view_sample', project_id=recording.project_id, sample_id=sample.id) }}" class="btn btn-sm btn-outline" aria-label="View {{ sample.name }}">View</a></td></tr>
                 {% endfor %}
             </tbody>
         </table>
+    </div>
     {% else %}
-        <p>No samples found for this recording.</p>
+    <div class="empty-state"><h3>No samples found for this recording.</h3><p>Run a workflow to generate samples from your recording.</p></div>
     {% endif %}
-
-    <a href="{{ url_for('dashboard', project_id=recording.project_id) }}" class="btn btn-secondary">Back to Dashboard</a>
+    <a href="{{ url_for('dashboard', project_id=recording.project_id) }}" class="btn btn-ghost">Back to Dashboard</a>
 </div>
 {% endblock %}

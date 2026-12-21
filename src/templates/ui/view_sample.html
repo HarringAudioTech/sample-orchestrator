@@ -3,20 +3,18 @@
 {% block title %}Sample - {{ sample.name }}{% endblock %}
 
 {% block content %}
-<div class="container">
-    <h1 class="my-4">Sample: {{ sample.name }}</h1>
-
-    <div class="card mb-4">
-        <div class="card-header">
-            Sample Details
-        </div>
+<div class="mx-auto max-w-3xl space-y-6">
+    <div class="page-heading"><div><p class="eyebrow">Sample details</p><h1>Sample: {{ sample.name }}</h1></div></div>
+    <section class="card">
+        <div class="panel-heading"><h2 class="text-lg">Sample Details</h2></div>
         <div class="card-body">
-            <p><strong>ID:</strong> {{ sample.id }}</p>
-            <p><strong>File Path:</strong> {{ sample.file_path }}</p>
-            <p><strong>Created At:</strong> {{ sample.created_at.strftime('%Y-%m-%d %H:%M:%S') }}</p>
+            <dl class="detail-grid">
+                <div><dt>ID</dt><dd>{{ sample.id }}</dd></div>
+                <div><dt>Created At</dt><dd>{{ sample.created_at.strftime('%Y-%m-%d %H:%M:%S') }}</dd></div>
+                <div class="sm:col-span-2"><dt>File Path</dt><dd class="font-mono text-sm">{{ sample.file_path }}</dd></div>
+            </dl>
         </div>
-    </div>
-
-    <a href="{{ url_for('view_recording', project_id=request.path_params.project_id, recording_id=sample.recording_id) }}" class="btn btn-secondary">Back to Recording</a>
+    </section>
+    <a href="{{ url_for('view_recording', project_id=request.path_params.project_id, recording_id=sample.recording_id) }}" class="btn btn-ghost">Back to Recording</a>
 </div>
 {% endblock %}

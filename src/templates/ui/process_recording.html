@@ -3,16 +3,15 @@
 {% block title %}Process Recording - {{ recording.name }} - Orchestrator UI{% endblock %}
 
 {% block content %}
-<h2>Process Recording: {{ recording.name }}</h2>
-<p><strong>Project:</strong> <a href="{{ url_for('dashboard', project_id=project.id) }}">{{ project.name }}</a></p>
+<div class="page-heading"><div><p class="eyebrow">{{ project.name }}</p><h1>Process Recording: {{ recording.name }}</h1><p class="page-description">Choose a workflow to transform this recording into samples.</p></div></div>
 
-<div class="row">
-    <div class="col-md-6">
+<div class="grid gap-6 md:grid-cols-2">
+    <div class="card"><div class="card-body">
         <h3>Using a Workflow</h3>
         <form method="post" action="{{ url_for('process_recording_submit', project_id=project.id, recording_id=recording.id) }}">
-            <div class="form-group">
+            <div class="field mb-5">
                 <label for="workflow_name">Select a Workflow:</label>
-                <select class="form-control" id="workflow_name" name="workflow_name">
+                <select class="w-full" id="workflow_name" name="workflow_name">
                     {% for name, workflow in workflows.items() %}
                         <option value="{{ name }}">{{ workflow.name }} - {{ workflow.description }}</option>
                     {% endfor %}
@@ -21,28 +20,29 @@
 
             <div id="decentSamplerParams" style="display: none;">
                 <h4>Decent Sampler Instrument Details</h4>
-                <div class="form-group">
+                <div class="field mb-5">
                     <label for="instrument_name">Instrument Name:</label>
-                    <input type="text" class="form-control" id="instrument_name" name="instrument_name" value="{{ recording.name }} Instrument">
+                    <input type="text" class="w-full" id="instrument_name" name="instrument_name" value="{{ recording.name }} Instrument">
                 </div>
-                <div class="form-group">
+                <div class="field mb-5">
                     <label for="instrument_author">Author:</label>
-                    <input type="text" class="form-control" id="instrument_author" name="instrument_author" value="Orchestrator User">
+                    <input type="text" class="w-full" id="instrument_author" name="instrument_author" value="Orchestrator User">
                 </div>
             </div>
 
             <button type="submit" class="btn btn-primary">Run Workflow</button>
         </form>
-    </div>
-    <div class="col-md-6">
-        <h3>Available Stages</h3>
-        <p><em>Stages run as part of registered workflows.</em></p>
-    </div>
+    </div></div>
+    <aside class="card"><div class="card-body">
+        <h2 class="text-xl">About workflows</h2>
+        <p class="text-base-content/80">Stages run as part of registered workflows. Review the workflow and stage reference below before processing.</p>
+    </div></aside>
 </div>
 
 <hr>
 
 <h3>Available Workflows</h3>
+<div class="table-region" role="region" aria-label="Processing reference" tabindex="0">
 <table class="table">
     <thead>
         <tr>
@@ -67,8 +67,10 @@
         {% endfor %}
     </tbody>
 </table>
+</div>
 
 <h3>Available Stages</h3>
+<div class="table-region" role="region" aria-label="Processing reference" tabindex="0">
 <table class="table">
     <thead>
         <tr>
@@ -91,6 +93,7 @@
         {% endfor %}
     </tbody>
 </table>
+</div>
 
 <p><a href="{{ url_for('dashboard', project_id=project.id) }}">Back to Dashboard</a></p>
 {% endblock %}

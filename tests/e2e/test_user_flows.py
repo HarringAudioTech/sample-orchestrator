@@ -158,20 +158,14 @@ class TestLoopGenerationUI:
     def test_loop_generation_page_renders(
         self, page: Page, live_server, created_project
     ):
-        resp = page.goto(
-            live_server + f"/projects/{created_project}/loop_generation"
-        )
+        resp = page.goto(live_server + f"/projects/{created_project}/loop_generation")
         assert resp.status == 200
         assert page.locator('select[name="gen_config_id"]').count() == 1
         assert page.locator('select[name="render_config_id"]').count() == 1
 
-    def test_create_gen_config_via_form(
-        self, page: Page, live_server, created_project
-    ):
+    def test_create_gen_config_via_form(self, page: Page, live_server, created_project):
         """New MIDI config via the edit form appears in the dropdown."""
-        page.goto(
-            live_server + f"/projects/{created_project}/loop_generation"
-        )
+        page.goto(live_server + f"/projects/{created_project}/loop_generation")
         page.click('a[href*="configs/generation"]:has-text("New")')
         page.fill('input[name="name"]', "E2E Gen Config")
         page.fill('input[name="tempo"]', "115")
@@ -179,5 +173,134 @@ class TestLoopGenerationUI:
 
         # Redirected back to loop generation; config appears in the select
         page.wait_for_url("**/loop_generation")
-        option = page.locator('select[name="gen_config_id"] option:has-text("E2E Gen Config")')
+        option = page.locator(
+            'select[name="gen_config_id"] option:has-text("E2E Gen Config")'
+        )
         expect(option).to_have_count(1)
+
+
+@pytest.mark.parametrize("width", [320, 390, 768, 1280])
+def test_responsive_pages(
+    page: Page, live_server: str, created_project: int, width: int
+) -> None:
+    """Core pages keep navigation visible and contain overflow at common widths."""
+    page.set_viewport_size({"width": width, "height": 900})
+    for path in (
+        "/",
+        "/projects/new",
+        "/configs/generation",
+        "/configs/rendering",
+        f"/projects/{created_project}",
+        f"/projects/{created_project}/import_audio",
+        f"/projects/{created_project}/loop_generation",
+        "/styleguide",
+    ):
+        response = page.goto(live_server + path)
+        assert response.status == 200
+        expect(
+            page.get_by_role("navigation", name="Primary", exact=True)
+        ).to_be_visible()
+        expect(page.get_by_role("heading", level=1)).to_have_count(1)
+        assert page.evaluate(
+            "document.documentElement.scrollWidth <= window.innerWidth"
+        ), path
+        assert page.locator("html").get_attribute("data-theme") == "studio"
+
+
+def test_keyboard_skip_link_and_form_labels(page: Page, live_server: str) -> None:
+    """Keyboard users can skip navigation and fill fields by their visible labels."""
+    page.goto(live_server + "/projects/new")
+    page.keyboard.press("Tab")
+    expect(page.get_by_role("link", name="Skip to content")).to_be_focused()
+    page.keyboard.press("Enter")
+    expect(page.get_by_role("main")).to_be_focused()
+    page.get_by_label("Project Name", exact=False).fill("Accessible project")
+    page.get_by_label("Description", exact=False).fill("Keyboard-friendly form")
+    page.get_by_label("Project Type", exact=False).select_option("sample_pack")
+    expect(
+        page.get_by_role("button", name="Create Project", exact=True)
+    ).to_be_enabled()
+
+
+def test_project_navigation_and_config_return(
+    page: Page, live_server: str, created_project: int
+) -> None:
+    """Project tabs show the current page and config creation returns to the project."""
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.goto(f"{live_server}/projects/{created_project}/import_audio")
+    navigation = page.get_by_role("navigation", name="Project", exact=True)
+    expect(
+        navigation.get_by_role("link", name="Import audio", exact=True)
+    ).to_have_attribute("aria-current", "page")
+    navigation.get_by_role("link", name="Loop generation", exact=True).click()
+    page.get_by_role("link", name="New", exact=True).first.click()
+    page.get_by_label("Configuration Name").fill("Navigation MIDI config")
+    page.get_by_role("button", name="Save Configuration").click()
+    page.wait_for_url(f"**/projects/{created_project}/loop_generation")
+    expect(
+        page.locator(
+            'select[name="gen_config_id"] option:has-text("Navigation MIDI config")'
+        )
+    ).to_have_count(1)
+
+
+def test_recording_table_stays_inside_mobile_page(
+    page: Page, live_server: str, created_project: int, uploaded_recording: int
+) -> None:
+    """Wide recording data scrolls inside its region rather than the whole page."""
+    page.set_viewport_size({"width": 320, "height": 800})
+    page.goto(f"{live_server}/projects/{created_project}")
+    expect(page.get_by_role("region", name="Imported Audio Files")).to_be_visible()
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    expect(
+        page.get_by_role("link", name="Process E2E Snare", exact=True)
+    ).to_be_visible()
+    page.goto(
+        f"{live_server}/ui/projects/{created_project}/recordings/{uploaded_recording}"
+    )
+    expect(page.get_by_role("navigation", name="Project", exact=True)).to_be_visible()
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+
+
+def test_construction_kit_mobile_controls(page: Page, live_server: str) -> None:
+    """Manifest controls remain usable and labeled on a narrow display."""
+    response = httpx.post(
+        live_server + "/api/projects",
+        json={"name": "Mobile kit", "project_type": "construction_kit"},
+        timeout=10,
+    )
+    project_id = response.json()["id"]
+    page.set_viewport_size({"width": 320, "height": 800})
+    page.goto(f"{live_server}/projects/{project_id}/manifest/builder")
+    expect(
+        page.get_by_role("heading", name="Manifest Builder", exact=True)
+    ).to_be_visible()
+    page.get_by_role("button", name="Add Rule", exact=True).click()
+    page.get_by_role("textbox", name="Rule name", exact=True).fill("Bass loop")
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    page.get_by_role("button", name="Save Manifest", exact=True).click()
+    page.get_by_role("link", name="View Status", exact=True).click()
+    expect(
+        page.get_by_role("heading", name="Construction Kit Fulfillment")
+    ).to_be_visible()
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+
+
+def test_virtual_instrument_mobile_layers(page: Page, live_server: str) -> None:
+    """Native layer fields remain labeled, responsive, and persist after saving."""
+    response = httpx.post(
+        live_server + "/api/projects",
+        json={"name": "Mobile instrument", "project_type": "virtual_instrument"},
+        timeout=10,
+    )
+    project_id = response.json()["id"]
+    page.set_viewport_size({"width": 320, "height": 800})
+    page.goto(f"{live_server}/projects/{project_id}/dspreset_settings")
+    page.get_by_role("button", name="Add Velocity Layer", exact=True).click()
+    page.get_by_label("Name:", exact=True).fill("Soft")
+    page.get_by_label("Base Note:", exact=True).fill("0")
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+    page.get_by_role("button", name="Save Settings", exact=True).click()
+    expect(page.get_by_label("Name:", exact=True)).to_have_value("Soft")
+    expect(page.get_by_label("Base Note:", exact=True)).to_have_value("0")
+    assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")

@@ -3,11 +3,12 @@
 {% block title %}Samples for {{ recording.name }} - Orchestrator UI{% endblock %}
 
 {% block content %}
-<h2>Samples for Recording: {{ recording.name }}</h2>
+<h1>Samples for Recording: {{ recording.name }}</h1>
 <p><strong>Project:</strong> <a href="{{ url_for('dashboard', project_id=project.id) }}">{{ project.name }}</a></p>
 
 {% if samples %}
     <h3>Generated Samples</h3>
+    <div class="table-region" role="region" aria-label="Generated samples" tabindex="0">
     <table class="table">
         <thead>
             <tr>
@@ -28,18 +29,19 @@
                 <td>{{ "%.2f"|format(sample.end_time_seconds) }}</td>
                 <td>{{ sample.midi_pitch if sample.midi_pitch is not none else 'N/A' }}</td>
                 <td>
-                    <a href="{{ url_for('view_sample', sample_id=sample.id) }}" class="btn btn-sm btn-primary">View</a>
-                    <a href="{{ url_for('static', path='../' + sample.file_path) }}" download class="btn btn-sm btn-success">Download</a>
+                    <a href="{{ url_for('view_sample', project_id=project.id, sample_id=sample.id) }}" class="btn btn-sm btn-primary">View</a>
+                    <a href="{{ url_for('static', path='../' + sample.file_path) }}" download class="btn btn-sm btn-outline">Download</a>
                     <!-- Add a play button if audio playback is implemented -->
                 </td>
             </tr>
             {% endfor %}
         </tbody>
     </table>
+    </div>
 {% else %}
     <p>No samples have been generated for this recording yet.</p>
 {% endif %}
 
 <hr>
-<p><a href="{{ url_for('dashboard', project_id=project.id) }}" class="btn btn-secondary">Back to Dashboard</a></p>
+<p><a href="{{ url_for('dashboard', project_id=project.id) }}" class="btn btn-ghost">Back to Dashboard</a></p>
 {% endblock %}

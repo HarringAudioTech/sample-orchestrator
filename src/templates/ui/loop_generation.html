@@ -3,117 +3,83 @@
 {% block title %}Loop Generation - {{ project.name }}{% endblock %}
 
 {% block content %}
-<div class="container mt-4">
-    <nav aria-label="breadcrumb">
-        <ol class="breadcrumb">
-            <li class="breadcrumb-item"><a href="{{ url_for('index') }}">Projects</a></li>
-            <li class="breadcrumb-item"><a href="{{ url_for('dashboard', project_id=project.id) }}">{{ project.name }}</a></li>
-            <li class="breadcrumb-item active" aria-current="page">Loop Generation</li>
-        </ol>
-    </nav>
-
-    <div class="row mb-4">
-        <div class="col">
-            <h1>Loop Generation Batch</h1>
-            <p class="text-muted">Generate and record a batch of MIDI loops using Amanuensis and Patchlab.</p>
+<div class="page-heading">
+    <div>
+        <p class="eyebrow">{{ project.name }}</p>
+        <h1>Loop Generation Batch</h1>
+        <p class="page-description">Generate and record a batch of MIDI loops using Amanuensis and Patchlab.</p>
+    </div>
+</div>
+<div class="grid items-start gap-6 lg:grid-cols-3">
+    <!-- Batch Execution Card -->
+    <div class="card lg:col-span-2">
+        <div class="panel-heading"><h2 class="text-lg">Run Batch Generation</h2></div>
+        <div class="card-body">
+            {% if not gen_configs or not render_configs %}
+            <div class="alert alert-info" role="status">Create a MIDI configuration and an audio configuration before running a batch.</div>
+            {% endif %}
+            <form action="{{ url_for('run_loop_generation', project_id=project.id) }}" method="POST" class="space-y-5">
+                <div class="field">
+                    <label for="batch_label">Batch Label</label>
+                    <input type="text" id="batch_label" name="batch_label" placeholder="e.g. Acid_Bass_Line" required aria-describedby="batch-help">
+                    <p id="batch-help" class="form-help">This will be the prefix for the generated samples.</p>
+                </div>
+                <div class="grid gap-5 sm:grid-cols-2">
+                    <div class="field">
+                        <label for="gen_config_id">Generation Config (MIDI)</label>
+                        <select id="gen_config_id" name="gen_config_id" required>
+                            <option value="" selected disabled>Select MIDI Config...</option>
+                            {% for config in gen_configs %}<option value="{{ config.id }}">{{ config.name }} ({{ config.engine_id }})</option>{% endfor %}
+                        </select>
+                    </div>
+                    <div class="field">
+                        <label for="render_config_id">Rendering Config (Audio)</label>
+                        <select id="render_config_id" name="render_config_id" required>
+                            <option value="" selected disabled>Select Audio Config...</option>
+                            {% for config in render_configs %}<option value="{{ config.id }}">{{ config.name }} ({{ config.midi_port }})</option>{% endfor %}
+                        </select>
+                    </div>
+                </div>
+                <div class="field max-w-xs">
+                    <label for="count">Variation Count</label>
+                    <input type="number" id="count" name="count" value="4" min="1" max="20">
+                </div>
+                <div class="form-actions">
+                    <button type="submit" class="btn btn-primary" {% if not gen_configs or not render_configs %}disabled{% endif %}><i class="bi bi-play-fill" aria-hidden="true"></i> Start Batch Generation</button>
+                </div>
+            </form>
         </div>
     </div>
-
-    <div class="row">
-        <!-- Batch Execution Card -->
-        <div class="col-md-8">
-            <div class="card mb-4">
-                <div class="card-header bg-primary text-white">
-                    <h5 class="mb-0">Run Batch Generation</h5>
-                </div>
-                <div class="card-body">
-                    <form action="{{ url_for('run_loop_generation', project_id=project.id) }}" method="POST">
-                        <div class="mb-3">
-                            <label for="batch_label" class="form-label">Batch Label</label>
-                            <input type="text" class="form-control" id="batch_label" name="batch_label" placeholder="e.g. Acid_Bass_Line" required>
-                            <div class="form-text">This will be the prefix for the generated samples.</div>
-                        </div>
-
-                        <div class="row mb-3">
-                            <div class="col-md-6">
-                                <label for="gen_config_id" class="form-label">Generation Config (MIDI)</label>
-                                <select class="form-select" id="gen_config_id" name="gen_config_id" required>
-                                    <option value="" selected disabled>Select MIDI Config...</option>
-                                    {% for config in gen_configs %}
-                                    <option value="{{ config.id }}">{{ config.name }} ({{ config.engine_id }})</option>
-                                    {% endfor %}
-                                </select>
-                            </div>
-                            <div class="col-md-6">
-                                <label for="render_config_id" class="form-label">Rendering Config (Audio)</label>
-                                <select class="form-select" id="render_config_id" name="render_config_id" required>
-                                    <option value="" selected disabled>Select Audio Config...</option>
-                                    {% for config in render_configs %}
-                                    <option value="{{ config.id }}">{{ config.name }} ({{ config.midi_port }})</option>
-                                    {% endfor %}
-                                </select>
-                            </div>
-                        </div>
-
-                        <div class="row mb-3">
-                            <div class="col-md-4">
-                                <label for="count" class="form-label">Variation Count</label>
-                                <input type="number" class="form-control" id="count" name="count" value="4" min="1" max="20">
-                            </div>
-                        </div>
-
-                        <div class="d-grid">
-                            <button type="submit" class="btn btn-success btn-lg">
-                                <i class="bi bi-play-fill"></i> Start Batch Generation
-                            </button>
-                        </div>
-                    </form>
-                </div>
+    <!-- Config Management Sidebar -->
+    <aside class="min-w-0 space-y-6" aria-label="Saved configurations">
+        <section class="card">
+            <div class="panel-heading">
+                <h2 class="text-lg">MIDI Configs</h2>
+                <a href="{{ url_for('edit_gen_config') }}?next={{ request.url.path|urlencode }}" class="btn btn-sm btn-outline">New</a>
             </div>
-        </div>
-
-        <!-- Config Management Sidebar -->
-        <div class="col-md-4">
-            <div class="card mb-4">
-                <div class="card-header d-flex justify-content-between align-items-center">
-                    <h5 class="mb-0">MIDI Configs</h5>
-                    <a href="{{ url_for('edit_gen_config') }}?next={{ request.path }}" class="btn btn-sm btn-outline-primary">New</a>
-                </div>
-                <ul class="list-group list-group-flush">
-                    {% for config in gen_configs %}
-                    <li class="list-group-item d-flex justify-content-between align-items-center">
-                        <div>
-                            <strong>{{ config.name }}</strong>
-                            <div class="small text-muted">{{ config.engine_id }}, {{ config.tempo }} BPM</div>
-                        </div>
-                        <a href="{{ url_for('edit_gen_config') }}?config_id={{ config.id }}&next={{ request.path }}" class="btn btn-sm btn-link"><i class="bi bi-pencil"></i></a>
-                    </li>
-                    {% else %}
-                    <li class="list-group-item text-muted text-center py-3">No generation configs saved.</li>
-                    {% endfor %}
-                </ul>
+            <ul class="config-list">
+                {% for config in gen_configs %}
+                <li>
+                    <div class="min-w-0 break-words"><strong>{{ config.name }}</strong><p class="text-sm text-base-content/80">{{ config.engine_id }}, {{ config.tempo }} BPM</p></div>
+                    <a href="{{ url_for('edit_gen_config') }}?config_id={{ config.id }}&amp;next={{ request.url.path|urlencode }}" class="btn btn-sm btn-ghost" aria-label="Edit MIDI configuration {{ config.name }}">Edit</a>
+                </li>
+                {% else %}<li class="text-sm text-base-content/80">No generation configs saved.</li>{% endfor %}
+            </ul>
+        </section>
+        <section class="card">
+            <div class="panel-heading">
+                <h2 class="text-lg">Audio Configs</h2>
+                <a href="{{ url_for('edit_render_config') }}?next={{ request.url.path|urlencode }}" class="btn btn-sm btn-outline">New</a>
             </div>
-
-            <div class="card mb-4">
-                <div class="card-header d-flex justify-content-between align-items-center">
-                    <h5 class="mb-0">Audio Configs</h5>
-                    <a href="{{ url_for('edit_render_config') }}?next={{ request.path }}" class="btn btn-sm btn-outline-primary">New</a>
-                </div>
-                <ul class="list-group list-group-flush">
-                    {% for config in render_configs %}
-                    <li class="list-group-item d-flex justify-content-between align-items-center">
-                        <div>
-                            <strong>{{ config.name }}</strong>
-                            <div class="small text-muted">{{ config.midi_port }}</div>
-                        </div>
-                        <a href="{{ url_for('edit_render_config') }}?config_id={{ config.id }}&next={{ request.path }}" class="btn btn-sm btn-link"><i class="bi bi-pencil"></i></a>
-                    </li>
-                    {% else %}
-                    <li class="list-group-item text-muted text-center py-3">No rendering configs saved.</li>
-                    {% endfor %}
-                </ul>
-            </div>
-        </div>
-    </div>
+            <ul class="config-list">
+                {% for config in render_configs %}
+                <li>
+                    <div class="min-w-0 break-words"><strong>{{ config.name }}</strong><p class="text-sm text-base-content/80">{{ config.midi_port }}</p></div>
+                    <a href="{{ url_for('edit_render_config') }}?config_id={{ config.id }}&amp;next={{ request.url.path|urlencode }}" class="btn btn-sm btn-ghost" aria-label="Edit audio configuration {{ config.name }}">Edit</a>
+                </li>
+                {% else %}<li class="text-sm text-base-content/80">No rendering configs saved.</li>{% endfor %}
+            </ul>
+        </section>
+    </aside>
 </div>
 {% endblock %}
