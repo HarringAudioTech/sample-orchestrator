@@ -257,6 +257,7 @@ class TestExport:
         exp_cls.return_value.export_kit.assert_called_once()
         args = exp_cls.return_value.export_kit.call_args
         assert args[0][0] == project.id
+        assert args[0][1].startswith(f"data/projects/{project.id}/exports/")
         assert args[0][1].endswith("kit_kit.zip")
 
 
@@ -270,6 +271,138 @@ class TestManifestStatus:
             response = client.get(f"/projects/{project.id}/manifest/status")
         assert response.status_code == 200
         ev_cls.return_value.evaluate_project.assert_called_once_with(project.id)
+
+    def test_render_configs_in_context_and_html(
+        self, client: TestClient, session: Session
+    ):
+        """Mutant XXrender_configsXX key must not silently drop the context var."""
+        from src.database.models import LoopRenderingConfigModel
+
+        project = _kit(session)
+        session.add(
+            LoopRenderingConfigModel(
+                name="rc-visible-xyz", midi_port="port-1", audio_device_index=0
+            )
+        )
+        session.commit()
+        with patch("src.ui.manifest_routes.ManifestEvaluator") as ev_cls:
+            ev_cls.return_value.evaluate_project.return_value = {
+                "total_progress": 0,
+                "rule_results": [
+                    {
+                        "name": "r1",
+                        "category": "kick",
+                        "is_fulfilled": False,
+                        "progress": 0,
+                        "match_count": 0,
+                        "target_count": 2,
+                        "matches": [],
+                        "rule_id": 1,
+                    }
+                ],
+            }
+            response = client.get(f"/projects/{project.id}/manifest/status")
+        assert response.status_code == 200
+        assert "rc-visible-xyz" in response.text
+
+
+class TestMutantKills:
+    def test_manifest_openapi_tag(self, client: TestClient):
+        spec = client.get("/openapi.json").json()
+        path_tags = set()
+        for path in spec["paths"].values():
+            for op in path.values():
+                if isinstance(op, dict):
+                    path_tags.update(op.get("tags", []))
+        assert "Manifest" in path_tags
+
+    def test_submit_does_not_duplicate_manifest(
+        self, client: TestClient, session: Session
+    ):
+        """If the existing manifest lookup returns None, no duplicate is made."""
+        project = _kit(session)
+        rules = json.dumps([{"name": "r1", "category": "kick"}])
+        client.post(
+            f"/projects/{project.id}/manifest/builder",
+            data={"rules_json": rules},
+        )
+        client.post(
+            f"/projects/{project.id}/manifest/builder",
+            data={"rules_json": rules},
+        )
+        manifests = session.exec(
+            select(ManifestModel).where(ManifestModel.project_id == project.id)
+        ).all()
+        assert len(manifests) == 1
+
+    def test_required_tags_persisted(self, client: TestClient, session: Session):
+        project = _kit(session)
+        rules = json.dumps(
+            [{"name": "r1", "category": "kick", "required_tags": {"genre": "dnb"}}]
+        )
+        client.post(
+            f"/projects/{project.id}/manifest/builder",
+            data={"rules_json": rules},
+        )
+        manifest = session.exec(
+            select(ManifestModel).where(ManifestModel.project_id == project.id)
+        ).first()
+        rule = session.exec(
+            select(ManifestRuleModel).where(
+                ManifestRuleModel.manifest_id == manifest.id
+            )
+        ).first()
+        assert json.loads(rule.required_tags_json) == {"genre": "dnb"}
+
+    def test_save_error_detail_and_log(
+        self, client: TestClient, session: Session, caplog
+    ):
+        import logging
+
+        project = _kit(session)
+        with caplog.at_level(logging.ERROR):
+            resp = client.post(
+                f"/projects/{project.id}/manifest/builder",
+                data={"rules_json": "{broken"},
+            )
+        assert resp.status_code == 400
+        body = resp.json()
+        msg = body.get("message") or body.get("detail", "")
+        assert msg.startswith("Error saving manifest:")
+        assert any(
+            r.message == "Error saving manifest rules" for r in caplog.records
+        )
+
+    def test_fulfill_error_log_exact(
+        self, client: TestClient, session: Session, caplog
+    ):
+        import logging
+
+        project = _kit(session)
+        with patch("src.ui.manifest_routes.LoopOrchestrator") as orch_cls:
+            orch_cls.return_value.fulfill_manifest_rule.side_effect = RuntimeError(
+                "boom"
+            )
+            with caplog.at_level(logging.ERROR):
+                client.post(
+                    f"/projects/{project.id}/manifest/fulfill/1",
+                    data={"render_config_id": "1"},
+                )
+        assert any(
+            r.message == "Error fulfilling manifest rule" for r in caplog.records
+        )
+
+    def test_export_error_log_exact(
+        self, client: TestClient, session: Session, caplog
+    ):
+        import logging
+
+        project = _kit(session)
+        with patch("src.ui.manifest_routes.ConstructionKitExporter") as exp_cls:
+            exp_cls.return_value.export_kit.side_effect = OSError("disk gone")
+            with caplog.at_level(logging.ERROR):
+                client.post(f"/projects/{project.id}/manifest/export")
+        assert any(r.message == "Error exporting kit" for r in caplog.records)
 
 
 @pytest.mark.usefixtures("session")
@@ -287,7 +420,7 @@ class TestDataRouteTitles:
         session.commit()
         response = client.get(f"/ui/projects/{project.id}/recordings/{rec.id}")
         assert response.status_code == 200
-        assert "Recording - Rec Title" in response.text
+        assert ">Recording - Rec Title<" in response.text
 
     def test_sample_title_includes_id(self, client: TestClient, session: Session):
         from src.database.models import RecordingModel, SampleModel
@@ -304,5 +437,39 @@ class TestDataRouteTitles:
         response = client.get(f"/ui/projects/{project.id}/samples/{sample.id}")
         assert response.status_code == 200
         assert "Sample - s" in response.text
+
+    def test_recording_404_detail_exact(
+        self, client: TestClient, session: Session
+    ):
+        project = _pack(session, "d404")
+        response = client.get(
+            f"/ui/projects/{project.id}/recordings/999999"
+        )
+        assert response.status_code == 404
+        assert (
+            response.json()["message"]
+            == "Recording with ID 999999 not found."
+        )
+
+    def test_sample_404_detail_exact(
+        self, client: TestClient, session: Session
+    ):
+        project = _pack(session, "s404")
+        response = client.get(
+            f"/ui/projects/{project.id}/samples/999999"
+        )
+        assert response.status_code == 404
+        assert (
+            response.json()["message"] == "Sample with ID 999999 not found."
+        )
+
+    def test_data_openapi_tag(self, client: TestClient):
+        spec = client.get("/openapi.json").json()
+        path_tags = set()
+        for path in spec["paths"].values():
+            for op in path.values():
+                if isinstance(op, dict):
+                    path_tags.update(op.get("tags", []))
+        assert "Data" in path_tags
 
 

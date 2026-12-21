@@ -42,11 +42,16 @@ async def create_project(
         db.refresh(project)
 
         # Create project directory
-        ProjectManager.create_project_directory(
-            project_id=project.id,
-            project_type=project.project_type,
-            app_config={} # Need to handle config better in future
-        )
+        try:
+            ProjectManager.create_project_directory(
+                project_id=project.id,
+                project_type=project.project_type,
+                app_config={}  # Need to handle config better in future
+            )
+        except ValueError:
+            db.delete(project)
+            db.commit()
+            raise
         return project
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -60,7 +65,9 @@ async def list_projects(
     statement = select(ProjectModel)
     if project_type:
         statement = statement.where(ProjectModel.project_type == project_type)
-    results = db.exec(statement.order_by(ProjectModel.created_at.desc())).all()
+    results = db.exec(
+        statement.order_by(ProjectModel.created_at.desc(), ProjectModel.id.desc())
+    ).all()
     return results
 
 @projects_router.get("/{project_id}", response_model=ProjectModel)
@@ -70,9 +77,6 @@ async def get_project(project_id: int, db: Session = Depends(get_db)):
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
     return project
-
-# --- Recording Routes ---
-recordings_router = APIRouter(prefix="/recordings", tags=["Recordings"])
 
 @projects_router.post("/{project_id}/recordings", response_model=RecordingModel, status_code=HTTP_201_CREATED)
 async def add_project_recording(
@@ -87,9 +91,6 @@ async def add_project_recording(
         raise HTTPException(status_code=404, detail="Project not found")
 
     # Save file
-    if not file.filename:
-        raise HTTPException(status_code=400, detail="Uploaded file must have a filename")
-
     project_upload_dir = Path(f"data/uploads/project_{project_id}")
     project_upload_dir.mkdir(parents=True, exist_ok=True)
 
@@ -134,5 +135,4 @@ async def create_gen_config(config: LoopGenerationConfigModel, db: Session = Dep
 
 # Assemble the API Router
 api_router.include_router(projects_router)
-api_router.include_router(recordings_router)
 api_router.include_router(configs_router)

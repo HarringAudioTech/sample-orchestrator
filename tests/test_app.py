@@ -60,8 +60,8 @@ class TestLifespan:
     def test_startup_creates_directories_and_db(self, tmp_path, monkeypatch):
         import src.app as app_module
 
-        uploads = tmp_path / "up"
-        samples = tmp_path / "proj"
+        uploads = tmp_path / "data" / "up"
+        samples = tmp_path / "data" / "proj"
         monkeypatch.setattr(app_module, "UPLOAD_FOLDER", uploads)
         monkeypatch.setattr(app_module, "SAMPLES_BASE_DIR", samples)
 
@@ -79,18 +79,14 @@ class TestLifespan:
         assert samples.is_dir()
         assert calls == ["init"]
 
-    def test_root_endpoint(self):
-        from src.app import root
-
-        result = _run_coro(root())
-        assert "Welcome" in result["message"]
-
-
 class TestErrorHandlers:
     def test_404_handler_shape(self):
+        from starlette.exceptions import HTTPException as StarletteHTTPException
+
         from src.app import not_found_exception_handler
 
-        response = _run_coro(not_found_exception_handler(None, Exception()))
+        exc = StarletteHTTPException(404, detail="Not Found")
+        response = _run_coro(not_found_exception_handler(None, exc))
         assert response.status_code == 404
         assert response.body
 

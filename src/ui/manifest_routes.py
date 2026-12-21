@@ -44,7 +44,7 @@ def _sanitize_path(name: str) -> str:
     """Sanitizes a string for filesystem use."""
     if not name:
         return "unknown"
-    return "".join(c if c.isalnum() or c in (' ', '_', '-') else '_' for c in name).strip()
+    return "".join(c if c.isalnum() or c in (' ', '-') else '_' for c in name).strip()
 
 @manifest_router.get("/builder", response_class=HTMLResponse)
 async def manifest_builder(project_id: int, request: Request, db: Session = Depends(get_db)):

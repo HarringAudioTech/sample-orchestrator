@@ -104,8 +104,8 @@ extend-immutable-calls = [
 # module at a time with the test files that exercise it, and use
 # `mutmut run --use-patch-file=<patch>` to restrict to changed lines.
 [tool.mutmut]
-paths_to_mutate = "src/ui/routes.py"
-runner = ".venv/bin/python -m pytest -x -q -p no:cacheprovider tests/ui/ tests/api/ tests/test_error_handling.py"
+paths_to_mutate = "src/core/stages/__init__.py,src/core/workflows/__init__.py,src/core/processing_stages.py,src/database/__init__.py"
+runner = ".venv/bin/python -m pytest -x -q -p no:cacheprovider tests/core/"
 tests_dir = "tests/"
 backup = false
 swallow_output = false

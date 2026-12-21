@@ -46,7 +46,6 @@ async def view_sample(project_id: int, sample_id: int, request: Request, db: Ses
         request=request,
         name="ui/view_sample.html",
         context={
-            "title": f"Sample - {sample.id}",
             "sample": sample,
             "now": datetime.now(UTC)
         }
