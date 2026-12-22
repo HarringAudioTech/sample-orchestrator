@@ -267,9 +267,13 @@ def _matching_family(
     best_similarity = threshold
     for family in families:
         anchor = family.anchor
+        anchor_samples = anchor.candidate.end_sample - anchor.candidate.start_sample
+        proposal_samples = (
+            proposal.candidate.end_sample - proposal.candidate.start_sample
+        )
         if (
             anchor.duration_tier != proposal.duration_tier
-            or abs(proposal.candidate.duration / anchor.candidate.duration - 1) > 0.05
+            or abs(proposal_samples - anchor_samples) * 20 > anchor_samples
         ):
             continue
         similarity = _clamp(float(np.dot(proposal.descriptor, anchor.descriptor)))

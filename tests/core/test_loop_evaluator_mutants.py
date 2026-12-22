@@ -211,6 +211,28 @@ class TestSearchMutationContracts:
         assert (family is anchor) is matches
         assert similarity == (1.0 if matches else None)
 
+    @pytest.mark.parametrize(
+        "samples, matches",
+        [
+            (1899, False),
+            (1900, True),
+            (1901, True),
+            (2099, True),
+            (2100, True),
+            (2101, False),
+        ],
+    )
+    def test_family_duration_tolerance_is_inclusive_in_source_samples(
+        self, samples: int, matches: bool
+    ) -> None:
+        """Include exact five-percent endpoints and reject the next sample outside."""
+        anchor = _RecurrenceBucket(_proposal(0, duration=20), _BoundedLoopHeap(3))
+        query = _proposal(40, duration=samples / 100)
+        query.candidate.end_sample = query.candidate.start_sample + samples
+        family, similarity = _matching_family(query, [anchor], 0.97)
+        assert (family is anchor) is matches
+        assert similarity == (1.0 if matches else None)
+
     def test_family_threshold_is_inclusive_and_chooses_closest(self) -> None:
         """Matching uses the strongest eligible anchor, including exact thresholds."""
         first = _RecurrenceBucket(_proposal(0), _BoundedLoopHeap(3))
