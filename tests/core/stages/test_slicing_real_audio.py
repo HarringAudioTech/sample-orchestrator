@@ -7,6 +7,7 @@ incorrect unit conversions, ignored parameters, boundary clamping issues, and
 crashes in the loop-planning path.
 """
 
+import json
 import os
 from pathlib import Path
 
@@ -33,14 +34,12 @@ DRUM_LOOP_DIR = FIXTURES / "drum_loops"
 HARMONIC_LOOP_DIR = FIXTURES / "harmonic_loops"
 RAW_DIR = FIXTURES / "raw_material"
 
-HIHAT = ONESHOT_DIR / "WAEDMM Hihat1.wav"            # 0.365s, 44.1k stereo
-SHORT_HIHAT = ONESHOT_DIR / "WAEDMM Hihat10.wav"    # 0.047s, 48k mono
-HOT_HIHAT = ONESHOT_DIR / "WAEDMM Hihat11.wav"      # 0.129s, peak > 1.0
+HIHAT = ONESHOT_DIR / "WAEDMM Hihat1.wav"  # 0.365s, 44.1k stereo
+SHORT_HIHAT = ONESHOT_DIR / "WAEDMM Hihat10.wav"  # 0.047s, 48k mono
+HOT_HIHAT = ONESHOT_DIR / "WAEDMM Hihat11.wav"  # 0.129s, peak > 1.0
 DRUM_LOOP = DRUM_LOOP_DIR / "WA_GP_Percussion_15_Wet_115BPM.wav"  # 16.7s
-HARMONIC_LOOP = (
-    HARMONIC_LOOP_DIR / "WA_GP_Synth_Bass_Pluck_Melody_01_115BPM_Gmin.wav"
-)
-RAW_QUIET = next(RAW_DIR.glob("monocap_*.wav"))     # 3.2s, peak ~0.18
+HARMONIC_LOOP = HARMONIC_LOOP_DIR / "WA_GP_Synth_Bass_Pluck_Melody_01_115BPM_Gmin.wav"
+RAW_QUIET = next(RAW_DIR.glob("monocap_*.wav"))  # 3.2s, peak ~0.18
 
 pytestmark = pytest.mark.skipif(
     not FIXTURES.is_dir(), reason="audio fixtures directory not present"
@@ -206,7 +205,9 @@ class TestSlicingRealFiles:
         assert samples[0]["start_time"] == pytest.approx(0.0, abs=0.05)
         assert samples[-1]["end_time"] == pytest.approx(file_dur, abs=0.1)
 
-    def test_files_actually_read_from_disk(self, tmp_path, session, recording, monkeypatch):
+    def test_files_actually_read_from_disk(
+        self, tmp_path, session, recording, monkeypatch
+    ):
         """Two different files must not produce identical slices (the test-env
         shortcut used to return random data regardless of the file path)."""
         ctx = {
@@ -263,9 +264,7 @@ class TestSlicePlanningWithRealFiles:
         """Heuristic loop detection on a real 8-bar loop yields candidates."""
         stage = SlicePlanningStage()
         context = {"file_path": str(DRUM_LOOP)}
-        result = stage.process(
-            [0.0], {"project_type": "virtual_instrument"}, context
-        )
+        result = stage.process([0.0], {"project_type": "virtual_instrument"}, context)
         assert isinstance(result, list)
 
 
@@ -285,9 +284,7 @@ class TestOnsetDetectionRealFiles:
         """When detection_params requests units='time' the returned values are
         already seconds and must not be treated as frames/samples."""
         stage = OnsetDetectionStage()
-        onsets = stage.process(
-            str(DRUM_LOOP), {"detection_params": {"units": "time"}}
-        )
+        onsets = stage.process(str(DRUM_LOOP), {"detection_params": {"units": "time"}})
         file_dur = _duration(DRUM_LOOP)
         assert max(onsets) > file_dur * 0.25
         assert max(onsets) <= file_dur + 0.05
@@ -317,6 +314,12 @@ class TestIntelligentSlicingEndToEnd:
         assert "loop_detection_result" in ctx
         assert len(samples) >= 1
         assert any(s["sample_type"] == "loop" for s in samples)
+        for sample in samples:
+            row = ctx["db_session"].get(SampleModel, sample["id"])
+            relationships = json.loads(row.metadata_json)["loop_relationships"]
+            assert relationships["schema_version"] == 1
+            assert relationships["family"]["family_id"] == relationships["family_id"]
+            assert relationships["occurrences"]
 
 
 class TestWorkflowExecution:

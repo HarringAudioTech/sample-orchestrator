@@ -25,18 +25,16 @@ class TestDetectBpm:
     @pytest.mark.parametrize(
         "reported,expected",
         [
-            (120.0, 120.0),   # in-range: untouched
-            (40.0, 40.0),     # boundary: NOT doubled (< 40 is)
-            (39.9, 79.8),     # below: doubled
-            (200.0, 200.0),   # boundary: NOT halved (> 200 is)
+            (120.0, 120.0),  # in-range: untouched
+            (40.0, 40.0),  # boundary: NOT doubled (< 40 is)
+            (39.9, 79.8),  # below: doubled
+            (200.0, 200.0),  # boundary: NOT halved (> 200 is)
             (200.1, 100.05),  # above: halved
         ],
     )
     def test_tempo_range_adjustments(self, reported, expected):
         with (
-            patch(
-                f"{MOD}.librosa.load", return_value=(np.zeros(100), 22050)
-            ),
+            patch(f"{MOD}.librosa.load", return_value=(np.zeros(100), 22050)),
             patch(
                 f"{MOD}.librosa.beat.beat_track",
                 return_value=(np.array([reported]), None),
@@ -46,9 +44,7 @@ class TestDetectBpm:
 
     def test_scalar_tempo(self):
         with (
-            patch(
-                f"{MOD}.librosa.load", return_value=(np.zeros(100), 22050)
-            ),
+            patch(f"{MOD}.librosa.load", return_value=(np.zeros(100), 22050)),
             patch(
                 f"{MOD}.librosa.beat.beat_track",
                 return_value=(120.0, None),
@@ -67,42 +63,34 @@ class TestDetectBpm:
     def test_error_returns_zero(self, caplog):
         with (
             caplog.at_level(logging.WARNING),
-            patch(
-                f"{MOD}.librosa.load", side_effect=OSError("unreadable")
-            ),
+            patch(f"{MOD}.librosa.load", side_effect=OSError("unreadable")),
         ):
             assert aa.detect_bpm("x.wav") == 0.0
-        assert any(
-            m.startswith("BPM detection failed:") for m in _msgs(caplog)
-        )
+        assert any(m.startswith("BPM detection failed:") for m in _msgs(caplog))
 
 
 class TestDetectKey:
     def _run(self, chroma_avg):
         chroma = np.tile(chroma_avg.reshape(12, 1), (1, 4))
         with (
-            patch(
-                f"{MOD}.librosa.load", return_value=(np.zeros(100), 22050)
-            ),
+            patch(f"{MOD}.librosa.load", return_value=(np.zeros(100), 22050)),
             patch(f"{MOD}.librosa.cqt", return_value=np.zeros((1, 1))),
-            patch(
-                f"{MOD}.librosa.feature.chroma_cqt", return_value=chroma
-            ),
+            patch(f"{MOD}.librosa.feature.chroma_cqt", return_value=chroma),
         ):
             return aa.detect_key("x.wav")
 
     def test_major_when_major_third_stronger(self):
         chroma = np.zeros(12)
-        chroma[0] = 10.0    # C is the pitch class
-        chroma[4] = 5.0     # major third (E)
-        chroma[3] = 1.0     # minor third (D#)
+        chroma[0] = 10.0  # C is the pitch class
+        chroma[4] = 5.0  # major third (E)
+        chroma[3] = 1.0  # minor third (D#)
         assert self._run(chroma) == "C"
 
     def test_minor_when_minor_third_stronger(self):
         chroma = np.zeros(12)
-        chroma[9] = 10.0    # A is the pitch class
-        chroma[0] = 5.0     # A + 3 = 0 (C) minor third
-        chroma[1] = 1.0     # A + 4 = 1 (C#) major third
+        chroma[9] = 10.0  # A is the pitch class
+        chroma[0] = 5.0  # A + 3 = 0 (C) minor third
+        chroma[1] = 1.0  # A + 4 = 1 (C#) major third
         assert self._run(chroma) == "Am"
 
     def test_tie_goes_minor(self):
@@ -118,9 +106,7 @@ class TestDetectKey:
             patch(f"{MOD}.librosa.load", side_effect=ValueError("bad")),
         ):
             assert aa.detect_key("x.wav") == ""
-        assert any(
-            m.startswith("Key detection failed:") for m in _msgs(caplog)
-        )
+        assert any(m.startswith("Key detection failed:") for m in _msgs(caplog))
 
     def test_load_is_mono(self):
         chroma = np.zeros((12, 4))
@@ -132,9 +118,7 @@ class TestDetectKey:
                 return_value=(np.zeros(100), 22050),
             ) as mock_load,
             patch(f"{MOD}.librosa.cqt", return_value=np.zeros((1, 1))),
-            patch(
-                f"{MOD}.librosa.feature.chroma_cqt", return_value=chroma
-            ),
+            patch(f"{MOD}.librosa.feature.chroma_cqt", return_value=chroma),
         ):
             aa.detect_key("x.wav")
         mock_load.assert_called_once_with("x.wav", sr=None, mono=True)
@@ -142,8 +126,18 @@ class TestDetectKey:
     @pytest.mark.parametrize(
         "pitch_class,expected",
         [
-            (0, "C"), (1, "C#"), (2, "D"), (3, "D#"), (4, "E"), (5, "F"),
-            (6, "F#"), (7, "G"), (8, "G#"), (9, "A"), (10, "A#"), (11, "B"),
+            (0, "C"),
+            (1, "C#"),
+            (2, "D"),
+            (3, "D#"),
+            (4, "E"),
+            (5, "F"),
+            (6, "F#"),
+            (7, "G"),
+            (8, "G#"),
+            (9, "A"),
+            (10, "A#"),
+            (11, "B"),
         ],
     )
     def test_full_note_table(self, pitch_class, expected):
@@ -157,8 +151,8 @@ class TestDetectKey:
         # changes the compared indices and must flip the result.
         chroma = np.zeros(12)
         chroma[9] = 10.0
-        chroma[1] = 5.0   # major third of A
-        chroma[0] = 1.0   # minor third of A
+        chroma[1] = 5.0  # major third of A
+        chroma[0] = 1.0  # minor third of A
         assert self._run(chroma) == "A"
 
 
@@ -179,12 +173,10 @@ def _sc(start, end, score):
 
 class TestDetectLoopPoints:
     def test_maps_candidates(self):
-        result = MagicMock(
-            selected_candidates=[_sc(0, 44100, 0.9), _sc(100, 200, 0.5)]
-        )
-        with patch(
-            "src.core.loop_evaluator.LoopEvaluator"
-        ) as cls:
+        result = MagicMock(selected_candidates=[_sc(0, 44100, 0.9), _sc(100, 200, 0.5)])
+        relationships = {"schema_version": 1, "scope": "retained_candidates"}
+        result.relationship_metadata.return_value = relationships
+        with patch("src.core.loop_evaluator.LoopEvaluator") as cls:
             cls.return_value.evaluate.return_value = result
             loops = aa.detect_loop_points("x.wav", sr=22050, n=5, min_score=0.3)
         cls.return_value.evaluate.assert_called_once_with(
@@ -199,6 +191,7 @@ class TestDetectLoopPoints:
                 "end_time": 1.0,
                 "duration_bars": 4.0,
                 "bpm": 120.0,
+                "loop_relationships": relationships,
             },
             {
                 "loop_start": 100,
@@ -208,14 +201,13 @@ class TestDetectLoopPoints:
                 "end_time": 200 / 44100.0,
                 "duration_bars": 4.0,
                 "bpm": 120.0,
+                "loop_relationships": relationships,
             },
         ]
 
     def test_defaults_forwarded(self):
         with patch("src.core.loop_evaluator.LoopEvaluator") as cls:
-            cls.return_value.evaluate.return_value = MagicMock(
-                selected_candidates=[]
-            )
+            cls.return_value.evaluate.return_value = MagicMock(selected_candidates=[])
             aa.detect_loop_points("x.wav")
         cls.return_value.evaluate.assert_called_once_with(
             "x.wav", sr=None, n=5, min_score=0.3
@@ -228,9 +220,7 @@ class TestDetectLoopPoints:
         ):
             cls.return_value.evaluate.side_effect = RuntimeError("boom")
             assert aa.detect_loop_points("x.wav") == []
-        assert any(
-            m.startswith("Loop detection failed:") for m in _msgs(caplog)
-        )
+        assert any(m.startswith("Loop detection failed:") for m in _msgs(caplog))
 
 
 class TestDetectBestLoopPoint:
@@ -253,7 +243,7 @@ class TestParseBitDepth:
             ("PCM_16", 16),
             ("PCM_24", 24),
             ("FLOAT", 32),
-            ("DOUBLE", None),   # digits? none; FLOAT not present
+            ("DOUBLE", None),  # digits? none; FLOAT not present
             ("", None),
         ],
     )
@@ -303,9 +293,7 @@ class TestAnalyzeAudioMetadata:
         y = np.linspace(0.01, 1.0, 2000)  # nonzero noise floor
         with (
             patch(f"{MOD}.sf.info") as info,
-            patch(
-                f"{MOD}.librosa.load", return_value=(y, 44100)
-            ) as mock_load,
+            patch(f"{MOD}.librosa.load", return_value=(y, 44100)) as mock_load,
             patch.object(aa, "detect_bpm", return_value=100.0),
             patch.object(aa, "detect_key", return_value="C"),
             patch.object(aa, "detect_loop_points", return_value=[]),
@@ -323,9 +311,7 @@ class TestAnalyzeAudioMetadata:
         assert out["loudness"] == pytest.approx(20 * np.log10(rms))
         peak = np.max(np.abs(y))
         nf = np.percentile(np.abs(y), 5)
-        assert out["dynamic_range"] == pytest.approx(
-            20 * np.log10(peak / nf)
-        )
+        assert out["dynamic_range"] == pytest.approx(20 * np.log10(peak / nf))
         assert out["is_loop"] is False
         assert out["loop_points"] is None
         assert out["transient_positions"] == [0.1]
@@ -344,17 +330,17 @@ class TestAnalyzeAudioMetadata:
                 ),
                 patch.object(aa, "detect_bpm", return_value=100.0),
                 patch.object(aa, "detect_key", return_value="C"),
-                patch.object(
-                    aa, "detect_loop_points", return_value=[best]
-                ),
+                patch.object(aa, "detect_loop_points", return_value=[best]),
                 patch(
                     f"{MOD}.librosa.onset.onset_detect",
                     return_value=np.array([]),
                 ),
             ):
                 info.return_value = MagicMock(
-                    duration=1.0, samplerate=44100,
-                    channels=1, subtype="PCM_16",
+                    duration=1.0,
+                    samplerate=44100,
+                    channels=1,
+                    subtype="PCM_16",
                 )
                 out = aa.analyze_audio_metadata("x.wav")
             assert out["is_loop"] is expected

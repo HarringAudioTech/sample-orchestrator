@@ -1,7 +1,9 @@
 """Tests for the LoopEvaluator loop detection and scoring module."""
 
 import dataclasses
+import json
 import os
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -103,6 +105,12 @@ class TestUtilities:
     def test_clamp_above_one(self):
         assert _clamp(1.5) == 1.0
 
+    def test_clamp_normalizes_numpy_scalar_for_json(self) -> None:
+        """Scores must remain serializable when a heuristic returns float32."""
+        value = _clamp(np.float32(0.625))
+        assert type(value) is float
+        assert json.loads(json.dumps({"confidence": value})) == {"confidence": 0.625}
+
     def test_cosine_similarity_identical(self):
         v = np.array([1.0, 2.0, 3.0])
         assert _cosine_similarity(v, v) == pytest.approx(1.0, abs=0.01)
@@ -165,6 +173,267 @@ class TestCandidateDetection:
 # ---------------------------------------------------------------------------
 # Individual heuristic tests
 # ---------------------------------------------------------------------------
+
+
+class TestBoundedCandidateSearch:
+    """Exercise full-recording coverage and recurrence-aware retention."""
+
+    @pytest.mark.parametrize("beat_grid", [False, True])
+    def test_budget_preserves_late_regions_and_all_bar_lengths(
+        self, beat_grid: bool
+    ) -> None:
+        """The scoring cap must not truncate the search at early one-bar loops."""
+        sr = 8000
+        evaluator = LoopEvaluator(max_raw_candidates=24)
+        beats = np.arange(0.0, 128.5, 0.5) if beat_grid else np.array([])
+        with patch.object(evaluator, "_get_beat_times", return_value=beats):
+            candidates = evaluator.detect_candidates(np.zeros(sr * 128), sr, 120.0)
+        assert len(candidates) == 24
+        assert {round(c.duration_bars) for c in candidates} == {1, 2, 4, 8, 16}
+        assert max(c.start_time for c in candidates) > 100
+        assert len({c.candidate_id for c in candidates}) == len(candidates)
+
+    @pytest.mark.parametrize("budget", [0, -1])
+    def test_rejects_nonpositive_budget(self, budget: int) -> None:
+        """A zero-size heap must not accidentally admit a candidate."""
+        with pytest.raises(ValueError, match="max_raw_candidates"):
+            LoopEvaluator(max_raw_candidates=budget)
+
+    def test_recurrences_match_gain_variants_but_not_reordered_content(self) -> None:
+        """Families compare ordered content rather than an average spectrum."""
+        sr = 8000
+        motif = np.concatenate(
+            [_sine_wave(frequency, 0.5, sr) for frequency in (220, 330, 440, 660)]
+        )
+        reversed_motif = np.concatenate(
+            [_sine_wave(frequency, 0.5, sr) for frequency in (660, 440, 330, 220)]
+        )
+        noise = np.random.default_rng(7).normal(0, 0.0001, len(motif))
+        audio = np.concatenate([motif, motif * 0.65 + noise, reversed_motif, motif])
+        evaluator = LoopEvaluator()
+        with patch.object(evaluator, "_get_beat_times", return_value=np.array([])):
+            candidates = evaluator.detect_candidates(audio, sr, 120.0)
+        by_bounds = {(c.start_time, c.end_time): c for c in candidates}
+        first, variant = by_bounds[(0.0, 2.0)], by_bounds[(2.0, 4.0)]
+        assert first.family_id == variant.family_id
+        assert variant.family_similarity > 0.97
+        assert by_bounds[(4.0, 6.0)].family_id != first.family_id
+        assert by_bounds[(0.0, 4.0)].family_id != first.family_id
+
+    @pytest.mark.parametrize("threshold", [0.0, -0.1, 1.01, float("nan")])
+    def test_rejects_invalid_similarity(self, threshold: float) -> None:
+        """Similarity configuration has a meaningful cosine range."""
+        with pytest.raises(ValueError, match="recurrence_similarity"):
+            LoopEvaluator(recurrence_similarity=threshold)
+
+    def test_anchors_prevent_transitive_family_drift(self) -> None:
+        """A matches B and B matches C must not imply A matches C."""
+        from src.core.loop_evaluator import _LoopCandidatePool, _LoopProposal
+
+        pool = _LoopCandidatePool(12, recurrence_similarity=0.97)
+        for index, angle in enumerate((0.0, np.pi / 15, 2 * np.pi / 15)):
+            pool.add(
+                _LoopProposal(
+                    candidate=LoopEvaluator._make_candidate(
+                        index * 2, index * 2 + 2, 100, 120, 2
+                    ),
+                    descriptor=np.array([np.cos(angle), np.sin(angle)]),
+                    coarse_score=1.0 - index * 0.01,
+                    duration_tier=1,
+                    region=0,
+                )
+            )
+        retained = pool.retained()
+        assert retained[0].family_id == retained[1].family_id
+        assert retained[0].family_id != retained[2].family_id
+        assert all(c.family_similarity >= 0.97 for c in retained)
+        assert [c.candidate_id for c in pool.retained()] == [
+            c.candidate_id for c in retained
+        ]
+
+    def test_silence_does_not_claim_acoustic_recurrence(self) -> None:
+        """Zero descriptors do not provide similarity evidence."""
+        evaluator = LoopEvaluator()
+        with patch.object(evaluator, "_get_beat_times", return_value=np.array([])):
+            candidates = evaluator.detect_candidates(np.zeros(8000 * 8), 8000, 120.0)
+        assert len({c.family_id for c in candidates}) == len(candidates)
+        assert all(c.family_similarity is None for c in candidates)
+
+    @pytest.mark.parametrize("capacity", [0, 1, 3, 11])
+    def test_heap_matches_sorted_oracle_in_both_orders(self, capacity: int) -> None:
+        """Bounded heap retention is independent of insertion order, including ties."""
+        from src.core.loop_evaluator import _BoundedLoopHeap, _LoopProposal
+
+        proposals = [
+            _LoopProposal(
+                candidate=LoopEvaluator._make_candidate(i * 2, i * 2 + 2, 100, 120, 2),
+                descriptor=np.ones(16),
+                coarse_score=float(i % 7),
+                duration_tier=1,
+                region=i % 8,
+            )
+            for i in range(40)
+        ]
+        expected = sorted(
+            proposals,
+            key=lambda p: (
+                -p.coarse_score,
+                p.candidate.start_sample,
+                p.candidate.end_sample,
+            ),
+        )[:capacity]
+        for order in (proposals, list(reversed(proposals))):
+            heap = _BoundedLoopHeap(capacity)
+            for proposal in order:
+                heap.add(proposal)
+                assert len(heap.best()) <= capacity
+            assert [p.candidate.candidate_id for p in heap.best()] == [
+                p.candidate.candidate_id for p in expected
+            ]
+
+    def test_pool_bounds_family_storage_and_admits_late_better_candidate(self) -> None:
+        """Every tier is bounded while later high-quality material can displace early material."""
+        from src.core.loop_evaluator import _LoopCandidatePool, _LoopProposal
+
+        pool = _LoopCandidatePool(12, recurrence_similarity=0.97)
+        for i in range(100):
+            descriptor = np.zeros(128)
+            descriptor[i] = 1
+            pool.add(
+                _LoopProposal(
+                    candidate=LoopEvaluator._make_candidate(
+                        i * 2, i * 2 + 2, 100, 120, 2
+                    ),
+                    descriptor=descriptor,
+                    coarse_score=i / 100,
+                    duration_tier=1,
+                    region=min(7, i // 13),
+                )
+            )
+            assert len(pool.families) <= 12
+            assert all(len(group.occurrences.best()) <= 3 for group in pool.families)
+            heaps = [pool.global_heap, *pool.durations.values(), *pool.regions.values()]
+            heaps += [group.occurrences for group in pool.families]
+            assert sum(len(heap.best()) for heap in heaps) <= 6 * pool.budget + 13
+        retained = pool.retained()
+        assert len(retained) == 12
+        assert any(c.start_time == 198 for c in retained)
+
+    def test_family_tier_preserves_a_variant_outside_global_top_k(self) -> None:
+        """A flood of copies cannot crowd out a distinct musical idea."""
+        from src.core.loop_evaluator import _LoopCandidatePool, _LoopProposal
+
+        pool = _LoopCandidatePool(12, recurrence_similarity=0.97)
+        for i in range(80):
+            pool.add(
+                _LoopProposal(
+                    candidate=LoopEvaluator._make_candidate(
+                        i * 2, i * 2 + 2, 100, 120, 2
+                    ),
+                    descriptor=np.array([1.0, 0.0]),
+                    coarse_score=0.99,
+                    duration_tier=1,
+                    region=0,
+                )
+            )
+        pool.add(
+            _LoopProposal(
+                candidate=LoopEvaluator._make_candidate(160, 162, 100, 120, 2),
+                descriptor=np.array([0.0, 1.0]),
+                coarse_score=0.9,
+                duration_tier=1,
+                region=0,
+            )
+        )
+        retained = pool.retained()
+        assert any(c.start_time == 160 for c in retained)
+        assert len({c.family_id for c in retained}) == 2
+
+
+class TestLoopRelationships:
+    """Keep nested and recurring loop relationships available to product consumers."""
+
+    @staticmethod
+    def _scored(
+        start: float, end: float, score: float, family: str
+    ) -> ScoredLoopCandidate:
+        """Build a scored occurrence with an explicit recurrence family."""
+        candidate = LoopEvaluator._make_candidate(start, end, 100, 120, 2)
+        candidate.family_id = family
+        candidate.family_anchor_id = candidate.candidate_id
+        candidate.family_similarity = 1.0
+        return ScoredLoopCandidate(candidate, LoopHeuristicScores(), score)
+
+    def test_nested_loops_are_not_suppressed_as_duplicates(self) -> None:
+        """Different scales remain selectable even at the same source position."""
+        scored = [
+            self._scored(0, 2, 0.95, "short"),
+            self._scored(0, 4, 0.94, "medium"),
+            self._scored(0, 8, 0.93, "long"),
+        ]
+        selected = LoopEvaluator().select_best(scored, n=3)
+        assert selected == scored
+
+    @pytest.mark.parametrize(
+        "alternative_score, expected", [(0.92, "other"), (0.5, "same")]
+    )
+    def test_family_diversity_does_not_force_large_quality_loss(
+        self, alternative_score: float, expected: str
+    ) -> None:
+        """Promote an unseen family only within the quality window."""
+        scored = [
+            self._scored(0, 2, 0.95, "same"),
+            self._scored(4, 6, 0.94, "same"),
+            self._scored(8, 10, alternative_score, "other"),
+        ]
+        selected = LoopEvaluator().select_best(scored, n=2)
+        assert selected[1].candidate.family_id == expected
+        assert selected[0].overall_score >= selected[1].overall_score
+
+    def test_result_keeps_unselected_occurrences_and_nearest_containers(self) -> None:
+        """Versioned JSON metadata can resolve references to unexported alternatives."""
+        evaluator = LoopEvaluator()
+        scored = [
+            self._scored(0, 2, 0.95, "family:loop:0:200"),
+            self._scored(4, 6, 0.90, "family:loop:0:200"),
+            self._scored(0, 4, 0.85, "family:loop:0:400"),
+            self._scored(0, 8, 0.80, "family:loop:0:800"),
+        ]
+        scored[1].candidate.family_anchor_id = scored[0].candidate.candidate_id
+        with (
+            patch(
+                "src.core.loop_evaluator.librosa.load",
+                return_value=(np.zeros(800), 100),
+            ),
+            patch.object(evaluator, "_detect_bpm", return_value=120.0),
+            patch.object(
+                evaluator,
+                "detect_candidates",
+                return_value=[s.candidate for s in scored],
+            ),
+            patch.object(evaluator, "score_candidates", return_value=scored),
+        ):
+            result = evaluator.evaluate("source.wav", n=1)
+        assert len(result.selected_candidates) == 1
+        family = next(
+            f for f in result.families if f.family_id == scored[0].candidate.family_id
+        )
+        assert family.member_candidate_ids == ["loop:0:200", "loop:400:600"]
+        assert family.representative_candidate_id == "loop:0:200"
+        parents = {
+            edge.child_candidate_id: edge.parent_candidate_id
+            for edge in result.containments
+        }
+        assert parents["loop:0:200"] == "loop:0:400"
+        assert parents["loop:0:400"] == "loop:0:800"
+        assert parents["loop:400:600"] == "loop:0:800"
+        metadata = result.relationship_metadata(scored[0].candidate)
+        assert metadata["schema_version"] == 1
+        assert metadata["scope"] == "retained_candidates"
+        assert metadata["parent"]["candidate_id"] == "loop:0:400"
+        assert len(metadata["occurrences"]) == 2
+        assert json.loads(json.dumps(metadata)) == metadata
+        assert len(result.containments) < len(result.all_candidates)
 
 
 class TestHeuristics:

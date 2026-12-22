@@ -4,6 +4,10 @@ librosa boundaries are mocked where exact arithmetic/args matter; real
 synthetic audio exercises end-to-end detection, scoring, and selection.
 """
 
+import dataclasses
+import json
+from collections.abc import Iterator
+from typing import get_type_hints
 from unittest.mock import patch
 
 import numpy as np
@@ -14,10 +18,17 @@ from src.core.loop_evaluator import (
     LoopCandidate,
     LoopDetectionResult,
     LoopEvaluator,
+    LoopFamily,
     LoopHeuristicScores,
     ScoredLoopCandidate,
+    _BoundedLoopHeap,
     _clamp,
     _cosine_similarity,
+    _LoopCandidatePool,
+    _LoopProposal,
+    _LoopSearchFeatures,
+    _matching_family,
+    _RecurrenceBucket,
 )
 
 MOD = "src.core.loop_evaluator"
@@ -42,6 +53,840 @@ def _sc(start, end, score):
         scores=LoopHeuristicScores(),
         overall_score=score,
     )
+
+
+def _proposal(
+    start: float,
+    score: float = 0.9,
+    duration: float = 2.0,
+    descriptor: tuple[float, ...] = (1.0, 0.0),
+    tier: int = 1,
+    region: int = 0,
+) -> _LoopProposal:
+    """Build a normalized search proposal independently of audio feature extraction."""
+    return _LoopProposal(
+        LoopEvaluator._make_candidate(start, start + duration, 100, 120, 2),
+        np.array(descriptor),
+        score,
+        tier,
+        region,
+    )
+
+
+class TestSearchMutationContracts:
+    """Assert search policy and arithmetic, not merely output shape or mock calls."""
+
+    def test_fallback_progresses_strictly_within_every_duration_scale(self) -> None:
+        """Observe real search offers so broken loop increments fail assertions, not timeouts."""
+        starts: dict[float, list[float]] = {}
+
+        def describe(candidate: LoopCandidate) -> tuple[np.ndarray, float]:
+            """The DSP boundary observes source-order and bounds invariants for each offer."""
+            previous = starts.setdefault(candidate.duration, [])
+            assert candidate.start_time >= 0
+            assert candidate.end_time <= 32
+            assert not previous or candidate.start_time > previous[-1]
+            previous.append(candidate.start_time)
+            return np.array([1.0, 0.0]), 1.0
+
+        evaluator = LoopEvaluator()
+        with (
+            patch.object(evaluator, "_get_beat_times", return_value=np.array([])),
+            patch(f"{MOD}._LoopSearchFeatures") as features,
+        ):
+            features.return_value.describe.side_effect = describe
+            evaluator.detect_candidates(np.zeros(3200), 100, 120)
+        assert set(starts) == {2, 4, 8, 16, 32}
+        assert starts[2] == list(range(0, 32, 2))
+
+    def test_candidate_identity_and_relationship_defaults(self) -> None:
+        """IDs use sample bounds; relationship collections belong to each instance."""
+        candidate = LoopCandidate(41, 97, 1.0, 3.0, 2.0, 1.0, 120.0)
+        assert candidate.candidate_id == "loop:41:97"
+        assert candidate.family_id is None
+        assert candidate.family_anchor_id is None
+        assert candidate.family_similarity is None
+        first = LoopDetectionResult("a.wav", 100, 10, 120)
+        second = LoopDetectionResult("b.wav", 100, 10, 120)
+        assert first.families == first.containments == []
+        first.families.append(LoopFamily("f", "a", "a"))
+        assert second.families == second.containments == []
+        family = LoopFamily("g", "b", "b")
+        first.families[0].member_candidate_ids.append("a")
+        assert family.member_candidate_ids == []
+
+    def test_public_relationship_annotations_are_resolvable(self) -> None:
+        """Deferred annotations remain valid for API schema and serialization tools."""
+        hints = get_type_hints(LoopCandidate)
+        assert hints["family_id"] == str | None
+        assert hints["family_anchor_id"] == str | None
+        assert hints["family_similarity"] == float | None
+        assert get_type_hints(LoopFamily)["member_candidate_ids"] == list[str]
+        result_hints = get_type_hints(LoopDetectionResult)
+        assert result_hints["families"] == list[LoopFamily]
+        for function in (
+            LoopEvaluator.__init__,
+            LoopEvaluator.detect_candidates,
+            LoopEvaluator.select_best,
+            LoopEvaluator._relationships,
+            _matching_family,
+        ):
+            assert get_type_hints(function)
+
+    @pytest.mark.parametrize("similarity", [1.0, 0.97, 1e-20])
+    def test_constructor_accepts_inclusive_budget_and_similarity_limits(
+        self, similarity: float
+    ) -> None:
+        """One retained candidate and exact unit similarity are valid configurations."""
+        evaluator = LoopEvaluator(
+            max_raw_candidates=1, recurrence_similarity=similarity
+        )
+        assert evaluator.max_raw_candidates == 1
+        assert evaluator.recurrence_similarity == similarity
+
+    @pytest.mark.parametrize(
+        "kwargs, message",
+        [
+            ({"max_raw_candidates": 0}, "max_raw_candidates must be positive"),
+            ({"recurrence_similarity": 0}, "recurrence_similarity must be in (0, 1]"),
+        ],
+    )
+    def test_configuration_errors_have_exact_actionable_messages(
+        self, kwargs: dict[str, float], message: str
+    ) -> None:
+        """Invalid user configuration reports the violated public bound clearly."""
+        with pytest.raises(ValueError) as error:
+            LoopEvaluator(**kwargs)
+        assert str(error.value) == message
+
+    def test_priority_breaks_both_position_ties(self) -> None:
+        """Earlier starts, then earlier ends, win equal-quality heap ties."""
+        short = _proposal(1, duration=2)
+        long = _proposal(1, duration=4)
+        later = _proposal(2, duration=1)
+        assert short.priority == (0.9, -100, -300)
+        for proposals in ([long, later, short], [short, later, long]):
+            heap = _BoundedLoopHeap(2)
+            for proposal in proposals:
+                heap.add(proposal)
+            assert [p.candidate.candidate_id for p in heap.best()] == [
+                short.candidate.candidate_id,
+                long.candidate.candidate_id,
+            ]
+
+    def test_identical_priorities_do_not_compare_array_payloads(self) -> None:
+        """Duplicate intervals must never invoke NumPy array ordering."""
+        heap = _BoundedLoopHeap(3)
+        proposals = [_proposal(0, descriptor=(float(i), 1.0)) for i in range(3)]
+        for proposal in proposals:
+            heap.add(proposal)
+        assert heap.best() == list(reversed(proposals))
+        assert proposals[0] != proposals[1]
+        occurrences = _BoundedLoopHeap(3)
+        assert _RecurrenceBucket(proposals[0], occurrences) != _RecurrenceBucket(
+            proposals[0], occurrences
+        )
+
+    @pytest.mark.parametrize(
+        "duration, tier, matches",
+        [
+            (20.0, 1, True),
+            (20.9, 1, True),
+            (19.1, 1, True),
+            (21.1, 1, False),
+            (18.9, 1, False),
+            (20.0, 2, False),
+        ],
+    )
+    def test_family_duration_and_tier_guards(
+        self, duration: float, tier: int, matches: bool
+    ) -> None:
+        """Nearly equal durations can recur, but different musical scales cannot."""
+        anchor = _RecurrenceBucket(_proposal(0, duration=20), _BoundedLoopHeap(3))
+        family, similarity = _matching_family(
+            _proposal(40, duration=duration, tier=tier),
+            [anchor],
+            0.97,
+        )
+        assert (family is anchor) is matches
+        assert similarity == (1.0 if matches else None)
+
+    def test_family_threshold_is_inclusive_and_chooses_closest(self) -> None:
+        """Matching uses the strongest eligible anchor, including exact thresholds."""
+        first = _RecurrenceBucket(_proposal(0), _BoundedLoopHeap(3))
+        query = _proposal(4, descriptor=(0.75, np.sqrt(7) / 4))
+        assert _matching_family(query, [first], 0.75) == (first, 0.75)
+        assert _matching_family(query, [first], 0.751) == (None, None)
+        closer = _RecurrenceBucket(query, _BoundedLoopHeap(3))
+        family, similarity = _matching_family(query, [closer, first], 0.7)
+        assert family is closer
+        assert similarity == pytest.approx(1.0)
+        assert _matching_family(_proposal(8, descriptor=(0.0, 0.0)), [first], 0.1) == (
+            None,
+            None,
+        )
+        assert _matching_family(query, [], 0.7) == (None, None)
+
+    def test_equal_priority_order_survives_replacement_and_rejected_offers(
+        self,
+    ) -> None:
+        """Preserve newest-first ties and oldest-first eviction without inspecting counters."""
+        heap = _BoundedLoopHeap(3)
+        ties = [_proposal(0, 0.4, descriptor=(float(i), 1.0)) for i in range(3)]
+        for proposal in ties:
+            heap.add(proposal)
+        best = _proposal(2, 0.95)
+        heap.add(best)
+        heap.add(_proposal(0, 0.4, descriptor=(4.0, 1.0)))
+        heap.add(_proposal(4, 0.1))
+        assert heap.best() == [best, ties[2], ties[1]]
+
+    def test_equal_priority_offers_do_not_churn_retained_objects(self) -> None:
+        """An equal-quality duplicate neither beats the heap minimum nor replaces a family anchor."""
+        first = _proposal(0, descriptor=(0.0, 0.0))
+        duplicate = _proposal(0, descriptor=(0.0, 0.0))
+        heap = _BoundedLoopHeap(1)
+        heap.add(first)
+        heap.add(duplicate)
+        assert heap.best()[0] is first
+        pool = _LoopCandidatePool(1, 0.97)
+        pool.add(first)
+        pool.add(duplicate)
+        assert pool.families[0].anchor is first
+        assert pool.families[0].occurrences.best() == [first]
+
+    def test_family_registry_evicts_by_best_occurrence_not_old_anchor(self) -> None:
+        """A strong recurrence protects its original anchor when the registry fills."""
+        pool = _LoopCandidatePool(2, 0.97)
+        anchor = _proposal(0, 0.2, descriptor=(1.0, 0.0, 0.0))
+        better_copy = _proposal(2, 0.95, descriptor=(1.0, 0.0, 0.0))
+        weak = _proposal(4, 0.4, descriptor=(0.0, 1.0, 0.0))
+        replacement = _proposal(6, 0.8, descriptor=(0.0, 0.0, 1.0))
+        for item in (anchor, better_copy, weak, replacement):
+            pool.add(item)
+        assert [f.anchor for f in pool.families] == [anchor, replacement]
+        assert pool.families[0].occurrences.best()[0] is better_copy
+        pool.add(_proposal(8, 0.1, descriptor=(0.0, 1.0, 0.0)))
+        assert [f.anchor for f in pool.families] == [anchor, replacement]
+
+    def test_family_occurrences_keep_best_three_with_immutable_anchor(self) -> None:
+        """A recurring family's queue is bounded independently of the global heap."""
+        pool = _LoopCandidatePool(12, 0.97)
+        proposals = [_proposal(i * 2, i / 10) for i in range(7)]
+        for proposal in proposals:
+            pool.add(proposal)
+        assert len(pool.families) == 1
+        family = pool.families[0]
+        assert family.anchor is proposals[0]
+        assert family.occurrences.best() == list(reversed(proposals[-3:]))
+        retained = pool.retained()
+        anchor_id = proposals[-1].candidate.candidate_id
+        assert all(c.family_anchor_id == anchor_id for c in retained)
+        assert all(c.family_id == f"family:{anchor_id}" for c in retained)
+        assert all(c.family_similarity == 1.0 for c in retained)
+
+    @pytest.mark.parametrize("budget", [1, 2])
+    def test_small_budget_preserves_global_best_before_duration_seeds(
+        self, budget: int
+    ) -> None:
+        """Even a tiny scoring budget must retain the strongest late proposal."""
+        pool = _LoopCandidatePool(budget, 0.97)
+        early = _proposal(0, 0.4, tier=1)
+        middle = _proposal(2, 0.7, tier=2)
+        late = _proposal(4, 0.99, tier=4)
+        for proposal in (early, middle, late):
+            pool.add(proposal)
+        assert [c.candidate_id for c in pool.retained()] == [
+            p.candidate.candidate_id for p in ([late] if budget == 1 else [late, early])
+        ]
+        assert _LoopCandidatePool(budget, 0.97).retained() == []
+
+    @pytest.mark.parametrize("budget", [1, 5, 8, 10, 13, 16])
+    def test_duration_and_timeline_tiers_use_balanced_budget_ceilings(
+        self, budget: int
+    ) -> None:
+        """Five duration scales and eight regions each receive a bounded equal share."""
+        pool = _LoopCandidatePool(budget, 0.97)
+        index = 0
+        for tier in (1, 2, 4, 8, 16):
+            for region in range(8):
+                for quality in range(5):
+                    pool.add(
+                        _proposal(index * 2, quality / 10, tier=tier, region=region)
+                    )
+                    index += 1
+        duration_ceiling = len(range(0, budget, 5))
+        region_ceiling = len(range(0, budget, 8))
+        assert {len(heap.best()) for heap in pool.durations.values()} == {
+            duration_ceiling
+        }
+        assert {len(heap.best()) for heap in pool.regions.values()} == {region_ceiling}
+        assert len(pool.global_heap.best()) == len(pool.retained()) == budget
+        heaps = [pool.global_heap, *pool.durations.values(), *pool.regions.values()]
+        heaps += [family.occurrences for family in pool.families]
+        assert sum(len(heap.best()) for heap in heaps) <= 6 * budget + 13
+
+    def test_source_timeline_is_partitioned_into_eight_equal_regions(self) -> None:
+        """Source positions, rather than encounter order or loop length, choose regions."""
+        evaluator = LoopEvaluator(
+            min_loop_duration=2, max_loop_duration=2, max_raw_candidates=16
+        )
+        pool = _LoopCandidatePool(16, 0.97)
+        with (
+            patch.object(evaluator, "_get_beat_times", return_value=np.array([])),
+            patch(f"{MOD}._LoopSearchFeatures") as features,
+            patch(f"{MOD}._LoopCandidatePool", return_value=pool),
+        ):
+            features.return_value.describe.return_value = (np.array([1.0, 0.0]), 1.0)
+            evaluator.detect_candidates(np.zeros(3200), 100, 120)
+        assert set(pool.regions) == set(range(8))
+        for region, heap in pool.regions.items():
+            assert sorted(p.candidate.start_time for p in heap.best()) == [
+                region * 4,
+                region * 4 + 2,
+            ]
+
+    @pytest.mark.parametrize(
+        "budget, expected",
+        [
+            (1, [(6, 6)]),
+            (2, [(6, 6), (1, 1)]),
+            (3, [(6, 6), (1, 1), (8, 8)]),
+            (4, [(6, 6), (1, 1), (3, 3), (8, 8)]),
+            (5, [(6, 6), (1, 1), (10, 10), (3, 3), (8, 8)]),
+            (6, [(6, 6), (1, 1), (10, 10), (3, 3), (8, 8), (11, 11)]),
+            (7, [(6, 6), (1, 1), (10, 10), (3, 3), (8, 8), (11, 11), (0, 6)]),
+            (8, [(6, 6), (1, 1), (10, 10), (3, 3), (8, 8), (11, 11), (0, 6), (7, 1)]),
+            (
+                16,
+                [
+                    (6, 6),
+                    (1, 1),
+                    (10, 10),
+                    (3, 3),
+                    (8, 8),
+                    (4, 10),
+                    (11, 11),
+                    (5, 11),
+                    (0, 6),
+                    (9, 3),
+                    (7, 1),
+                    (2, 8),
+                ],
+            ),
+        ],
+    )
+    def test_retention_matches_pre_cleanup_inventory_and_anchors(
+        self, budget: int, expected: list[tuple[int, int]]
+    ) -> None:
+        """Preserve recorded pre-refactor selection across mixed scales, regions, and motifs."""
+        scores = [
+            0.61,
+            0.95,
+            0.48,
+            0.83,
+            0.72,
+            0.64,
+            0.98,
+            0.52,
+            0.79,
+            0.56,
+            0.91,
+            0.67,
+        ]
+        pool = _LoopCandidatePool(budget, 0.97)
+        proposals = [
+            _proposal(
+                i * 2,
+                score,
+                duration=(1 + i % 2) * 2,
+                descriptor=tuple(float(j == i % 3) for j in range(3)),
+                tier=1 + i % 2,
+                region=i % 4,
+            )
+            for i, score in enumerate(scores)
+        ]
+        for proposal in proposals:
+            pool.add(proposal)
+        retained = pool.retained()
+        assert [(c.candidate_id, c.family_anchor_id) for c in retained] == [
+            (
+                proposals[i].candidate.candidate_id,
+                proposals[anchor].candidate.candidate_id,
+            )
+            for i, anchor in expected
+        ]
+        assert all(c.family_id == f"family:{c.family_anchor_id}" for c in retained)
+        assert all(c.family_similarity == 1.0 for c in retained)
+
+    @pytest.mark.parametrize("budget", [16, 200])
+    def test_sparse_inventory_work_depends_on_queue_depth_not_unused_budget(
+        self, budget: int
+    ) -> None:
+        """Large scoring budgets must not cause scans beyond available queue entries."""
+
+        class ObservedQueue(list[_LoopProposal]):
+            """Observe queue occupancy checks without substituting retention logic."""
+
+            length_checks: int = 0
+
+            def __len__(self) -> int:
+                """Count accesses to the queue's size during the real merge."""
+                self.length_checks += 1
+                return super().__len__()
+
+        pool = _LoopCandidatePool(budget, 0.97)
+        for i in range(3):
+            pool.add(_proposal(i * 2))
+        entries = ObservedQueue(pool.global_heap.best())
+        with patch.object(pool.global_heap, "best", return_value=entries):
+            retained = pool.retained()
+        assert len(retained) == 3
+        assert entries.length_checks <= 6
+
+    @pytest.mark.parametrize("budget", [3, 5])
+    def test_full_budget_stops_depth_traversal_after_coverage_seeding(
+        self, budget: int
+    ) -> None:
+        """A full inventory exits immediately instead of scanning remaining merge depths."""
+        pool = _LoopCandidatePool(budget, 0.97)
+        proposals = [
+            _proposal(i * 40, 0.5 + i / 100, duration=2 * tier, tier=tier)
+            for i, tier in enumerate((1, 2, 4, 8, 16)[:budget])
+        ]
+        for proposal in proposals:
+            pool.add(proposal)
+        stops: list[int] = []
+        visited: list[int] = []
+
+        def observed_depths(stop: int) -> Iterator[int]:
+            """Yield the real depth range while observing actual iteration work."""
+            stops.append(stop)
+            for depth in range(stop):
+                visited.append(depth)
+                yield depth
+
+        with patch(f"{MOD}.range", observed_depths, create=True):
+            retained = pool.retained()
+        assert {c.candidate_id for c in retained} == {
+            p.candidate.candidate_id for p in proposals
+        }
+        assert stops == [budget]
+        assert len(visited) <= 1, "Traversal continued after coverage filled the budget"
+
+    def test_family_quality_wins_after_a_regional_seed_uses_budget(self) -> None:
+        """Mandatory regional coverage must not make low-quality families crowd out better ones."""
+        pool = _LoopCandidatePool(4, 0.97)
+        proposals = [
+            _proposal(
+                i * 2,
+                score,
+                descriptor=tuple(float(i == j) for j in range(5)),
+                region=int(i == 0),
+            )
+            for i, score in enumerate((0.1, 0.99, 0.9, 0.8, 0.7))
+        ]
+        for proposal in proposals:
+            pool.add(proposal)
+        assert [c.candidate_id for c in pool.retained()] == [
+            proposals[i].candidate.candidate_id for i in (1, 2, 3, 0)
+        ]
+
+    def test_sparse_beat_grid_does_not_skip_adjacent_whole_bar_pairs(self) -> None:
+        """Missing quarter-beat detections do not make the next detected beat ineligible."""
+        evaluator = LoopEvaluator(min_loop_duration=2, max_loop_duration=2)
+        with (
+            patch.object(
+                evaluator,
+                "_get_beat_times",
+                return_value=np.array([0.0, 2.0, 4.0, 6.0]),
+            ),
+            patch(f"{MOD}._LoopSearchFeatures") as features,
+        ):
+            features.return_value.describe.return_value = (np.array([1.0, 0.0]), 1.0)
+            retained = evaluator.detect_candidates(np.zeros(600), 100, 120)
+        assert {(c.start_time, c.end_time) for c in retained} == {
+            (0, 2),
+            (2, 4),
+            (4, 6),
+        }
+
+    def test_offer_uses_shared_features_real_heaps_and_coarse_weights(self) -> None:
+        """Only the expensive DSP boundary is substituted; retention runs for real."""
+        audio = np.zeros(400)
+        evaluator = LoopEvaluator(max_raw_candidates=5, recurrence_similarity=0.9)
+        pool = _LoopCandidatePool(5, 0.9)
+        with (
+            patch.object(evaluator, "_get_beat_times", return_value=np.array([])),
+            patch.object(evaluator, "_score_duration_quantization", return_value=0.8),
+            patch(f"{MOD}._LoopSearchFeatures") as features,
+            patch(f"{MOD}._LoopCandidatePool", return_value=pool) as pool_class,
+        ):
+            features.return_value.describe.return_value = (np.array([1.0, 0.0]), 0.2)
+            retained = evaluator.detect_candidates(audio, 100, 120)
+        features.assert_called_once_with(audio, 100)
+        pool_class.assert_called_once_with(5, 0.9)
+        assert features.return_value.describe.call_count == 3
+        proposals = pool.global_heap.best()
+        assert len(retained) == len(proposals) == 3
+        assert all(p.coarse_score == pytest.approx(0.38) for p in proposals)
+        assert {
+            (p.candidate.start_time, p.duration_tier, p.region) for p in proposals
+        } == {
+            (0.0, 1, 0),
+            (2.0, 1, 4),
+            (0.0, 2, 0),
+        }
+
+
+class TestSearchFeatureMutationContracts:
+    """Compare prefix-sum descriptors against direct slicing and averaging."""
+
+    @pytest.mark.parametrize(
+        "start, end", [(0, 8192), (133, 4567), (10239, 10240), (10750, 10751)]
+    )
+    def test_descriptor_matches_direct_phase_means(self, start: int, end: int) -> None:
+        """The oracle averages original amplitudes, without using prefix sums."""
+        amplitudes = np.arange(1, 337, dtype=np.float64).reshape(16, 21)
+        audio = np.zeros(max(10240, end))
+        with patch(
+            f"{MOD}.librosa.feature.melspectrogram", return_value=amplitudes**2
+        ) as mel:
+            features = _LoopSearchFeatures(audio, 8000)
+        mel.assert_called_once_with(y=audio, sr=8000, n_mels=16)
+        assert features.prefix.shape == (16, 22)
+        np.testing.assert_array_equal(features.prefix[:, 0], np.zeros(16))
+        candidate = LoopEvaluator._make_candidate(
+            start / 8000, end / 8000, 8000, 120, 2
+        )
+        descriptor, score = features.describe(candidate)
+        edges = (
+            np.linspace(candidate.start_sample, candidate.end_sample, 17) // 512
+        ).astype(int)
+        means = np.column_stack(
+            [
+                amplitudes[:, min(left, 20) : max(right, min(left, 20) + 1)].mean(
+                    axis=1
+                )
+                for left, right in zip(edges[:-1], edges[1:], strict=True)
+            ]
+        )
+        expected = means.flatten()
+        expected /= np.sqrt(sum(float(x) ** 2 for x in expected))
+        np.testing.assert_allclose(descriptor, expected, rtol=1e-13, atol=1e-15)
+        first, last = means[:, 0], means[:, -1]
+        expected_score = sum(float(a * b) for a, b in zip(first, last, strict=True))
+        expected_score /= np.sqrt(
+            sum(float(a) ** 2 for a in first) * sum(float(b) ** 2 for b in last)
+        )
+        assert score == pytest.approx(expected_score, abs=1e-14)
+
+    @pytest.mark.parametrize(
+        "amplitude, nonzero", [(0.0, False), (1e-11, False), (1e-9, True), (1e-5, True)]
+    )
+    def test_negligible_energy_is_not_normalized_into_false_recurrence(
+        self, amplitude: float, nonzero: bool
+    ) -> None:
+        """Near-silence has no descriptor evidence; audible constant energy is unit norm."""
+        with patch(
+            f"{MOD}.librosa.feature.melspectrogram",
+            return_value=np.full((16, 21), amplitude**2),
+        ):
+            features = _LoopSearchFeatures(np.zeros(10240), 8000)
+        candidate = LoopEvaluator._make_candidate(0, 1, 8000, 120, 2)
+        descriptor, _ = features.describe(candidate)
+        assert np.linalg.norm(descriptor) == pytest.approx(1.0 if nonzero else 0.0)
+        assert descriptor.shape == (256,)
+
+    def test_prefix_accumulates_float32_input_in_double_precision(self) -> None:
+        """Long recordings must not lose low-order energy through float32 accumulation."""
+        power = np.full((16, 4097), 0.1, dtype=np.float32)
+        with patch(f"{MOD}.librosa.feature.melspectrogram", return_value=power):
+            features = _LoopSearchFeatures(np.zeros(1), 8000)
+        expected = float(np.sqrt(power[0, 0])) * 4097
+        assert features.prefix.dtype == np.float64
+        np.testing.assert_allclose(features.prefix[:, -1], expected, atol=1e-9, rtol=0)
+
+    def test_exact_descriptor_noise_floor_is_neutral(self) -> None:
+        """A single energy bin exactly at the noise floor is not normalized into a motif."""
+        power = np.zeros((16, 17))
+        power[0, 0] = 1e-16
+        with patch(f"{MOD}.librosa.feature.melspectrogram", return_value=power):
+            features = _LoopSearchFeatures(np.zeros(8192), 8000)
+        descriptor, score = features.describe(
+            LoopEvaluator._make_candidate(0, 1.024, 8000, 120, 2)
+        )
+        np.testing.assert_array_equal(descriptor, np.zeros(256))
+        assert score == 0.0
+
+
+class TestRelationshipMutationContracts:
+    """Specify relationship semantics, deterministic tie handling, and JSON output."""
+
+    @pytest.mark.parametrize(
+        "parent, child, expected",
+        [
+            ((1, 4), (1, 3), True),
+            ((0, 3), (1, 3), True),
+            ((0, 2.99), (1, 3), False),
+            ((1.01, 4.1), (1, 3), False),
+            ((0, 2.9), (0, 2), False),
+            ((0, 3), (0, 2), True),
+            ((0, 3), (1, 1), False),
+            ((0, 2), (0, 2), False),
+            ((0, 1.5), (0, 0.75), True),
+        ],
+    )
+    def test_containment_edges_and_scale_threshold(
+        self, parent: tuple[float, float], child: tuple[float, float], expected: bool
+    ) -> None:
+        """Containment includes shared boundaries but excludes partial overlap and peers."""
+        assert LoopEvaluator._contains(_cand(*parent), _cand(*child)) is expected
+
+    def test_representative_and_parent_ties_are_deterministic(self) -> None:
+        """Final score selects representatives; the nearest then earliest container wins."""
+        evaluator = LoopEvaluator()
+        first, late, best = _sc(2, 4, 0.8), _sc(8, 10, 0.9), _sc(4, 6, 0.9)
+        for item in (first, late, best):
+            item.candidate.family_id = "motif"
+            item.candidate.family_anchor_id = first.candidate.candidate_id
+        parents = [_sc(1, 7, 0.5), _sc(0, 6, 0.5), _sc(0, 12, 0.5)]
+        families, edges = evaluator._relationships([late, *parents, best, first])
+        assert len(families) == 1
+        assert families[0] == LoopFamily(
+            "motif",
+            first.candidate.candidate_id,
+            best.candidate.candidate_id,
+            [s.candidate.candidate_id for s in (first, best, late)],
+        )
+        edge = next(
+            e for e in edges if e.child_candidate_id == first.candidate.candidate_id
+        )
+        assert edge.parent_candidate_id == parents[1].candidate.candidate_id
+        assert edge.offset_seconds == 2.0
+        assert edge.duration_ratio == 3.0
+        first.candidate.family_anchor_id = None
+        assert (
+            evaluator._relationships([first])[0][0].anchor_candidate_id
+            == first.candidate.candidate_id
+        )
+        assert evaluator._relationships([]) == ([], [])
+
+    def test_acoustic_anchor_and_fully_scored_representative_are_distinct(self) -> None:
+        """A late coarse-search anchor must not be silently replaced by the first member."""
+        early, late = _sc(0, 2, 0.99), _sc(8, 10, 0.9)
+        for item in (early, late):
+            item.candidate.family_id = "motif"
+            item.candidate.family_anchor_id = late.candidate.candidate_id
+        family = LoopEvaluator()._relationships([early, late])[0][0]
+        assert family.anchor_candidate_id == late.candidate.candidate_id
+        assert family.representative_candidate_id == early.candidate.candidate_id
+
+    @pytest.mark.parametrize("inside", [True, False])
+    def test_diversity_quality_window_includes_its_exact_boundary(
+        self, inside: bool
+    ) -> None:
+        """The final representable score inside the diversity window is still eligible."""
+        first, copy = _sc(0, 2, 0.95), _sc(4, 6, 0.94)
+        first.candidate.family_id = copy.candidate.family_id = "same"
+        boundary = copy.overall_score - 0.05
+        score = boundary if inside else float(np.nextafter(boundary, -np.inf))
+        other = _sc(8, 10, score)
+        other.candidate.family_id = "other"
+        selected = LoopEvaluator().select_best([first, copy, other], n=2)
+        assert selected == [first, other if inside else copy]
+
+    def test_metadata_exact_payload_for_child_parent_and_unknown_candidate(
+        self,
+    ) -> None:
+        """Assert every persisted field using nonzero offsets and distinct scores."""
+        evaluator = LoopEvaluator()
+        child, copy, parent = _sc(2, 4, 0.9), _sc(8, 10, 0.8), _sc(1, 7, 0.7)
+        for item, similarity in ((child, 1.0), (copy, 0.98)):
+            item.candidate.family_id = "motif"
+            item.candidate.family_anchor_id = child.candidate.candidate_id
+            item.candidate.family_similarity = similarity
+        families, edges = evaluator._relationships([copy, parent, child])
+        result = LoopDetectionResult(
+            "source.wav",
+            SR,
+            12,
+            120,
+            [copy, parent, child],
+            [child],
+            [],
+            families,
+            edges,
+        )
+
+        def summary(item: ScoredLoopCandidate) -> dict:
+            """State the public occurrence schema independently of its resolver."""
+            c = item.candidate
+            return {
+                "candidate_id": c.candidate_id,
+                "family_id": c.family_id,
+                "start_time": c.start_time,
+                "end_time": c.end_time,
+                "confidence": item.overall_score,
+                "similarity_to_anchor": c.family_similarity,
+            }
+
+        expected = {
+            "schema_version": 1,
+            "scope": "retained_candidates",
+            "interval_basis": "analysis_source",
+            "audio_path": "source.wav",
+            "sample_rate": SR,
+            "candidate_id": child.candidate.candidate_id,
+            "family_id": "motif",
+            "family": dataclasses.asdict(families[0]),
+            "occurrences": [summary(child), summary(copy)],
+            "parent": {**summary(parent), "offset_seconds": 1.0, "duration_ratio": 3.0},
+            "children": [],
+        }
+        assert result.relationship_metadata(child.candidate) == expected
+        assert json.loads(json.dumps(expected)) == expected
+        parent_metadata = result.relationship_metadata(parent.candidate)
+        assert parent_metadata["parent"] is None
+        assert parent_metadata["occurrences"] == []
+        assert parent_metadata["children"] == [
+            {
+                **summary(child),
+                "offset_seconds": 1.0,
+                "duration_ratio": 3.0,
+            }
+        ]
+        unknown = result.relationship_metadata(_cand(20, 22))
+        assert unknown["family"] is None
+        assert unknown["occurrences"] == unknown["children"] == []
+        assert unknown["parent"] is None
+
+    def test_nms_stops_work_when_no_candidate_remains_eligible(self) -> None:
+        """Exhausted overlap suppression must not rescan the same rejected inventory."""
+        evaluator = LoopEvaluator()
+        scored = [_sc(i / 100, 2 + i / 100, 0.99 - i / 100) for i in range(10)]
+        with patch.object(
+            evaluator, "_overlap_ratio", wraps=evaluator._overlap_ratio
+        ) as overlap:
+            selected = evaluator.select_best(scored, n=10)
+        assert selected == [scored[0]]
+        assert overlap.call_count == 9
+
+    def test_reselection_resets_ranks_and_keeps_return_value_sorted(self) -> None:
+        """Choosing a family alternative does not leave stale ranks or priority ordering."""
+        evaluator = LoopEvaluator()
+        first, copy, alternative = _sc(0, 2, 0.99), _sc(4, 6, 0.98), _sc(8, 10, 0.94)
+        first.candidate.family_id = copy.candidate.family_id = "same"
+        alternative.candidate.family_id = "other"
+        items = [copy, alternative, first]
+        assert evaluator.select_best(items, n=3) == [first, copy, alternative]
+        assert [s.rank for s in (first, copy, alternative)] == [1, 2, 3]
+        assert evaluator.select_best(items, n=1) == [first]
+        assert [s.rank for s in (first, copy, alternative)] == [1, 0, 0]
+        assert evaluator.select_best(items, n=0) == []
+        assert all(s.rank == 0 for s in items)
+
+
+class TestSeamScoreMutationContracts:
+    """Use analytical seam examples and explicit failure fallbacks, without changing DSP."""
+
+    @pytest.mark.parametrize(
+        "audio, window_ms, expected",
+        [
+            ([1.0, 2.0, 4.0, -1.0], 2.0, 143 / 7195),
+            ([1.0, 2.0, 4.0, -1.0], 20.0, 55 / 2813),
+            ([1e-10, 2e-10, 4e-10, -1e-10], 2.0, 2500 / 2573),
+        ],
+    )
+    def test_value_and_slope_penalties_against_hand_calculated_examples(
+        self, audio: list[float], window_ms: float, expected: float
+    ) -> None:
+        """Nonzero signed slopes distinguish subtraction, averaging, scaling, and squaring."""
+        y = np.array([99.0, *audio, -99.0])
+        actual = LoopEvaluator()._score_zero_crossings(
+            y, 1, len(y) - 1, 1000, window_ms
+        )
+        assert actual == pytest.approx(expected, rel=1e-12)
+
+    def test_two_samples_are_sufficient_for_value_and_slope_measurement(self) -> None:
+        """The minimum supported constant loop has a perfectly continuous seam."""
+        assert LoopEvaluator()._score_zero_crossings(np.ones(2), 0, 2, 1000) == 1.0
+
+    def test_default_seam_window_has_an_observable_five_millisecond_extent(
+        self,
+    ) -> None:
+        """Unequal interior energy distinguishes the default from a six-frame window."""
+        y = np.array([1.0, 2.0, 4.0, -1.0, 3.0, 6.0, -2.0])
+        assert LoopEvaluator()._score_zero_crossings(y, 0, 7, 1000) == pytest.approx(
+            1940 / 144997
+        )
+
+    @pytest.mark.parametrize(
+        "envelope, expected", [([1.0, 0, 0, 0], 1.0), ([0.0, 1, 0, 0], 0.2)]
+    )
+    def test_four_frames_and_one_edge_frame_are_sufficient_for_masking(
+        self, envelope: list[float], expected: float
+    ) -> None:
+        """The shortest measurable envelope and rounded-zero edge width remain useful."""
+        with patch(
+            f"{MOD}.librosa.onset.onset_strength", return_value=np.array(envelope)
+        ):
+            assert LoopEvaluator()._score_boundary_masking(
+                np.ones(64), 1000
+            ) == pytest.approx(expected)
+
+    @pytest.mark.parametrize(
+        "sample_rate, envelope, expected",
+        [
+            (12810, [0.2, 0.4, 1.0, 0.1, 0.2, 0.1], 0.92),
+            (12800, [0.2, 0.4, 1.0, 0.1, 0.2, 0.1, 0.05], 0.48),
+        ],
+    )
+    def test_masking_distinguishes_rounding_and_the_actual_trailing_edge(
+        self, sample_rate: int, envelope: list[float], expected: float
+    ) -> None:
+        """A loud interior onset is not a truncated tail, even near a rounding boundary."""
+        with patch(
+            f"{MOD}.librosa.onset.onset_strength", return_value=np.array(envelope)
+        ):
+            assert LoopEvaluator()._score_boundary_masking(
+                np.ones(64), sample_rate
+            ) == pytest.approx(expected)
+
+    @pytest.mark.parametrize("peak", [8.0, 1e-8, 2e-8])
+    def test_masking_normalizes_energy_and_uses_exact_edge_windows(
+        self, peak: float
+    ) -> None:
+        """An asymmetric envelope exposes truncation penalties and rounding at 2.5 frames."""
+        y = np.ones(64)
+        envelope = np.array([0.25, 0.375, 0.5, 0.625, 1.0, 0.875]) * peak
+        with patch(
+            f"{MOD}.librosa.onset.onset_strength", return_value=envelope
+        ) as onset:
+            actual = LoopEvaluator()._score_boundary_masking(y, 12800)
+        onset.assert_called_once_with(y=y, sr=12800, hop_length=512)
+        assert actual == pytest.approx(0.1)
+
+    @pytest.mark.parametrize(
+        "amplitude, expected", [(0.0, 0.3), (0.5e-10, 0.3), (1e-10, 1.0), (2e-10, 1.0)]
+    )
+    def test_rms_silence_floor_has_a_reachable_exact_boundary(
+        self, amplitude: float, expected: float
+    ) -> None:
+        """Constant one-sample frames distinguish the inclusive noise-floor boundary."""
+        assert LoopEvaluator()._score_rms_consistency(
+            np.full(16, amplitude)
+        ) == pytest.approx(expected)
+
+    @pytest.mark.parametrize("error", [RuntimeError, ValueError])
+    def test_masking_measurement_failures_are_neutral(
+        self, error: type[Exception]
+    ) -> None:
+        """Unsupported or failed onset analysis must not reject the whole loop."""
+        with patch(
+            f"{MOD}.librosa.onset.onset_strength", side_effect=error("analysis failed")
+        ):
+            assert LoopEvaluator()._score_boundary_masking(np.ones(64), 8000) == 0.3
 
 
 class TestConstants:

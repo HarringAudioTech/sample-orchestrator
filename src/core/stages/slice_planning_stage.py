@@ -51,6 +51,8 @@ class SlicePlanningStage(AudioProcessingStage):
                 "max_loop_length": 32.0,
                 "max_candidates": 5,
                 "min_score": 0.3,
+                "max_raw_candidates": 200,
+                "recurrence_similarity": 0.97,
             },
         }
 
@@ -93,7 +95,7 @@ class SlicePlanningStage(AudioProcessingStage):
             )
 
         return slices
-    
+
     def _plan_melodic_loops(
         self,
         onset_times: list[float],
@@ -131,9 +133,13 @@ class SlicePlanningStage(AudioProcessingStage):
                 evaluator = LoopEvaluator(
                     min_loop_duration=min_loop,
                     max_loop_duration=max_loop,
+                    max_raw_candidates=loop_params["max_raw_candidates"],
+                    recurrence_similarity=loop_params["recurrence_similarity"],
                 )
                 result = evaluator.evaluate(
-                    file_path, n=max_candidates, min_score=min_score,
+                    file_path,
+                    n=max_candidates,
+                    min_score=min_score,
                 )
                 if result.selected_candidates:
                     if context is not None:
@@ -149,6 +155,9 @@ class SlicePlanningStage(AudioProcessingStage):
                                 "rank": sc.rank,
                                 "duration_bars": sc.candidate.duration_bars,
                                 "bpm": sc.candidate.bpm,
+                                "loop_relationships": result.relationship_metadata(
+                                    sc.candidate
+                                ),
                             },
                         }
                         for sc in result.selected_candidates
@@ -160,15 +169,14 @@ class SlicePlanningStage(AudioProcessingStage):
         if not onset_times:
             return []
 
-        return [{
-            "start_time": 0.0,
-            "end_time": max(onset_times) + 1.0,
-            "type": "loop",
-            "metadata": {
-                "confidence": 0.5,
-                "source": "full_audio_fallback"
+        return [
+            {
+                "start_time": 0.0,
+                "end_time": max(onset_times) + 1.0,
+                "type": "loop",
+                "metadata": {"confidence": 0.5, "source": "full_audio_fallback"},
             }
-        }]
+        ]
 
     def process(
         self,
@@ -206,7 +214,7 @@ class SlicePlanningStage(AudioProcessingStage):
             data = data.tolist()
 
         onset_times = [t for t in data if isinstance(t, (int, float))]
-        
+
         # Plan slices based on project type
         if project_type == ProjectType.VIRTUAL_INSTRUMENT.value:
             # Note: ProjectType.VIRTUAL_INSTRUMENT maps to melodic loops slice planning for now,

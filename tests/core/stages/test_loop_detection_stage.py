@@ -35,9 +35,7 @@ def click_wav(tmp_path):
     while t < duration:
         idx = int(t * SR)
         end = min(idx + click_len, n_samples)
-        y[idx:end] = 0.8 * np.sin(
-            2 * np.pi * 1000 * np.arange(end - idx) / SR
-        )
+        y[idx:end] = 0.8 * np.sin(2 * np.pi * 1000 * np.arange(end - idx) / SR)
         t += beat_interval
     path = str(tmp_path / "click.wav")
     sf.write(path, y, SR)
@@ -117,8 +115,29 @@ class TestProcess:
         assert "loop_detection_result" in context
         assert isinstance(context["loop_detection_result"], LoopDetectionResult)
 
+    def test_relationship_metadata_is_resolvable(
+        self, stage: LoopDetectionStage, click_wav: str
+    ) -> None:
+        """Selected slices carry family and nested alternatives from the full result."""
+        context = {}
+        slices = stage.process(
+            click_wav, {"min_score": 0.0, "max_raw_candidates": 12}, context
+        )
+        result = context["loop_detection_result"]
+        assert len(result.all_candidates) <= 12
+        assert result.families
+        for item in slices:
+            metadata = item["metadata"]["loop_relationships"]
+            assert metadata["schema_version"] == 1
+            assert metadata["candidate_id"] in {
+                scored.candidate.candidate_id for scored in result.all_candidates
+            }
+            assert metadata["family"]["family_id"] == metadata["family_id"]
+
     def test_max_candidates_param(self, stage, click_wav):
-        result = stage.process(click_wav, params={"max_candidates": 2, "min_score": 0.0})
+        result = stage.process(
+            click_wav, params={"max_candidates": 2, "min_score": 0.0}
+        )
         assert len(result) <= 2
 
     def test_nonexistent_file_returns_empty(self, stage):
@@ -141,9 +160,13 @@ class TestWithMockedEvaluator:
             selected_candidates=[
                 ScoredLoopCandidate(
                     candidate=LoopCandidate(
-                        start_sample=0, end_sample=2 * SR,
-                        start_time=0.0, end_time=2.0,
-                        duration=2.0, duration_bars=1.0, bpm=120.0,
+                        start_sample=0,
+                        end_sample=2 * SR,
+                        start_time=0.0,
+                        end_time=2.0,
+                        duration=2.0,
+                        duration_bars=1.0,
+                        bpm=120.0,
                     ),
                     scores=LoopHeuristicScores(
                         beat_alignment=0.9,
@@ -210,32 +233,47 @@ class TestExactParamsAndMetadata:
             "min_score": 0.3,
             "overlap_threshold": 0.5,
             "weights": None,
+            "max_raw_candidates": 200,
+            "recurrence_similarity": 0.97,
         }
 
     def test_weights_forwarded_to_evaluator(self, stage):
         w = {"beat_alignment": 2.0}
-        with patch(
-            "src.core.stages.loop_detection_stage.LoopEvaluator"
-        ) as MockEval:
+        with patch("src.core.stages.loop_detection_stage.LoopEvaluator") as MockEval:
             MockEval.return_value.evaluate.return_value = LoopDetectionResult(
-                audio_path="/t.wav", sample_rate=SR, duration=1.0,
-                detected_bpm=120.0, selected_candidates=[],
+                audio_path="/t.wav",
+                sample_rate=SR,
+                duration=1.0,
+                detected_bpm=120.0,
+                selected_candidates=[],
             )
-            stage.process("/t.wav", params={"weights": w})
+            stage.process(
+                "/t.wav",
+                params={
+                    "weights": w,
+                    "max_raw_candidates": 37,
+                    "recurrence_similarity": 0.99,
+                },
+            )
         assert MockEval.call_args.kwargs["weights"] is w
+        assert MockEval.call_args.kwargs["max_raw_candidates"] == 37
+        assert MockEval.call_args.kwargs["recurrence_similarity"] == 0.99
 
     def test_evaluator_ctor_params_exact(self, stage):
-        with patch(
-            "src.core.stages.loop_detection_stage.LoopEvaluator"
-        ) as MockEval:
+        with patch("src.core.stages.loop_detection_stage.LoopEvaluator") as MockEval:
             MockEval.return_value.evaluate.return_value = LoopDetectionResult(
-                audio_path="/t.wav", sample_rate=SR, duration=1.0,
-                detected_bpm=120.0, selected_candidates=[],
+                audio_path="/t.wav",
+                sample_rate=SR,
+                duration=1.0,
+                detected_bpm=120.0,
+                selected_candidates=[],
             )
             stage.process("/t.wav")
         kw = MockEval.call_args.kwargs
         assert kw["min_loop_duration"] == 0.5
         assert kw["max_loop_duration"] == 32.0
+        assert kw["max_raw_candidates"] == 200
+        assert kw["recurrence_similarity"] == 0.97
         ek = MockEval.return_value.evaluate.call_args.kwargs
         assert ek["n"] == 5 and ek["min_score"] == 0.3
         assert ek["overlap_threshold"] == 0.5
@@ -243,12 +281,13 @@ class TestExactParamsAndMetadata:
     def test_issues_logged(self, stage, caplog):
         import logging
 
-        with patch(
-            "src.core.stages.loop_detection_stage.LoopEvaluator"
-        ) as MockEval:
+        with patch("src.core.stages.loop_detection_stage.LoopEvaluator") as MockEval:
             MockEval.return_value.evaluate.return_value = LoopDetectionResult(
-                audio_path="/t.wav", sample_rate=SR, duration=1.0,
-                detected_bpm=120.0, selected_candidates=[],
+                audio_path="/t.wav",
+                sample_rate=SR,
+                duration=1.0,
+                detected_bpm=120.0,
+                selected_candidates=[],
                 issues=["too short", "noisy"],
             )
             with caplog.at_level(
@@ -261,28 +300,36 @@ class TestExactParamsAndMetadata:
 
     def test_metadata_duration_bars_and_bpm(self, stage):
         mock_result = LoopDetectionResult(
-            audio_path="/t.wav", sample_rate=SR, duration=8.0,
+            audio_path="/t.wav",
+            sample_rate=SR,
+            duration=8.0,
             detected_bpm=120.0,
             selected_candidates=[
                 ScoredLoopCandidate(
                     candidate=LoopCandidate(
-                        start_sample=0, end_sample=2 * SR,
-                        start_time=0.0, end_time=2.0,
-                        duration=2.0, duration_bars=4.0, bpm=120.0,
+                        start_sample=0,
+                        end_sample=2 * SR,
+                        start_time=0.0,
+                        end_time=2.0,
+                        duration=2.0,
+                        duration_bars=4.0,
+                        bpm=120.0,
                     ),
                     scores=LoopHeuristicScores(
-                        beat_alignment=0.9, spectral_similarity=0.8,
-                        duration_quantization=1.0, zero_crossing_cleanliness=1.0,
-                        rms_energy_consistency=0.7, onset_regularity=0.6,
+                        beat_alignment=0.9,
+                        spectral_similarity=0.8,
+                        duration_quantization=1.0,
+                        zero_crossing_cleanliness=1.0,
+                        rms_energy_consistency=0.7,
+                        onset_regularity=0.6,
                         spectral_stability=0.5,
                     ),
-                    overall_score=0.82, rank=1,
+                    overall_score=0.82,
+                    rank=1,
                 ),
             ],
         )
-        with patch(
-            "src.core.stages.loop_detection_stage.LoopEvaluator"
-        ) as MockEval:
+        with patch("src.core.stages.loop_detection_stage.LoopEvaluator") as MockEval:
             MockEval.return_value.evaluate.return_value = mock_result
             result = stage.process("/t.wav")
         meta = result[0]["metadata"]

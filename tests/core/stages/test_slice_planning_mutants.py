@@ -63,9 +63,7 @@ class TestExactSliceArithmetic:
         assert result[0]["end_time"] == 0.05
 
     def test_unsorted_onsets_sorted(self, stage):
-        result = stage.process(
-            [1.0, 0.0, 0.5], {"project_type": "sample_pack"}
-        )
+        result = stage.process([1.0, 0.0, 0.5], {"project_type": "sample_pack"})
         assert [s["start_time"] for s in result] == [0.0, 0.5, 1.0]
 
     def test_segment_fields(self, stage):
@@ -86,9 +84,7 @@ class TestInputHandling:
         assert [s["start_time"] for s in result] == [0.0, 0.5]
 
     def test_numpy_input_converted(self, stage):
-        result = stage.process(
-            np.array([0.1, 0.2]), {"project_type": "sample_pack"}
-        )
+        result = stage.process(np.array([0.1, 0.2]), {"project_type": "sample_pack"})
         assert len(result) == 2
         assert result[0]["start_time"] == pytest.approx(0.1)
 
@@ -99,9 +95,7 @@ class TestInputHandling:
 
 class TestLoopPlanning:
     def test_fallback_loop_exact_shape(self, stage):
-        result = stage.process(
-            [0.5, 1.5], {"project_type": "virtual_instrument"}
-        )
+        result = stage.process([0.5, 1.5], {"project_type": "virtual_instrument"})
         assert result == [
             {
                 "start_time": 0.0,
@@ -112,19 +106,17 @@ class TestLoopPlanning:
         ]
 
     def test_fallback_empty_onsets(self, stage):
-        result = stage.process(
-            [], {"project_type": "virtual_instrument"}
-        )
+        result = stage.process([], {"project_type": "virtual_instrument"})
         assert result == []
 
     def test_evaluator_candidates_returned(self, stage):
         candidate = MagicMock(start_time=1.0, end_time=3.0, duration_bars=4, bpm=120.0)
         scored = MagicMock(candidate=candidate, overall_score=0.9, rank=1)
         result_mock = MagicMock(selected_candidates=[scored])
+        relationships = {"schema_version": 1, "scope": "retained_candidates"}
+        result_mock.relationship_metadata.return_value = relationships
         context = {"project_type": "virtual_instrument", "file_path": "/f.wav"}
-        with patch(
-            "src.core.loop_evaluator.LoopEvaluator"
-        ) as mock_eval_cls:
+        with patch("src.core.loop_evaluator.LoopEvaluator") as mock_eval_cls:
             mock_eval_cls.return_value.evaluate.return_value = result_mock
             result = stage.process([0.5], {}, context)
         assert len(result) == 1
@@ -138,15 +130,15 @@ class TestLoopPlanning:
             "rank": 1,
             "duration_bars": 4,
             "bpm": 120.0,
+            "loop_relationships": relationships,
         }
+        result_mock.relationship_metadata.assert_called_once_with(candidate)
         # Result is stashed in context for downstream stages.
         assert context["loop_detection_result"] is result_mock
 
     def test_evaluator_failure_falls_back(self, stage):
         context = {"project_type": "virtual_instrument", "file_path": "/f.wav"}
-        with patch(
-            "src.core.loop_evaluator.LoopEvaluator"
-        ) as mock_eval_cls:
+        with patch("src.core.loop_evaluator.LoopEvaluator") as mock_eval_cls:
             mock_eval_cls.return_value.evaluate.side_effect = OSError("bad")
             result = stage.process([0.5, 1.5], {}, context)
         assert result[0]["metadata"]["source"] == "full_audio_fallback"
@@ -172,9 +164,7 @@ class TestProjectTypeRouting:
     def test_enum_value_normalized(self, stage):
         from src.database.models import ProjectType
 
-        result = stage.process(
-            [0.0], {"project_type": ProjectType.VIRTUAL_INSTRUMENT}
-        )
+        result = stage.process([0.0], {"project_type": ProjectType.VIRTUAL_INSTRUMENT})
         assert result[0]["type"] == "loop"
 
 
@@ -198,6 +188,8 @@ class TestParamsAndProperties:
                 "max_loop_length": 32.0,
                 "max_candidates": 5,
                 "min_score": 0.3,
+                "max_raw_candidates": 200,
+                "recurrence_similarity": 0.97,
             },
         }
 
@@ -211,9 +203,7 @@ class TestParamsAndProperties:
         assert result[0]["end_time"] == pytest.approx(0.35)
 
     def test_numpy_array_input(self, stage):
-        result = stage.process(
-            np.array([0.0, 0.5]), {"project_type": "sample_pack"}
-        )
+        result = stage.process(np.array([0.0, 0.5]), {"project_type": "sample_pack"})
         assert [s["start_time"] for s in result] == [0.0, 0.5]
 
     def test_enum_project_type_normalized(self, stage):
@@ -221,9 +211,7 @@ class TestParamsAndProperties:
 
         evaluator = MagicMock()
         evaluator.evaluate.return_value = MagicMock(selected_candidates=[])
-        with patch(
-            "src.core.loop_evaluator.LoopEvaluator", return_value=evaluator
-        ):
+        with patch("src.core.loop_evaluator.LoopEvaluator", return_value=evaluator):
             result = stage.process(
                 [0.0, 0.5],
                 None,
@@ -239,9 +227,7 @@ class TestParamsAndProperties:
     def test_audio_file_context_key(self, stage):
         evaluator = MagicMock()
         evaluator.evaluate.return_value = MagicMock(selected_candidates=[])
-        with patch(
-            "src.core.loop_evaluator.LoopEvaluator", return_value=evaluator
-        ):
+        with patch("src.core.loop_evaluator.LoopEvaluator", return_value=evaluator):
             stage.process(
                 [0.0, 0.5],
                 {"project_type": "virtual_instrument"},
@@ -284,12 +270,16 @@ class TestParamsAndProperties:
                         "min_loop_length": 7.0,
                         "max_candidates": 3,
                         "min_score": 0.9,
+                        "max_raw_candidates": 37,
+                        "recurrence_similarity": 0.99,
                     },
                 },
                 {"file_path": "/tmp/x.wav"},
             )
         assert cls.call_args.kwargs["min_loop_duration"] == 7.0
         assert cls.call_args.kwargs["max_loop_duration"] == 32.0
+        assert cls.call_args.kwargs["max_raw_candidates"] == 37
+        assert cls.call_args.kwargs["recurrence_similarity"] == 0.99
         assert evaluator.evaluate.call_args.kwargs["n"] == 3
         assert evaluator.evaluate.call_args.kwargs["min_score"] == 0.9
 

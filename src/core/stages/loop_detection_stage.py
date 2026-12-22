@@ -53,6 +53,8 @@ class LoopDetectionStage(AudioProcessingStage):
             "min_score": 0.3,
             "overlap_threshold": 0.5,
             "weights": None,
+            "max_raw_candidates": 200,
+            "recurrence_similarity": 0.97,
         }
 
     def process(
@@ -87,6 +89,8 @@ class LoopDetectionStage(AudioProcessingStage):
             weights=merged.get("weights"),
             min_loop_duration=merged["min_loop_duration"],
             max_loop_duration=merged["max_loop_duration"],
+            max_raw_candidates=merged["max_raw_candidates"],
+            recurrence_similarity=merged["recurrence_similarity"],
         )
 
         result = evaluator.evaluate(
@@ -107,19 +111,24 @@ class LoopDetectionStage(AudioProcessingStage):
         # Convert selected candidates to the standard slice-point format
         slice_points: list[dict[str, Any]] = []
         for sc in result.selected_candidates:
-            slice_points.append({
-                "start_time": sc.candidate.start_time,
-                "end_time": sc.candidate.end_time,
-                "type": "loop",
-                "metadata": {
-                    "confidence": sc.overall_score,
-                    "source": "loop_detection",
-                    "loop_scores": dataclasses.asdict(sc.scores),
-                    "rank": sc.rank,
-                    "duration_bars": sc.candidate.duration_bars,
-                    "bpm": sc.candidate.bpm,
-                },
-            })
+            slice_points.append(
+                {
+                    "start_time": sc.candidate.start_time,
+                    "end_time": sc.candidate.end_time,
+                    "type": "loop",
+                    "metadata": {
+                        "confidence": sc.overall_score,
+                        "source": "loop_detection",
+                        "loop_scores": dataclasses.asdict(sc.scores),
+                        "rank": sc.rank,
+                        "duration_bars": sc.candidate.duration_bars,
+                        "bpm": sc.candidate.bpm,
+                        "loop_relationships": result.relationship_metadata(
+                            sc.candidate
+                        ),
+                    },
+                }
+            )
 
         return slice_points
 

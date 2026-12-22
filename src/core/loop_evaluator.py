@@ -7,8 +7,11 @@ same evaluator pattern as vocal_chop_evaluator.py.
 """
 
 import dataclasses
+import heapq
 import logging
 from dataclasses import field
+from itertools import count
+from typing import Any
 
 import audioread
 import librosa
@@ -43,6 +46,38 @@ class LoopCandidate:
     duration: float  # seconds
     duration_bars: float  # estimated musical bars at detected BPM
     bpm: float  # BPM used for bar calculation
+    family_id: str | None = None
+    family_anchor_id: str | None = None
+    family_similarity: float | None = None
+
+    @property
+    def candidate_id(self) -> str:
+        """Return a deterministic ID scoped to this source and analysis sample rate."""
+        return f"loop:{self.start_sample}:{self.end_sample}"
+
+
+@dataclasses.dataclass
+class LoopFamily:
+    """An anchor-matched acoustic family among retained, same-length occurrences.
+
+    IDs are source-local, not cross-recording identities. Similarity is a heuristic,
+    not proof of identical audio; the representative is the best fully scored member.
+    """
+
+    family_id: str
+    anchor_candidate_id: str
+    representative_candidate_id: str
+    member_candidate_ids: list[str] = field(default_factory=list)
+
+
+@dataclasses.dataclass
+class LoopContainment:
+    """A child's nearest retained temporal container, not a motif repetition claim."""
+
+    parent_candidate_id: str
+    child_candidate_id: str
+    offset_seconds: float
+    duration_ratio: float
 
 
 @dataclasses.dataclass
@@ -81,6 +116,75 @@ class LoopDetectionResult:
     all_candidates: list[ScoredLoopCandidate] = field(default_factory=list)
     selected_candidates: list[ScoredLoopCandidate] = field(default_factory=list)
     issues: list[str] = field(default_factory=list)
+    families: list[LoopFamily] = field(default_factory=list)
+    containments: list[LoopContainment] = field(default_factory=list)
+
+    def relationship_metadata(self, candidate: LoopCandidate) -> dict[str, Any]:
+        """Resolve versioned relationship metadata, including unselected occurrences.
+
+        The inventory is bounded by the scoring budget; it is not an exhaustive
+        count of repetitions in the recording. Source path and sample rate scope IDs.
+        Intervals refer to analysis source bounds, before downstream seam rendering.
+        """
+        by_id = {s.candidate.candidate_id: s for s in self.all_candidates}
+
+        def summary(candidate_id: str) -> dict[str, Any]:
+            """Describe a retained occurrence without requiring another lookup."""
+            scored = by_id[candidate_id]
+            item = scored.candidate
+            return {
+                "candidate_id": candidate_id,
+                "family_id": item.family_id,
+                "start_time": item.start_time,
+                "end_time": item.end_time,
+                "confidence": scored.overall_score,
+                "similarity_to_anchor": item.family_similarity,
+            }
+
+        family = next(
+            (f for f in self.families if f.family_id == candidate.family_id), None
+        )
+        parent = next(
+            (
+                edge
+                for edge in self.containments
+                if edge.child_candidate_id == candidate.candidate_id
+            ),
+            None,
+        )
+        return {
+            "schema_version": 1,
+            "scope": "retained_candidates",
+            "interval_basis": "analysis_source",
+            "audio_path": self.audio_path,
+            "sample_rate": self.sample_rate,
+            "candidate_id": candidate.candidate_id,
+            "family_id": candidate.family_id,
+            "family": dataclasses.asdict(family) if family else None,
+            "occurrences": (
+                [summary(item) for item in family.member_candidate_ids]
+                if family
+                else []
+            ),
+            "parent": (
+                {
+                    **summary(parent.parent_candidate_id),
+                    "offset_seconds": parent.offset_seconds,
+                    "duration_ratio": parent.duration_ratio,
+                }
+                if parent
+                else None
+            ),
+            "children": [
+                {
+                    **summary(edge.child_candidate_id),
+                    "offset_seconds": edge.offset_seconds,
+                    "duration_ratio": edge.duration_ratio,
+                }
+                for edge in self.containments
+                if edge.parent_candidate_id == candidate.candidate_id
+            ],
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -89,7 +193,7 @@ class LoopDetectionResult:
 
 
 def _clamp(value: float, lo: float = 0.0, hi: float = 1.0) -> float:
-    return max(lo, min(hi, value))
+    return float(max(lo, min(hi, value)))
 
 
 def _cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
@@ -99,6 +203,200 @@ def _cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
     if norm_a == 0 or norm_b == 0:
         return 0.0
     return _clamp(float(np.dot(a, b) / (norm_a * norm_b)))
+
+
+@dataclasses.dataclass(eq=False)
+class _LoopProposal:
+    """A cheap search proposal with a gain-normalized, time-ordered descriptor."""
+
+    candidate: LoopCandidate
+    descriptor: np.ndarray
+    coarse_score: float
+    duration_tier: int
+    region: int
+
+    @property
+    def priority(self) -> tuple[float, int, int]:
+        """Order equal-quality proposals deterministically by source position."""
+        return (
+            self.coarse_score,
+            -self.candidate.start_sample,
+            -self.candidate.end_sample,
+        )
+
+
+class _BoundedLoopHeap:
+    """Keep only the best proposals without retaining the full search space."""
+
+    def __init__(self, capacity: int) -> None:
+        """Set the maximum number of retained entries."""
+        self.capacity = capacity
+        self._entries: list[tuple[tuple[float, int, int], int, _LoopProposal]] = []
+        self._sequence = count()
+
+    def add(self, proposal: _LoopProposal) -> None:
+        """Admit a proposal only when there is room or it beats the worst entry."""
+        entry = (proposal.priority, next(self._sequence), proposal)
+        if len(self._entries) < self.capacity:
+            heapq.heappush(self._entries, entry)
+        elif self.capacity and proposal.priority > self._entries[0][0]:
+            heapq.heapreplace(self._entries, entry)
+
+    def best(self) -> list[_LoopProposal]:
+        """Return retained entries in descending priority order."""
+        return [entry[2] for entry in sorted(self._entries, reverse=True)]
+
+
+@dataclasses.dataclass(eq=False)
+class _RecurrenceBucket:
+    """A fixed anchor prevents transitive similarity chains from merging motifs."""
+
+    anchor: _LoopProposal
+    occurrences: _BoundedLoopHeap
+
+
+def _matching_family(
+    proposal: _LoopProposal,
+    families: list[_RecurrenceBucket],
+    threshold: float,
+) -> tuple[_RecurrenceBucket | None, float | None]:
+    """Find the closest same-scale anchor without equating silence to recurrence."""
+    if not np.any(proposal.descriptor):
+        return None, None
+    best = None
+    best_similarity = threshold
+    for family in families:
+        anchor = family.anchor
+        if (
+            anchor.duration_tier != proposal.duration_tier
+            or abs(proposal.candidate.duration / anchor.candidate.duration - 1) > 0.05
+        ):
+            continue
+        similarity = _clamp(float(np.dot(proposal.descriptor, anchor.descriptor)))
+        if similarity >= best_similarity:
+            best, best_similarity = family, similarity
+    return best, best_similarity if best is not None else None
+
+
+class _LoopCandidatePool:
+    """Tiered bounded heaps balance quality, duration, source coverage, and families.
+
+    For budget B, heap slots total at most 6B + 13, with at most B immutable
+    family anchors. Only B deduplicated candidates proceed to expensive scoring.
+    Small budgets prioritize the global best, then duration and regional coverage.
+    """
+
+    def __init__(self, budget: int, recurrence_similarity: float) -> None:
+        """Allocate bounded global, duration, regional, and recurrence tiers."""
+        self.budget = budget
+        self.recurrence_similarity = recurrence_similarity
+        self.global_heap = _BoundedLoopHeap(budget)
+        self.durations: dict[int, _BoundedLoopHeap] = {}
+        self.regions: dict[int, _BoundedLoopHeap] = {}
+        self.families: list[_RecurrenceBucket] = []
+
+    def add(self, proposal: _LoopProposal) -> None:
+        """Offer every candidate across the full recording to the bounded tiers."""
+        self.global_heap.add(proposal)
+        if proposal.duration_tier not in self.durations:
+            self.durations[proposal.duration_tier] = _BoundedLoopHeap(
+                (self.budget + 4) // 5
+            )
+        if proposal.region not in self.regions:
+            self.regions[proposal.region] = _BoundedLoopHeap((self.budget + 7) // 8)
+        self.durations[proposal.duration_tier].add(proposal)
+        self.regions[proposal.region].add(proposal)
+        family, _ = _matching_family(
+            proposal, self.families, self.recurrence_similarity
+        )
+        if family is None:
+            if len(self.families) >= self.budget:
+                weakest = min(
+                    self.families, key=lambda f: f.occurrences.best()[0].priority
+                )
+                if proposal.priority <= weakest.occurrences.best()[0].priority:
+                    return
+                self.families.remove(weakest)
+            family = _RecurrenceBucket(proposal, _BoundedLoopHeap(3))
+            self.families.append(family)
+        family.occurrences.add(proposal)
+
+    def retained(self) -> list[LoopCandidate]:
+        """Merge tiers under the scoring cap and label final anchored families."""
+        chosen: dict[str, _LoopProposal] = {}
+
+        def take(proposal: _LoopProposal) -> None:
+            """Deduplicate interval IDs while enforcing the single scoring budget."""
+            if len(chosen) < self.budget:
+                chosen[proposal.candidate.candidate_id] = proposal
+
+        global_best = self.global_heap.best()
+        if not global_best:
+            return []
+        take(global_best[0])
+        coverage = [self.durations[key].best() for key in sorted(self.durations)]
+        coverage += [self.regions[key].best() for key in sorted(self.regions)]
+        for entries in coverage:
+            take(entries[0])
+        families = sorted(
+            (family.occurrences.best() for family in self.families),
+            key=lambda entries: entries[0].priority,
+            reverse=True,
+        )
+        queues = coverage + families + [global_best]
+        for depth in range(max(len(entries) for entries in queues)):
+            if len(chosen) >= self.budget:
+                break
+            for entries in queues:
+                if depth < len(entries):
+                    take(entries[depth])
+        anchors: list[_RecurrenceBucket] = []
+        retained = sorted(
+            chosen.values(), key=lambda proposal: proposal.priority, reverse=True
+        )
+        for proposal in retained:
+            family, similarity = _matching_family(
+                proposal, anchors, self.recurrence_similarity
+            )
+            if family is None:
+                family = _RecurrenceBucket(proposal, _BoundedLoopHeap(0))
+                anchors.append(family)
+                similarity = 1.0 if np.any(proposal.descriptor) else None
+            candidate = proposal.candidate
+            candidate.family_anchor_id = family.anchor.candidate.candidate_id
+            candidate.family_id = f"family:{candidate.family_anchor_id}"
+            candidate.family_similarity = similarity
+        return [proposal.candidate for proposal in retained]
+
+
+class _LoopSearchFeatures:
+    """Cache spectral prefix sums once instead of recomputing features per proposal."""
+
+    def __init__(self, y: np.ndarray, sr: int) -> None:
+        """Build 16-band magnitude sums at the existing 512-sample analysis hop."""
+        self.hop = 512
+        spectrum = np.sqrt(librosa.feature.melspectrogram(y=y, sr=sr, n_mels=16))
+        self.frame_count = spectrum.shape[1]
+        self.prefix = np.zeros((16, self.frame_count + 1))
+        self.prefix[:, 1:] = np.cumsum(spectrum, axis=1, dtype=np.float64)
+
+    def describe(self, candidate: LoopCandidate) -> tuple[np.ndarray, float]:
+        """Return a 16-phase spectral descriptor and a cheap boundary-timbre score."""
+        offsets = (candidate.end_sample - candidate.start_sample) * np.arange(17) // 16
+        boundaries = np.clip(
+            (candidate.start_sample + offsets) // self.hop, 0, self.frame_count
+        )
+        left = np.minimum(boundaries[:-1], self.frame_count - 1)
+        right = np.maximum(boundaries[1:], left + 1)
+        bands = (self.prefix[:, right] - self.prefix[:, left]) / (right - left)
+        boundary_score = _cosine_similarity(bands[:, 0], bands[:, -1])
+        descriptor = bands.reshape(-1)
+        norm = float(np.linalg.norm(descriptor))
+        if norm > 1e-8:
+            descriptor = descriptor / norm
+        else:
+            descriptor = np.zeros_like(descriptor)
+        return descriptor, boundary_score
 
 
 # ---------------------------------------------------------------------------
@@ -115,7 +413,14 @@ class LoopEvaluator:
         min_loop_duration: float = 0.5,
         max_loop_duration: float = 32.0,
         max_raw_candidates: int = 200,
-    ):
+        recurrence_similarity: float = 0.97,
+    ) -> None:
+        """Configure scoring, bounded retention, and anchor similarity tolerance."""
+        if max_raw_candidates < 1:
+            raise ValueError("max_raw_candidates must be positive")
+        if not 0 < recurrence_similarity <= 1:
+            raise ValueError("recurrence_similarity must be in (0, 1]")
+        self.recurrence_similarity = recurrence_similarity
         self.weights = dict(DEFAULT_WEIGHTS)
         if weights:
             self.weights.update(weights)
@@ -137,7 +442,9 @@ class LoopEvaluator:
 
         For each pair of beats that are N bars apart (N in {1, 2, 4, 8, 16}),
         create a candidate if within duration bounds.  Falls back to a fixed-
-        interval grid when fewer than 4 beats are detected.
+        interval grid when fewer than 4 beats are detected. The full recording is
+        searched; max_raw_candidates bounds expensive scoring, not enumeration.
+        Quality, duration, regional, and family heaps share the final budget.
         """
         bar_duration = (60.0 / bpm) * 4 if bpm > 0 else 2.0  # 4/4 time
         audio_duration = len(y) / sr
@@ -145,7 +452,27 @@ class LoopEvaluator:
         # Get beat positions
         beat_times = self._get_beat_times(y, sr)
 
-        candidates: list[LoopCandidate] = []
+        pool = _LoopCandidatePool(self.max_raw_candidates, self.recurrence_similarity)
+        features: _LoopSearchFeatures | None = None
+
+        def offer(start: float, end: float, duration_tier: int) -> None:
+            """Describe a proposal once and share it across bounded heap tiers."""
+            nonlocal features
+            if features is None:
+                features = _LoopSearchFeatures(y, sr)
+            candidate = self._make_candidate(start, end, sr, bpm, bar_duration)
+            descriptor, boundary_score = features.describe(candidate)
+            region = min(7, max(0, int(start / max(audio_duration, 1e-8) * 8)))
+            pool.add(
+                _LoopProposal(
+                    candidate=candidate,
+                    descriptor=descriptor,
+                    coarse_score=0.7 * boundary_score
+                    + 0.3 * self._score_duration_quantization(candidate),
+                    duration_tier=duration_tier,
+                    region=region,
+                )
+            )
 
         bar_counts = [1, 2, 4, 8, 16]
 
@@ -169,17 +496,7 @@ class LoopEvaluator:
                             continue
                         if dur > target_dur + tol:
                             break  # pragma: no mutate — beat_times sorted, so continue re-enters the same check
-                        candidates.append(
-                            self._make_candidate(
-                                start_t,
-                                beat_times[j],
-                                sr,
-                                bpm,
-                                bar_duration,
-                            )
-                        )
-                        if len(candidates) >= self.max_raw_candidates:
-                            return candidates
+                        offer(float(start_t), float(beat_times[j]), n_bars)
         else:
             # Fallback: fixed-interval grid from BPM
             logger.info("Fewer than 4 beats detected; using fixed-interval grid")
@@ -194,20 +511,10 @@ class LoopEvaluator:
                 start_t = 0.0
                 while start_t + target_dur <= audio_duration:
                     end_t = start_t + target_dur
-                    candidates.append(
-                        self._make_candidate(
-                            start_t,
-                            end_t,
-                            sr,
-                            bpm,
-                            bar_duration,
-                        )
-                    )
+                    offer(start_t, end_t, n_bars)
                     start_t += step
-                    if len(candidates) >= self.max_raw_candidates:
-                        return candidates
 
-        return candidates
+        return pool.retained()
 
     # ------------------------------------------------------------------
     # Scoring
@@ -276,26 +583,111 @@ class LoopEvaluator:
         min_score: float = 0.3,
         overlap_threshold: float = 0.5,
     ) -> list[ScoredLoopCandidate]:
-        """Select top-N non-overlapping candidates via greedy NMS."""
+        """Select quality-ranked alternatives while preserving nested loop scales.
+
+        An unseen acoustic family is preferred only within 0.05 of the strongest
+        eligible score. Same-scale overlap still uses NMS; strict larger-scale
+        containers remain eligible. Recurring copies can fill remaining slots.
+        """
         filtered = [s for s in scored if s.overall_score >= min_score]
         filtered.sort(key=lambda s: s.overall_score, reverse=True)
+        for sc in scored:
+            sc.rank = 0
 
         selected: list[ScoredLoopCandidate] = []
-        for sc in filtered:
+        seen_families: set[str] = set()
+        for _ in range(len(filtered)):
             if len(selected) >= n:
                 break  # pragma: no mutate — break→continue re-enters this check next iteration, same outcome
-            if any(
-                self._overlap_ratio(sc, existing) > overlap_threshold
-                for existing in selected
-            ):
-                continue
+            eligible = [
+                sc
+                for sc in filtered
+                if not any(
+                    self._overlap_ratio(sc, existing) > overlap_threshold
+                    and not self._contains(sc.candidate, existing.candidate)
+                    and not self._contains(existing.candidate, sc.candidate)
+                    for existing in selected
+                )
+            ]
+            if not eligible:
+                break
+            best = eligible[0]
+            sc = next(
+                (
+                    item
+                    for item in eligible
+                    if item.overall_score >= best.overall_score - 0.05
+                    and (
+                        item.candidate.family_id is None
+                        or item.candidate.family_id not in seen_families
+                    )
+                ),
+                best,
+            )
+            filtered.remove(sc)
             selected.append(sc)
+            if sc.candidate.family_id:
+                seen_families.add(sc.candidate.family_id)
+        selected.sort(key=lambda s: s.overall_score, reverse=True)
 
         # Assign ranks
         for i, sc in enumerate(selected):
             sc.rank = i + 1
 
         return selected
+
+    @staticmethod
+    def _contains(parent: LoopCandidate, child: LoopCandidate) -> bool:
+        """Identify strict temporal containment across distinct loop-length scales."""
+        return (
+            parent.start_time <= child.start_time
+            and parent.end_time >= child.end_time
+            and parent.duration >= child.duration * 1.5
+            and child.duration > 0
+        )
+
+    def _relationships(
+        self, scored: list[ScoredLoopCandidate]
+    ) -> tuple[list[LoopFamily], list[LoopContainment]]:
+        """Build families and a nearest-container forest over the bounded inventory."""
+        groups: dict[str, list[ScoredLoopCandidate]] = {}
+        for item in scored:
+            if item.candidate.family_id:
+                groups.setdefault(item.candidate.family_id, []).append(item)
+        families: list[LoopFamily] = []
+        for family_id, members in sorted(groups.items()):
+            members.sort(
+                key=lambda s: (s.candidate.start_sample, s.candidate.end_sample)
+            )
+            representative = max(
+                members, key=lambda s: (s.overall_score, -s.candidate.start_sample)
+            )
+            families.append(
+                LoopFamily(
+                    family_id=family_id,
+                    anchor_candidate_id=members[0].candidate.family_anchor_id
+                    or members[0].candidate.candidate_id,
+                    representative_candidate_id=representative.candidate.candidate_id,
+                    member_candidate_ids=[s.candidate.candidate_id for s in members],
+                )
+            )
+        containments: list[LoopContainment] = []
+        candidates = [s.candidate for s in scored]
+        for child in sorted(candidates, key=lambda c: (c.start_sample, c.end_sample)):
+            parents = [parent for parent in candidates if self._contains(parent, child)]
+            if parents:
+                parent = min(
+                    parents, key=lambda c: (c.duration, c.start_sample, c.end_sample)
+                )
+                containments.append(
+                    LoopContainment(
+                        parent_candidate_id=parent.candidate_id,
+                        child_candidate_id=child.candidate_id,
+                        offset_seconds=child.start_time - parent.start_time,
+                        duration_ratio=parent.duration / child.duration,
+                    )
+                )
+        return families, containments
 
     # ------------------------------------------------------------------
     # Full evaluation entry point
@@ -352,6 +744,7 @@ class LoopEvaluator:
             scored, n=n, min_score=min_score, overlap_threshold=overlap_threshold
         )
 
+        families, containments = self._relationships(scored)
         return LoopDetectionResult(
             audio_path=audio_path,
             sample_rate=sr,
@@ -360,6 +753,8 @@ class LoopEvaluator:
             all_candidates=scored,
             selected_candidates=selected,
             issues=issues,
+            families=families,
+            containments=containments,
         )
 
     # ------------------------------------------------------------------
