@@ -15,6 +15,7 @@ from src.database.models import RecordingModel
 
 logger = logging.getLogger(__name__)
 
+
 class SamplePackWorkflow(BaseWorkflow):
     """
     A workflow that processes audio files into organized sample packs.
@@ -61,7 +62,7 @@ class SamplePackWorkflow(BaseWorkflow):
             {
                 "stage_name": "quality_control",
                 "params": {},
-            }
+            },
         ]
 
     def run(
@@ -72,35 +73,41 @@ class SamplePackWorkflow(BaseWorkflow):
     ) -> dict[str, Any]:
         """
         Runs the full sample pack workflow.
-        
+
         Args:
             initial_data: Path to the input audio file
             initial_data_type: Data type (expected "file_path")
             context: Shared context for processing results and metadata
         """
-        recording = self.db_session.query(RecordingModel).filter(RecordingModel.id == context.get("recording_id")).first()
+        recording = (
+            self.db_session.query(RecordingModel)
+            .filter(RecordingModel.id == context.get("recording_id"))
+            .first()
+        )
         if not recording:
             logger.error(f"Recording ID {context.get('recording_id')} not found")
             raise ValueError("Recording not found")
 
         logger.info(f"Starting Sample Pack Workflow for recording: {recording.name}")
-        
+
         # We manually chain some logic here or use execute_stage_chain
         from src.core.stage_runner import execute_stage_chain
-        
+
         result = execute_stage_chain(
             initial_data=initial_data,
             initial_data_type=initial_data_type,
-            chain_definition=self.stages_definition,
-            context=context
+            chain_definition=self._merged_stages_definition(context),
+            context=context,
         )
-        
+
         logger.info(f"Sample Pack Workflow completed for {recording.name}")
         return result
+
 
 def create_sample_pack_workflow(db_session: Session) -> SamplePackWorkflow:
     """Factory function to create a SamplePackWorkflow."""
     return SamplePackWorkflow(db_session)
+
 
 # Register the workflow
 try:

@@ -17,7 +17,9 @@ from src.core.stage_runner import execute_stage_chain
 logger = logging.getLogger(__name__)
 
 # --- Workflow Registry ---
-WORKFLOW_REGISTRY: dict[str, type["BaseWorkflow"]] = {}  # pragma: no mutate (annotation never evaluated at runtime)
+WORKFLOW_REGISTRY: dict[str, type["BaseWorkflow"]] = (
+    {}
+)  # pragma: no mutate (annotation never evaluated at runtime)
 
 
 def _camel_to_snake(name: str) -> str:
@@ -76,6 +78,29 @@ class BaseWorkflow(ABC):
     def stages_definition(self) -> list[dict[str, Any]]:
         """Defines the chain of processing stages for this workflow."""
 
+    def _merged_stages_definition(
+        self, context: dict[str, Any] | None = None
+    ) -> list[dict[str, Any]]:
+        """Return the stage chain with caller-supplied param overrides applied.
+
+        Overrides are read from ``context['stage_param_overrides']`` and keyed
+        by the stage's position in the chain (int or string index); each value
+        is a dict of parameter names merged over that stage's configured
+        params. Unknown indexes and parameter names are passed through
+        untouched for the stage to validate.
+        """
+        overrides = (context or {}).get("stage_param_overrides") or {}
+        merged: list[dict[str, Any]] = []
+        for idx, stage_info in enumerate(self.stages_definition):
+            stage_overrides = overrides.get(str(idx), overrides.get(idx, {}))
+            info = dict(stage_info)
+            info["params"] = {
+                **stage_info.get("params", {}),
+                **(stage_overrides or {}),
+            }
+            merged.append(info)
+        return merged
+
     def run(
         self,
         initial_data: Any,
@@ -91,12 +116,13 @@ class BaseWorkflow(ABC):
         return execute_stage_chain(
             initial_data=initial_data,
             initial_data_type=initial_data_type,
-            chain_definition=self.stages_definition,
+            chain_definition=self._merged_stages_definition(current_context),
             context=current_context,
         )
 
 
 # --- Built-in Workflows ---
+
 
 class ExampleSlicingWorkflow(BaseWorkflow):
     """Example workflow: noise reduction then slicing."""

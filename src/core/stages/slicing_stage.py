@@ -3,6 +3,7 @@ Defines the SlicingStage for audio processing pipelines.
 This stage is responsible for slicing audio files based on predefined slice points.
 """
 
+import dataclasses
 import json
 import logging
 import os
@@ -614,6 +615,31 @@ class SlicingStage(AudioProcessingStage):
                 error_msg = f"Failed to create sample in database: {e!s}"
                 logger.exception(error_msg)
                 db_session.rollback()
+
+        # Persist a recording-level summary of loop detection (when a loop
+        # stage ran earlier in the chain) so the UI can render relationship
+        # metadata for the whole retained candidate inventory.
+        loop_result = context.get("loop_detection_result")
+        if loop_result is not None:
+            try:
+                recording_meta = recording.meta_data
+                recording_meta["loop_analysis"] = {
+                    "detected_bpm": loop_result.detected_bpm,
+                    "duration": loop_result.duration,
+                    "sample_rate": loop_result.sample_rate,
+                    "candidate_count": len(loop_result.all_candidates),
+                    "selected_count": len(loop_result.selected_candidates),
+                    "issues": list(loop_result.issues),
+                    "families": [dataclasses.asdict(f) for f in loop_result.families],
+                    "containments": [
+                        dataclasses.asdict(c) for c in loop_result.containments
+                    ],
+                }
+                recording.metadata_json = json.dumps(recording_meta)
+                db_session.add(recording)
+                db_session.flush()
+            except Exception:
+                logger.exception("Failed to persist loop analysis metadata")
 
         logger.info(f"Created {processed_slices} samples from recording {recording_id}")
         return created_samples

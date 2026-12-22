@@ -5,6 +5,7 @@ boundary comparisons, fallback loop construction, and the
 LoopEvaluator-driven path.
 """
 
+import dataclasses
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -110,8 +111,17 @@ class TestLoopPlanning:
         assert result == []
 
     def test_evaluator_candidates_returned(self, stage):
+        from src.core.loop_evaluator import LoopHeuristicScores
+
         candidate = MagicMock(start_time=1.0, end_time=3.0, duration_bars=4, bpm=120.0)
-        scored = MagicMock(candidate=candidate, overall_score=0.9, rank=1)
+        scores = LoopHeuristicScores(beat_alignment=0.9)
+        scored = MagicMock(
+            candidate=candidate,
+            overall_score=0.9,
+            rank=1,
+            scores=scores,
+            issues=["wobble"],
+        )
         result_mock = MagicMock(selected_candidates=[scored])
         relationships = {"schema_version": 1, "scope": "retained_candidates"}
         result_mock.relationship_metadata.return_value = relationships
@@ -130,6 +140,8 @@ class TestLoopPlanning:
             "rank": 1,
             "duration_bars": 4,
             "bpm": 120.0,
+            "loop_scores": dataclasses.asdict(scores),
+            "issues": ["wobble"],
             "loop_relationships": relationships,
         }
         result_mock.relationship_metadata.assert_called_once_with(candidate)

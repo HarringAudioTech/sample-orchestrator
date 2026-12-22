@@ -18,17 +18,58 @@
                 </select>
             </div>
 
-            <div id="decentSamplerParams" style="display: none;">
-                <h4>Decent Sampler Instrument Details</h4>
-                <div class="field mb-5">
-                    <label for="instrument_name">Instrument Name:</label>
-                    <input type="text" class="w-full" id="instrument_name" name="instrument_name" value="{{ recording.name }} Instrument">
+            {% for workflow_key, config_stages in (workflow_configs or {}).items() %}
+            <div class="workflow-config" data-workflow="{{ workflow_key }}" hidden>
+                <h4>Stage Parameters</h4>
+                {% for stage in config_stages %}
+                <fieldset class="stage-params border border-base-300 rounded-box p-4 mb-4">
+                    <legend class="font-mono text-sm">{{ stage.stage_name }}</legend>
+                    {% if stage.params %}
+                        {% for param in stage.params %}
+                        {% set field_name = 'param_%d_%s'|format(stage.index, param.name) %}
+                        {% set field_id = workflow_key ~ '_' ~ field_name %}
+                        <div class="field mb-3">
+                            {% if param.kind == 'bool' %}
+                            <label class="label cursor-pointer justify-start gap-3" for="{{ field_id }}">
+                                <input type="checkbox" class="checkbox" id="{{ field_id }}" name="{{ field_name }}" {% if param.value %}checked{% endif %}>
+                                <span>{{ param.name }}</span>
+                            </label>
+                            {% elif param.kind == 'int' %}
+                            <label for="{{ field_id }}">{{ param.name }}:</label>
+                            <input type="number" step="1" class="w-full" id="{{ field_id }}" name="{{ field_name }}" value="{{ param.value }}">
+                            {% elif param.kind == 'float' %}
+                            <label for="{{ field_id }}">{{ param.name }}:</label>
+                            <input type="number" step="any" class="w-full" id="{{ field_id }}" name="{{ field_name }}" value="{{ param.value }}">
+                            {% elif param.kind == 'str' %}
+                            <label for="{{ field_id }}">{{ param.name }}:</label>
+                            <input type="text" class="w-full" id="{{ field_id }}" name="{{ field_name }}" value="{{ param.value }}">
+                            {% else %}
+                            <label for="{{ field_id }}">{{ param.name }} (JSON):</label>
+                            <textarea class="w-full font-mono text-xs" id="{{ field_id }}" name="{{ field_name }}" rows="3">{{ param.json }}</textarea>
+                            {% endif %}
+                        </div>
+                        {% endfor %}
+                    {% else %}
+                        <p class="text-base-content/70 text-sm">No configurable parameters.</p>
+                    {% endif %}
+                </fieldset>
+                {% endfor %}
+
+                {% if workflow_key == 'decent_sampler_creation_workflow' %}
+                <div id="decentSamplerParams">
+                    <h4>Decent Sampler Instrument Details</h4>
+                    <div class="field mb-5">
+                        <label for="instrument_name">Instrument Name:</label>
+                        <input type="text" class="w-full" id="instrument_name" name="instrument_name" value="{{ recording.name }} Instrument">
+                    </div>
+                    <div class="field mb-5">
+                        <label for="instrument_author">Author:</label>
+                        <input type="text" class="w-full" id="instrument_author" name="instrument_author" value="Orchestrator User">
+                    </div>
                 </div>
-                <div class="field mb-5">
-                    <label for="instrument_author">Author:</label>
-                    <input type="text" class="w-full" id="instrument_author" name="instrument_author" value="Orchestrator User">
-                </div>
+                {% endif %}
             </div>
+            {% endfor %}
 
             <button type="submit" class="btn btn-primary">Run Workflow</button>
         </form>
@@ -102,23 +143,22 @@
 <script>
     document.addEventListener('DOMContentLoaded', function() {
         const workflowSelect = document.getElementById('workflow_name');
-        const decentSamplerParamsDiv = document.getElementById('decentSamplerParams');
-        const instrumentNameInput = document.getElementById('instrument_name');
-        const instrumentAuthorInput = document.getElementById('instrument_author');
+        const sections = document.querySelectorAll('.workflow-config');
 
-        function toggleDecentSamplerParams() {
-            if (workflowSelect.value === 'decent_sampler_creation_workflow') {
-                decentSamplerParamsDiv.style.display = 'block';
-            } else {
-                decentSamplerParamsDiv.style.display = 'none';
-            }
+        function toggleWorkflowConfig() {
+            sections.forEach(function(section) {
+                const active = section.dataset.workflow === workflowSelect.value;
+                section.hidden = !active;
+                // Disabled inputs are not submitted, so only the selected
+                // workflow's parameters are posted.
+                section.querySelectorAll('input, textarea, select').forEach(function(el) {
+                    el.disabled = !active;
+                });
+            });
         }
 
-        // Initial call to set visibility based on default selected option
-        toggleDecentSamplerParams();
-
-        // Add event listener for changes to the workflow select
-        workflowSelect.addEventListener('change', toggleDecentSamplerParams);
+        toggleWorkflowConfig();
+        workflowSelect.addEventListener('change', toggleWorkflowConfig);
     });
 </script>
 {% endblock %}

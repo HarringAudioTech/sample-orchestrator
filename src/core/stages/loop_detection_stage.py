@@ -120,6 +120,7 @@ class LoopDetectionStage(AudioProcessingStage):
                         "confidence": sc.overall_score,
                         "source": "loop_detection",
                         "loop_scores": dataclasses.asdict(sc.scores),
+                        "issues": list(sc.issues),
                         "rank": sc.rank,
                         "duration_bars": sc.candidate.duration_bars,
                         "bpm": sc.candidate.bpm,

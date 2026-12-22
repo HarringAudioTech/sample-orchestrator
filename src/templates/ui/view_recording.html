@@ -2,6 +2,8 @@
 
 {% block title %}{{ title }} - Sample Orchestrator{% endblock %}
 
+{% set loop_analysis = recording.meta_data.get('loop_analysis') %}
+
 {% block content %}
 <div class="space-y-6">
     <div class="page-heading">
@@ -20,14 +22,104 @@
             </dl>
         </div>
     </section>
+
+    {% if loop_analysis %}
+    <section class="card">
+        <div class="panel-heading"><h2 class="text-lg">Loop Analysis</h2></div>
+        <div class="card-body space-y-4">
+            <dl class="detail-grid">
+                <div><dt>Detected BPM</dt><dd>{{ '%.1f'|format(loop_analysis.detected_bpm or 0) }}</dd></div>
+                <div><dt>Candidates Evaluated</dt><dd>{{ loop_analysis.candidate_count }}</dd></div>
+                <div><dt>Loops Selected</dt><dd>{{ loop_analysis.selected_count }}</dd></div>
+                <div><dt>Duration Analyzed</dt><dd>{{ '%.3f'|format(loop_analysis.duration or 0) }} s</dd></div>
+                <div><dt>Analysis Sample Rate</dt><dd>{{ loop_analysis.sample_rate }} Hz</dd></div>
+            </dl>
+
+            {% if loop_analysis.issues %}
+            <div>
+                <h3 class="text-sm font-semibold">Issues</h3>
+                <ul class="list-disc list-inside text-sm text-warning">
+                    {% for issue in loop_analysis.issues %}<li>{{ issue }}</li>{% endfor %}
+                </ul>
+            </div>
+            {% endif %}
+
+            {% if loop_analysis.families %}
+            <div>
+                <h3 class="text-sm font-semibold">Recurrence Families</h3>
+                <div class="table-region" role="region" aria-label="Loop recurrence families" tabindex="0">
+                <table class="table table-sm">
+                    <thead><tr><th>Family</th><th>Anchor</th><th>Representative</th><th>Members</th></tr></thead>
+                    <tbody>
+                        {% for family in loop_analysis.families %}
+                        <tr>
+                            <td class="font-mono text-xs">{{ family.family_id }}</td>
+                            <td class="font-mono text-xs">{{ family.anchor_candidate_id }}</td>
+                            <td class="font-mono text-xs">{{ family.representative_candidate_id }}</td>
+                            <td>{{ family.member_candidate_ids|length }}</td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+                </div>
+            </div>
+            {% endif %}
+
+            {% if loop_analysis.containments %}
+            <div>
+                <h3 class="text-sm font-semibold">Loop Containments</h3>
+                <div class="table-region" role="region" aria-label="Loop containment edges" tabindex="0">
+                <table class="table table-sm">
+                    <thead><tr><th>Parent</th><th>Child</th><th>Offset (s)</th><th>Duration Ratio</th></tr></thead>
+                    <tbody>
+                        {% for edge in loop_analysis.containments %}
+                        <tr>
+                            <td class="font-mono text-xs">{{ edge.parent_candidate_id }}</td>
+                            <td class="font-mono text-xs">{{ edge.child_candidate_id }}</td>
+                            <td>{{ '%.3f'|format(edge.offset_seconds) }}</td>
+                            <td>{{ '%.2f'|format(edge.duration_ratio) }}</td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+                </div>
+            </div>
+            {% endif %}
+        </div>
+    </section>
+    {% endif %}
+
     <h2 id="samples-heading">Samples</h2>
     {% if samples %}
     <div class="table-region" role="region" aria-labelledby="samples-heading" tabindex="0">
         <table class="table">
-            <thead><tr><th scope="col">ID</th><th scope="col">Name</th><th scope="col">File Path</th><th scope="col">Actions</th></tr></thead>
+            <thead><tr><th scope="col">ID</th><th scope="col">Name</th><th scope="col">Type</th><th scope="col">Loop Evaluation</th><th scope="col">Actions</th></tr></thead>
             <tbody>
                 {% for sample in samples %}
-                <tr><td>{{ sample.id }}</td><td>{{ sample.name }}</td><td class="font-mono text-xs">{{ sample.file_path }}</td><td><a href="{{ url_for('view_sample', project_id=recording.project_id, sample_id=sample.id) }}" class="btn btn-sm btn-outline" aria-label="View {{ sample.name }}">View</a></td></tr>
+                {% set meta = sample.meta_data %}
+                <tr>
+                    <td>{{ sample.id }}</td>
+                    <td>{{ sample.name }}</td>
+                    <td>{{ (sample.sample_type or 'one_shot')|replace('_', ' ')|title }}</td>
+                    <td>
+                        {% if meta.rank is defined and meta.rank is not none or meta.loop_scores %}
+                        <div class="flex flex-wrap gap-1">
+                            {% if meta.rank is defined and meta.rank is not none %}<span class="badge badge-primary">#{{ meta.rank }}</span>{% endif %}
+                            {% if meta.confidence is defined and meta.confidence is not none %}<span class="badge badge-secondary">{{ '%.0f'|format(meta.confidence * 100) }}%</span>{% endif %}
+                            {% if meta.bpm is defined and meta.bpm is not none %}<span class="badge badge-ghost">{{ '%.0f'|format(meta.bpm) }} BPM</span>{% endif %}
+                            {% if meta.duration_bars is defined and meta.duration_bars is not none %}<span class="badge badge-ghost">{{ '%.1f'|format(meta.duration_bars) }} bars</span>{% endif %}
+                            {% if meta.loop_relationships and meta.loop_relationships.family_id %}<span class="badge badge-accent">family</span>{% endif %}
+                            {% if meta.loop_relationships and meta.loop_relationships.children %}<span class="badge badge-accent">contains {{ meta.loop_relationships.children|length }}</span>{% endif %}
+                            {% if meta.issues %}<span class="badge badge-warning" title="{{ meta.issues|join('; ') }}">issues</span>{% endif %}
+                        </div>
+                        {% elif meta.confidence is defined and meta.confidence is not none %}
+                        <span class="badge badge-ghost">{{ '%.0f'|format(meta.confidence * 100) }}%</span>
+                        {% else %}
+                        <span class="text-base-content/50">—</span>
+                        {% endif %}
+                    </td>
+                    <td><a href="{{ url_for('view_sample', project_id=recording.project_id, sample_id=sample.id) }}" class="btn btn-sm btn-outline" aria-label="View {{ sample.name }}">View</a></td>
+                </tr>
                 {% endfor %}
             </tbody>
         </table>

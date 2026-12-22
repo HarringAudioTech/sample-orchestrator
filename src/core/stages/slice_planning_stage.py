@@ -4,6 +4,7 @@ This stage takes detected onsets and applies rules to determine optimal slice po
 for one-shots, loops, or other segment types based on project requirements.
 """
 
+import dataclasses
 import logging
 from typing import Any
 
@@ -155,6 +156,8 @@ class SlicePlanningStage(AudioProcessingStage):
                                 "rank": sc.rank,
                                 "duration_bars": sc.candidate.duration_bars,
                                 "bpm": sc.candidate.bpm,
+                                "loop_scores": dataclasses.asdict(sc.scores),
+                                "issues": list(sc.issues),
                                 "loop_relationships": result.relationship_metadata(
                                     sc.candidate
                                 ),
