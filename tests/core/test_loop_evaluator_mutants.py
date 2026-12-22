@@ -496,6 +496,17 @@ class TestSearchMutationContracts:
         assert stops == [budget]
         assert len(visited) <= 1, "Traversal continued after coverage filled the budget"
 
+    def test_final_family_labeling_allocates_no_occurrence_heaps(self) -> None:
+        """Regroup retained anchors without allocating unused recurrence storage."""
+        pool = _LoopCandidatePool(4, 0.97)
+        for i in range(4):
+            pool.add(_proposal(i * 2, tier=1 + i % 2))
+        with patch(f"{MOD}._BoundedLoopHeap", wraps=_BoundedLoopHeap) as heaps:
+            retained = pool.retained()
+        assert len(retained) == 4
+        assert len({c.family_id for c in retained}) == 2
+        heaps.assert_not_called()
+
     def test_family_quality_wins_after_a_regional_seed_uses_budget(self) -> None:
         """Mandatory regional coverage must not make low-quality families crowd out better ones."""
         pool = _LoopCandidatePool(4, 0.97)

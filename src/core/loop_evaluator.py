@@ -9,9 +9,10 @@ same evaluator pattern as vocal_chop_evaluator.py.
 import dataclasses
 import heapq
 import logging
+from collections.abc import Sequence
 from dataclasses import field
 from itertools import count
-from typing import Any
+from typing import Any, TypeVar
 
 import audioread
 import librosa
@@ -248,18 +249,27 @@ class _BoundedLoopHeap:
 
 
 @dataclasses.dataclass(eq=False)
-class _RecurrenceBucket:
-    """A fixed anchor prevents transitive similarity chains from merging motifs."""
+class _RecurrenceAnchor:
+    """A fixed acoustic anchor independent of occurrence retention."""
 
     anchor: _LoopProposal
+
+
+@dataclasses.dataclass(eq=False)
+class _RecurrenceBucket(_RecurrenceAnchor):
+    """A fixed anchor prevents transitive similarity chains from merging motifs."""
+
     occurrences: _BoundedLoopHeap
+
+
+_AnchorT = TypeVar("_AnchorT", bound=_RecurrenceAnchor)
 
 
 def _matching_family(
     proposal: _LoopProposal,
-    families: list[_RecurrenceBucket],
+    families: Sequence[_AnchorT],
     threshold: float,
-) -> tuple[_RecurrenceBucket | None, float | None]:
+) -> tuple[_AnchorT | None, float | None]:
     """Find the closest same-scale anchor without equating silence to recurrence."""
     if not np.any(proposal.descriptor):
         return None, None
@@ -354,7 +364,7 @@ class _LoopCandidatePool:
             for entries in queues:
                 if depth < len(entries):
                     take(entries[depth])
-        anchors: list[_RecurrenceBucket] = []
+        anchors: list[_RecurrenceAnchor] = []
         retained = sorted(
             chosen.values(), key=lambda proposal: proposal.priority, reverse=True
         )
@@ -363,7 +373,7 @@ class _LoopCandidatePool:
                 proposal, anchors, self.recurrence_similarity
             )
             if family is None:
-                family = _RecurrenceBucket(proposal, _BoundedLoopHeap(0))
+                family = _RecurrenceAnchor(proposal)
                 anchors.append(family)
                 similarity = 1.0 if np.any(proposal.descriptor) else None
             candidate = proposal.candidate
