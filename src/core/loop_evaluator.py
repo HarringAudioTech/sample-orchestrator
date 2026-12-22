@@ -502,6 +502,8 @@ class _BeatSpectrum:
         count = 0
         for k in range(1, len(self.lags) // lag + 1):
             center = k * lag
+            if center >= len(self.lags):
+                break  # pragma: no mutate — k*lag is monotonic, continue re-enters the same check
             lo = max(center - half, 0)
             hi = min(center + half + 1, len(self.lags))
             window = self.lags[lo:hi]

@@ -5,6 +5,7 @@ import json
 import os
 from unittest.mock import patch
 
+import librosa
 import numpy as np
 import pytest
 import soundfile as sf
@@ -791,6 +792,234 @@ class TestScoring:
         candidates = evaluator.detect_candidates(y, SR, bpm=120.0)
         scored = evaluator.score_candidates(candidates, y, SR)
         assert len(scored) == len(candidates)
+
+
+# ---------------------------------------------------------------------------
+# Beat spectrum and median-template edge cases
+# ---------------------------------------------------------------------------
+
+
+class TestBeatSpectrumEdges:
+    """Exercise failure and boundary paths in the REPET-style beat spectrum."""
+
+    def test_mel_failure_yields_empty_spectrum(self) -> None:
+        """A spectrogram failure must degrade to neutral scoring, not raise."""
+        from src.core.loop_evaluator import _BeatSpectrum
+
+        for error in (RuntimeError, ValueError, librosa.ParameterError):
+            with patch(
+                "src.core.loop_evaluator.librosa.feature.melspectrogram",
+                side_effect=error("analysis failed"),
+            ):
+                spectrum = _BeatSpectrum(np.ones(8000), 8000)
+            assert len(spectrum.lags) == 1
+            assert spectrum.lag_excess(1) == 0.0
+            assert spectrum.reference_excess() == 0.0
+
+    @pytest.mark.parametrize("length", [0, 1, 100])
+    def test_too_few_frames_yields_empty_spectrum(self, length: int) -> None:
+        """Audio shorter than two spectrogram frames has no measurable lag."""
+        from src.core.loop_evaluator import _BeatSpectrum
+
+        spectrum = _BeatSpectrum(np.zeros(length), 8000)
+        assert len(spectrum.lags) <= 1
+        assert spectrum.lag_excess(1) == 0.0
+        assert spectrum.reference_excess() == 0.0
+
+    def test_silence_yields_zero_lags(self) -> None:
+        """A silent recording normalizes to zeros instead of dividing by zero."""
+        from src.core.loop_evaluator import _BeatSpectrum
+
+        spectrum = _BeatSpectrum(np.zeros(8000 * 4), 8000)
+        assert not np.any(spectrum.lags)
+        assert spectrum.reference_excess() == 0.0
+
+    def test_nan_lag_zero_normalizes_to_zeros(self) -> None:
+        """NaN autocorrelation cannot propagate NaN into lag scores."""
+        from src.core.loop_evaluator import _BeatSpectrum
+
+        with patch(
+            "src.core.loop_evaluator.librosa.feature.melspectrogram",
+            return_value=np.full((32, 10), np.nan),
+        ):
+            spectrum = _BeatSpectrum(np.ones(8000), 8000)
+        assert not np.any(spectrum.lags)
+        assert spectrum.lag_excess(2) == 0.0
+        assert spectrum.reference_excess() == 0.0
+
+    def test_lag_excess_rejects_out_of_range_lags(self) -> None:
+        """Lags below one frame or beyond the signal cannot accumulate energy."""
+        from src.core.loop_evaluator import _BeatSpectrum
+
+        spectrum = _BeatSpectrum(_click_track(120.0, 8.0, 8000), 8000)
+        for lag in (0, -3, len(spectrum.lags), len(spectrum.lags) + 10):
+            assert spectrum.lag_excess(lag) == 0.0
+
+    def test_lag_excess_skips_multiple_beyond_signal_end(self) -> None:
+        """A multiple landing exactly at the lag count is out of bounds."""
+        from src.core.loop_evaluator import _BeatSpectrum
+
+        spectrum = _BeatSpectrum(np.ones(8000), 8000)
+        spectrum.lags = np.zeros(8)
+        spectrum.lags[4] = 1.0
+        # lag 4: k=1 centers on the peak, k=2 lands at index 8 and is skipped.
+        # Window lags[1:8], half = 3: peak 1.0, mean 1/7, alignment 1.0.
+        assert spectrum.lag_excess(4) == pytest.approx(1.0 - 1.0 / 7.0)
+
+    def test_reference_excess_memoized(self) -> None:
+        """The reference scan runs once even though scoring calls it per candidate."""
+        from src.core.loop_evaluator import _BeatSpectrum
+
+        spectrum = _BeatSpectrum(_click_track(120.0, 8.0, 8000), 8000)
+        first = spectrum.reference_excess()
+        spectrum.lags[:] = 0.0  # would change the result if recomputed
+        assert spectrum.reference_excess() == first
+
+    def test_score_periodic_recurrence_subframe_lag_is_neutral(self, evaluator) -> None:
+        """A candidate shorter than one hop cannot be measured against lags."""
+        from src.core.loop_evaluator import _BeatSpectrum
+
+        spectrum = _BeatSpectrum(_click_track(120.0, 8.0, 8000), 8000)
+        c = LoopEvaluator._make_candidate(0, 0.01, 8000, 120.0, 2.0)
+        assert evaluator._score_periodic_recurrence(c, spectrum) == pytest.approx(0.3)
+
+    def test_score_periodic_recurrence_beyond_signal_is_neutral(
+        self, evaluator
+    ) -> None:
+        """A candidate longer than the recording has no measurable multiples."""
+        from src.core.loop_evaluator import _BeatSpectrum
+
+        spectrum = _BeatSpectrum(_click_track(120.0, 8.0, 8000), 8000)
+        c = LoopEvaluator._make_candidate(0, 100.0, 8000, 120.0, 2.0)
+        assert evaluator._score_periodic_recurrence(c, spectrum) == pytest.approx(0.3)
+
+    def test_score_periodic_recurrence_flat_spectrum_is_neutral(
+        self, evaluator
+    ) -> None:
+        """When no period achieves positive excess, scoring stays neutral."""
+        from src.core.loop_evaluator import _BeatSpectrum
+
+        spectrum = _BeatSpectrum(np.zeros(8000 * 4), 8000)
+        c = LoopEvaluator._make_candidate(0, 2.0, 8000, 120.0, 2.0)
+        assert evaluator._score_periodic_recurrence(c, spectrum) == pytest.approx(0.3)
+
+    def test_score_candidates_builds_one_spectrum_for_all(self, evaluator) -> None:
+        """The expensive beat spectrum is shared across a scoring batch."""
+        from src.core.loop_evaluator import _BeatSpectrum
+
+        y = _click_track(120.0, 8.0)
+        candidates = evaluator.detect_candidates(y, SR, bpm=120.0)
+        if not candidates:
+            pytest.skip("No candidates produced")
+        with patch(
+            "src.core.loop_evaluator._BeatSpectrum", wraps=_BeatSpectrum
+        ) as factory:
+            evaluator.score_candidates(candidates, y, SR)
+        assert factory.call_count == 1
+
+    def test_score_candidate_builds_spectrum_when_not_provided(self, evaluator) -> None:
+        """Single-candidate scoring still produces a valid periodic_recurrence."""
+        y = _click_track(120.0, 8.0)
+        candidates = evaluator.detect_candidates(y, SR, bpm=120.0)
+        if not candidates:
+            pytest.skip("No candidates produced")
+        beat_times = evaluator._get_beat_times(y, SR)
+        scored = evaluator.score_candidate(candidates[0], y, SR, beat_times)
+        assert 0.0 <= scored.scores.periodic_recurrence <= 1.0
+
+
+class TestMedianTemplateEdges:
+    """Exercise eviction and degenerate paths in the median family model."""
+
+    @staticmethod
+    def _proposal(index: int, descriptor: np.ndarray):
+        from src.core.loop_evaluator import _LoopProposal
+
+        return _LoopProposal(
+            candidate=LoopEvaluator._make_candidate(
+                index * 2, index * 2 + 2, 100, 120, 2
+            ),
+            descriptor=descriptor,
+            coarse_score=0.9,
+            duration_tier=1,
+            region=0,
+        )
+
+    def test_ejected_zero_descriptor_reports_no_similarity(self) -> None:
+        """An ejected silent member cannot claim similarity to itself."""
+        from src.core.loop_evaluator import _LoopCandidatePool
+
+        group = [
+            self._proposal(0, np.array([1.0, 0.0])),
+            self._proposal(1, np.array([1.0, 0.0])),
+            self._proposal(2, np.zeros(2)),
+        ]
+        pool = _LoopCandidatePool(12, recurrence_similarity=0.97)
+        pool._apply_median_template(group)
+        assert (
+            group[2].candidate.family_id == f"family:{group[2].candidate.candidate_id}"
+        )
+        assert group[2].candidate.family_similarity is None
+        assert group[2].candidate.recurrence_count == 1
+        assert all(item.candidate.recurrence_count == 2 for item in group[:2])
+
+    def test_partial_ejection_recounts_remaining_members(self) -> None:
+        """A four-member family losing one outlier recounts three, not four."""
+        from src.core.loop_evaluator import _LoopCandidatePool
+
+        group = [
+            self._proposal(0, np.array([1.0, 0.0])),
+            self._proposal(1, np.array([1.0, 0.0])),
+            self._proposal(2, np.array([1.0, 0.0])),
+            self._proposal(3, np.array([0.0, 1.0])),
+        ]
+        pool = _LoopCandidatePool(12, recurrence_similarity=0.97)
+        pool._apply_median_template(group)
+        assert [item.candidate.recurrence_count for item in group] == [3, 3, 3, 1]
+        assert all(
+            item.candidate.family_similarity == pytest.approx(1.0) for item in group[:3]
+        )
+
+    def test_consensus_group_keeps_all_members(self) -> None:
+        """Members consistent with the median template are all retained."""
+        from src.core.loop_evaluator import _LoopCandidatePool
+
+        group = [
+            self._proposal(0, np.array([1.0, 0.0])),
+            self._proposal(1, np.array([0.99, 0.1])),
+            self._proposal(2, np.array([0.99, -0.1])),
+        ]
+        pool = _LoopCandidatePool(12, recurrence_similarity=0.97)
+        pool._apply_median_template(group)
+        assert all(item.candidate.recurrence_count == 3 for item in group)
+        assert all(
+            item.candidate.family_similarity is not None
+            and item.candidate.family_similarity >= 0.97
+            for item in group
+        )
+
+    def test_pair_groups_skip_median_pass(self) -> None:
+        """Two members cannot form a median, so their fields stay untouched."""
+        from src.core.loop_evaluator import _LoopCandidatePool
+
+        group = [
+            self._proposal(0, np.array([1.0, 0.0])),
+            self._proposal(1, np.array([0.0, 1.0])),
+        ]
+        for item in group:
+            item.candidate.family_similarity = 0.97
+            item.candidate.recurrence_count = 2
+        pool = _LoopCandidatePool(12, recurrence_similarity=0.97)
+        pool._apply_median_template(group)
+        assert all(item.candidate.family_similarity == 0.97 for item in group)
+        assert all(item.candidate.recurrence_count == 2 for item in group)
+
+    def test_empty_group_is_a_noop(self) -> None:
+        """An empty member list cannot reach the median computation."""
+        from src.core.loop_evaluator import _LoopCandidatePool
+
+        pool = _LoopCandidatePool(12, recurrence_similarity=0.97)
+        pool._apply_median_template([])
 
 
 # ---------------------------------------------------------------------------
