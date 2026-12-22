@@ -382,6 +382,61 @@ class TestSearchMutationContracts:
         heaps += [family.occurrences for family in pool.families]
         assert sum(len(heap.best()) for heap in heaps) <= 6 * budget + 13
 
+    def test_search_describes_only_source_contained_intervals(self) -> None:
+        """Reject out-of-source beat pairs instead of clamping them into edge regions."""
+        evaluator = LoopEvaluator(min_loop_duration=2, max_loop_duration=2)
+        with (
+            patch.object(
+                evaluator, "_get_beat_times", return_value=np.array([-2, 0, 2, 4, 6, 8])
+            ),
+            patch(f"{MOD}._LoopSearchFeatures") as features,
+        ):
+            features.return_value.describe.return_value = (np.array([1.0, 0.0]), 1.0)
+            retained = evaluator.detect_candidates(np.zeros(400), 100, 120)
+        assert {(c.start_sample, c.end_sample) for c in retained} == {
+            (0, 200),
+            (200, 400),
+        }
+        assert features.return_value.describe.call_count == 2
+
+    @pytest.mark.parametrize(
+        "beats",
+        [
+            [-6.0, -4.0, -2.0, 0.0],
+            [4.0, 6.0, 8.0, 10.0],
+            [float("nan")] * 4,
+            [float("inf")] * 4,
+        ],
+    )
+    def test_invalid_beat_intervals_never_allocate_features(
+        self, beats: list[float]
+    ) -> None:
+        """Entirely invalid timelines return an empty inventory without running DSP."""
+        evaluator = LoopEvaluator(min_loop_duration=2, max_loop_duration=2)
+        with (
+            patch.object(evaluator, "_get_beat_times", return_value=np.array(beats)),
+            patch(f"{MOD}._LoopSearchFeatures") as features,
+        ):
+            features.return_value.describe.return_value = (np.array([1.0, 0.0]), 1.0)
+            assert evaluator.detect_candidates(np.zeros(400), 100, 120) == []
+        features.assert_not_called()
+
+    def test_subsample_intervals_are_not_retained_as_empty_loops(self) -> None:
+        """Positive time intervals still need at least one source sample."""
+        evaluator = LoopEvaluator(min_loop_duration=0.0005, max_loop_duration=0.0005)
+        with (
+            patch.object(
+                evaluator,
+                "_get_beat_times",
+                return_value=np.array([0, 0.0005, 0.001, 0.0015, 0.002]),
+            ),
+            patch(f"{MOD}._LoopSearchFeatures") as features,
+        ):
+            features.return_value.describe.return_value = (np.array([1.0, 0.0]), 1.0)
+            retained = evaluator.detect_candidates(np.zeros(2), 1000, 480000)
+        assert {(c.start_sample, c.end_sample) for c in retained} == {(0, 1), (1, 2)}
+        assert features.return_value.describe.call_count == 2
+
     def test_source_timeline_is_partitioned_into_eight_equal_regions(self) -> None:
         """Source positions, rather than encounter order or loop length, choose regions."""
         evaluator = LoopEvaluator(
@@ -1896,7 +1951,7 @@ class TestSurvivorKillsRound3:
         # 8 beats 0.5s apart (120bpm): 1-bar=2s pairs are 4 beats apart
         beats = np.arange(16) * 0.5
         mocker.patch.object(ev, "_get_beat_times", return_value=beats)
-        cands = ev.detect_candidates(np.zeros(1), SR, 120.0)
+        cands = ev.detect_candidates(np.zeros(int(beats[-1] * SR) + 1), SR, 120.0)
         # i+2 mutant drops all j=i+1 pairs; assert adjacent-beat durations exist
         durs = {round(c.duration, 3) for c in cands}
         assert 2.0 in durs  # 4-beat gap = 1 bar at 120bpm
@@ -1909,14 +1964,14 @@ class TestSurvivorKillsRound3:
         # 120bpm → bar 2s; tol=0.3 → lower bound 1.7; pair (0.0,1.7) dur==1.7
         # real `dur < 1.7` skips → dur==1.7 kept; `<=` mutant drops it
         mocker.patch.object(ev, "_get_beat_times", return_value=beats)
-        cands = ev.detect_candidates(np.zeros(1), SR, 120.0)
+        cands = ev.detect_candidates(np.zeros(int(beats[-1] * SR) + 1), SR, 120.0)
         assert any(c.start_time == 0.0 and c.end_time == 1.7 for c in cands)
 
     def test_detect_target_dur_is_bar_multiple(self, mocker):
         ev = LoopEvaluator()
         beats = np.arange(20) * 0.5
         mocker.patch.object(ev, "_get_beat_times", return_value=beats)
-        cands = ev.detect_candidates(np.zeros(1), SR, 120.0)
+        cands = ev.detect_candidates(np.zeros(int(beats[-1] * SR) + 1), SR, 120.0)
         # 1-bar target is 2.0s; `n_bars / bar_duration` mutant = 0.5s pairs
         pairs = {(c.start_time, c.end_time) for c in cands}
         assert (0.0, 2.0) in pairs
@@ -1927,7 +1982,7 @@ class TestSurvivorKillsRound3:
         ev = LoopEvaluator(max_raw_candidates=2)
         beats = np.arange(40) * 0.5
         mocker.patch.object(ev, "_get_beat_times", return_value=beats)
-        cands = ev.detect_candidates(np.zeros(1), SR, 120.0)
+        cands = ev.detect_candidates(np.zeros(int(beats[-1] * SR) + 1), SR, 120.0)
         assert len(cands) == 2  # `>=` stops at exactly 2; `>` lets a third in
 
     def test_max_raw_candidates_boundary_fallback_grid(self, mocker):

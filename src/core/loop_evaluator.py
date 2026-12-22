@@ -472,11 +472,15 @@ class LoopEvaluator:
         def offer(start: float, end: float, duration_tier: int) -> None:
             """Describe a proposal once and share it across bounded heap tiers."""
             nonlocal features
+            if not (0 <= start and end <= audio_duration):
+                return
+            candidate = self._make_candidate(start, end, sr, bpm, bar_duration)
+            if candidate.end_sample <= candidate.start_sample:
+                return
             if features is None:
                 features = _LoopSearchFeatures(y, sr)
-            candidate = self._make_candidate(start, end, sr, bpm, bar_duration)
             descriptor, boundary_score = features.describe(candidate)
-            region = min(7, max(0, int(start / max(audio_duration, 1e-8) * 8)))
+            region = int(start / max(audio_duration, 1e-8) * 8)
             pool.add(
                 _LoopProposal(
                     candidate=candidate,
