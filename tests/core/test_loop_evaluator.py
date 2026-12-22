@@ -611,6 +611,52 @@ class TestHeuristics:
         loop = np.zeros(64)
         assert evaluator._score_boundary_masking(loop, SR) == pytest.approx(0.3)
 
+    def test_repetition_support_saturates_at_three_occurrences(self, evaluator):
+        """Three or more retained occurrences give full support, REPET-style."""
+        c = LoopEvaluator._make_candidate(0, 2, SR, 120.0, 2.0)
+        for count, expected in [(0, 0.0), (1, 1 / 3), (2, 2 / 3), (3, 1.0), (7, 1.0)]:
+            c.recurrence_count = count
+            assert evaluator._score_repetition_support(c) == pytest.approx(expected)
+
+    def test_detected_family_members_report_recurrence_count(self, evaluator):
+        """Retained occurrences of one motif share a count; singletons report 1."""
+        sr = 8000
+        motif = np.concatenate(
+            [_sine_wave(frequency, 0.5, sr) for frequency in (220, 330, 440, 660)]
+        )
+        other = np.concatenate(
+            [_sine_wave(frequency, 0.5, sr) for frequency in (660, 440, 330, 220)]
+        )
+        audio = np.concatenate([motif, motif, motif, other])
+        with patch.object(evaluator, "_get_beat_times", return_value=np.array([])):
+            candidates = evaluator.detect_candidates(audio, sr, 120.0)
+        by_bounds = {(c.start_time, c.end_time): c for c in candidates}
+        family_members = [
+            by_bounds[key]
+            for key in [(0.0, 2.0), (2.0, 4.0), (4.0, 6.0)]
+            if key in by_bounds
+        ]
+        assert len(family_members) >= 2
+        assert all(c.recurrence_count == len(family_members) for c in family_members)
+        if (6.0, 8.0) in by_bounds:
+            assert by_bounds[(6.0, 8.0)].recurrence_count == 1
+
+    def test_repetition_support_flows_into_overall_score(self, evaluator):
+        """A recurring candidate outscores an identical non-recurring one."""
+        y = _click_track(120.0, 8.0)
+        candidates = evaluator.detect_candidates(y, SR, bpm=120.0)
+        if not candidates:
+            pytest.skip("No candidates produced")
+        beat_times = evaluator._get_beat_times(y, SR)
+        recurring = candidates[0]
+        lone = dataclasses.replace(recurring, recurrence_count=1, family_id=None)
+        recurring.recurrence_count = 3
+        score_recurring = evaluator.score_candidate(recurring, y, SR, beat_times)
+        score_lone = evaluator.score_candidate(lone, y, SR, beat_times)
+        assert score_recurring.scores.repetition_support == 1.0
+        assert score_lone.scores.repetition_support == pytest.approx(1 / 3)
+        assert score_recurring.overall_score > score_lone.overall_score
+
     def test_default_weights_sum_to_one(self):
         total = sum(LoopEvaluator().weights.values())
         assert total == pytest.approx(1.0)

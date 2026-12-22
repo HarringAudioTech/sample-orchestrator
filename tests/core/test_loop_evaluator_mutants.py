@@ -1073,13 +1073,14 @@ class TestConstants:
     def test_default_weights_exact(self):
         assert DEFAULT_WEIGHTS == {
             "beat_alignment": 0.15,
-            "spectral_similarity": 0.20,
+            "spectral_similarity": 0.15,
             "duration_quantization": 0.15,
             "zero_crossing_cleanliness": 0.05,
             "rms_energy_consistency": 0.10,
             "onset_regularity": 0.05,
             "spectral_stability": 0.10,
-            "boundary_masking": 0.20,
+            "boundary_masking": 0.15,
+            "repetition_support": 0.10,
         }
 
     def test_heuristic_scores_defaults_zero(self):
@@ -1108,7 +1109,7 @@ class TestConstants:
     def test_weights_update(self):
         ev = LoopEvaluator(weights={"beat_alignment": 0.99})
         assert ev.weights["beat_alignment"] == 0.99
-        assert ev.weights["spectral_similarity"] == 0.20
+        assert ev.weights["spectral_similarity"] == 0.15
 
 
 class TestCosineSimilarity:

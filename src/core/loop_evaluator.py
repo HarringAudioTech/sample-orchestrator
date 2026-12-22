@@ -26,13 +26,14 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_WEIGHTS: dict[str, float] = {
     "beat_alignment": 0.15,
-    "spectral_similarity": 0.20,
+    "spectral_similarity": 0.15,
     "duration_quantization": 0.15,
     "zero_crossing_cleanliness": 0.05,
     "rms_energy_consistency": 0.10,
     "onset_regularity": 0.05,
     "spectral_stability": 0.10,
-    "boundary_masking": 0.20,
+    "boundary_masking": 0.15,
+    "repetition_support": 0.10,
 }
 
 
@@ -50,6 +51,7 @@ class LoopCandidate:
     family_id: str | None = None
     family_anchor_id: str | None = None
     family_similarity: float | None = None
+    recurrence_count: int = 1  # retained occurrences sharing the family anchor
 
     @property
     def candidate_id(self) -> str:
@@ -93,6 +95,7 @@ class LoopHeuristicScores:
     onset_regularity: float = 0.0
     spectral_stability: float = 0.0
     boundary_masking: float = 0.0
+    repetition_support: float = 0.0
 
 
 @dataclasses.dataclass
@@ -368,6 +371,7 @@ class _LoopCandidatePool:
         retained = sorted(
             chosen.values(), key=lambda proposal: proposal.priority, reverse=True
         )
+        members: dict[int, list[_LoopProposal]] = {}
         for proposal in retained:
             family, similarity = _matching_family(
                 proposal, anchors, self.recurrence_similarity
@@ -380,6 +384,10 @@ class _LoopCandidatePool:
             candidate.family_anchor_id = family.anchor.candidate.candidate_id
             candidate.family_id = f"family:{candidate.family_anchor_id}"
             candidate.family_similarity = similarity
+            members.setdefault(id(family), []).append(proposal)
+        for group in members.values():
+            for proposal in group:
+                proposal.candidate.recurrence_count = len(group)
         return [proposal.candidate for proposal in retained]
 
 
@@ -569,6 +577,7 @@ class LoopEvaluator:
         s.onset_regularity = self._score_onset_regularity(loop_audio, sr)
         s.spectral_stability = self._score_spectral_stability(loop_audio, sr)
         s.boundary_masking = self._score_boundary_masking(loop_audio, sr)
+        s.repetition_support = self._score_repetition_support(candidate)
 
         overall = sum(
             self.weights[name] * getattr(s, name) for name in dataclasses.asdict(s)
@@ -993,6 +1002,17 @@ class LoopEvaluator:
         attack = float(env[:n_edge].max())
         truncation = float(env[-n_edge:].max())
         return _clamp(0.2 + 0.8 * attack - 0.4 * truncation)
+
+    @staticmethod
+    def _score_repetition_support(candidate: LoopCandidate) -> float:
+        """Score confidence from retained same-scale recurrences.
+
+        Like REPET's requirement of at least three cycles before trusting a
+        repeating model, support saturates at three retained occurrences. A
+        unique candidate still scores 1/3 because the bounded inventory is not
+        an exhaustive count of repetitions in the recording.
+        """
+        return _clamp(min(candidate.recurrence_count, 3) / 3.0)
 
     # ------------------------------------------------------------------
     # Utility
