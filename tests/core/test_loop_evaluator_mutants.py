@@ -575,12 +575,17 @@ class TestSearchMutationContracts:
 class TestSearchFeatureMutationContracts:
     """Compare prefix-sum descriptors against direct slicing and averaging."""
 
+    @pytest.mark.parametrize("reverse_frames", [False, True])
     @pytest.mark.parametrize(
         "start, end", [(0, 8192), (133, 4567), (10239, 10240), (10750, 10751)]
     )
-    def test_descriptor_matches_direct_phase_means(self, start: int, end: int) -> None:
+    def test_descriptor_matches_direct_phase_means(
+        self, start: int, end: int, reverse_frames: bool
+    ) -> None:
         """The oracle averages original amplitudes, without using prefix sums."""
         amplitudes = np.arange(1, 337, dtype=np.float64).reshape(16, 21)
+        if reverse_frames:
+            amplitudes = amplitudes[:, ::-1]
         audio = np.zeros(max(10240, end))
         with patch(
             f"{MOD}.librosa.feature.melspectrogram", return_value=amplitudes**2

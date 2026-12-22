@@ -404,7 +404,7 @@ class _LoopSearchFeatures:
         right = np.maximum(boundaries[1:], left + 1)
         bands = (self.prefix[:, right] - self.prefix[:, left]) / (right - left)
         boundary_score = _cosine_similarity(bands[:, 0], bands[:, -1])
-        descriptor = bands.reshape(-1)
+        descriptor = bands.ravel()
         norm = float(np.linalg.norm(descriptor))
         if norm > 1e-8:
             descriptor = descriptor / norm
