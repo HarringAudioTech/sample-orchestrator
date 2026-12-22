@@ -729,7 +729,7 @@ class LoopEvaluator:
                 issues=[f"Failed to load audio: {e}"],
             )
 
-        sr = sr_loaded
+        sr = int(sr_loaded)
         audio_duration = len(y) / sr
 
         # Detect BPM
@@ -950,7 +950,7 @@ class LoopEvaluator:
         mean_energy = np.mean(S) + 1e-10
         normalised_flux = flux / mean_energy
 
-        return _clamp(1.0 - normalised_flux)
+        return _clamp(float(1.0 - normalised_flux))
 
     def _score_boundary_masking(
         self,

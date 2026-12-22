@@ -6,7 +6,11 @@ synthetic audio exercises end-to-end detection, scoring, and selection.
 
 import dataclasses
 import json
+import shutil
+import subprocess
+import sys
 from collections.abc import Iterator
+from pathlib import Path
 from typing import get_type_hints
 from unittest.mock import patch
 
@@ -71,6 +75,36 @@ def _proposal(
         tier,
         region,
     )
+
+
+class TestStaticAnnotations:
+    """Validate non-executed annotations with an installed static checker."""
+
+    @pytest.mark.skipif(
+        shutil.which("pyright") is None,
+        reason="Static mutation validation requires a preinstalled Pyright executable",
+    )
+    def test_static_annotations_are_valid(self) -> None:
+        """Check the actual evaluator source, including function-local annotations."""
+        root = Path(__file__).resolve().parents[2]
+        result = subprocess.run(
+            [
+                "pyright",
+                "--pythonpath",
+                sys.executable,
+                "--pythonversion",
+                "3.12",
+                "--level",
+                "error",
+                str(root / "src/core/loop_evaluator.py"),
+            ],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
 
 
 class TestSearchMutationContracts:
@@ -1166,6 +1200,19 @@ class TestSelectBest:
 
 
 class TestEvaluate:
+    def test_loaded_integral_float_sample_rate_is_normalized(self) -> None:
+        """Keep the public sample-rate field integral when the loader returns a float."""
+        evaluator = LoopEvaluator()
+        with (
+            patch(f"{MOD}.librosa.load", return_value=(np.zeros(100), 8000.0)),
+            patch.object(evaluator, "_detect_bpm", return_value=120.0),
+            patch.object(evaluator, "detect_candidates", return_value=[]),
+        ):
+            result = evaluator.evaluate("source.wav")
+        assert type(result.sample_rate) is int
+        assert result.sample_rate == 8000
+        assert result.duration == 0.0125
+
     def test_load_failure_fields(self):
         ev = LoopEvaluator()
         r = ev.evaluate("/nonexistent/x.wav")
