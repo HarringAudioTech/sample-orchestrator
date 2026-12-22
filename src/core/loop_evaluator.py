@@ -26,14 +26,15 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_WEIGHTS: dict[str, float] = {
     "beat_alignment": 0.15,
-    "spectral_similarity": 0.15,
+    "spectral_similarity": 0.10,
     "duration_quantization": 0.15,
     "zero_crossing_cleanliness": 0.05,
     "rms_energy_consistency": 0.10,
     "onset_regularity": 0.05,
     "spectral_stability": 0.10,
-    "boundary_masking": 0.15,
+    "boundary_masking": 0.10,
     "repetition_support": 0.10,
+    "periodic_recurrence": 0.10,
 }
 
 
@@ -96,6 +97,7 @@ class LoopHeuristicScores:
     spectral_stability: float = 0.0
     boundary_masking: float = 0.0
     repetition_support: float = 0.0
+    periodic_recurrence: float = 0.0
 
 
 @dataclasses.dataclass
@@ -388,7 +390,40 @@ class _LoopCandidatePool:
         for group in members.values():
             for proposal in group:
                 proposal.candidate.recurrence_count = len(group)
+            self._apply_median_template(group)
         return [proposal.candidate for proposal in retained]
+
+    def _apply_median_template(self, group: list[_LoopProposal]) -> None:
+        """Re-verify ≥3-member families against a REPET-style median model.
+
+        The element-wise median of member descriptors is robust to a varying
+        foreground, so it is a better consensus template than any single anchor.
+        Members below the similarity threshold are ejected as singletons rather
+        than allowed to claim a recurrence they do not share.
+        """
+        if len(group) < 3:
+            return
+        template = np.median(np.stack([p.descriptor for p in group]), axis=0)
+        norm = float(np.linalg.norm(template))
+        if norm <= 1e-8:
+            return
+        template /= norm
+        kept: list[_LoopProposal] = []
+        for proposal in group:
+            similarity = _clamp(float(np.dot(proposal.descriptor, template)))
+            if similarity >= self.recurrence_similarity:
+                proposal.candidate.family_similarity = similarity
+                kept.append(proposal)
+            else:
+                candidate = proposal.candidate
+                candidate.family_anchor_id = candidate.candidate_id
+                candidate.family_id = f"family:{candidate.candidate_id}"
+                candidate.family_similarity = (
+                    1.0 if np.any(proposal.descriptor) else None
+                )
+                candidate.recurrence_count = 1
+        for proposal in kept:
+            proposal.candidate.recurrence_count = len(kept)
 
 
 class _LoopSearchFeatures:
@@ -419,6 +454,77 @@ class _LoopSearchFeatures:
         else:
             descriptor = np.zeros_like(descriptor)
         return descriptor, boundary_score
+
+
+class _BeatSpectrum:
+    """REPET-style acoustic self-similarity over lag time (a beat spectrum).
+
+    The per-band autocorrelation of the power spectrogram is averaged over
+    bands and normalized at lag 0, so periodically repeating structure appears
+    as peaks at the repeating lag and its integer multiples.
+    """
+
+    def __init__(self, y: np.ndarray, sr: int, hop: int = 512) -> None:
+        """Compute the normalized beat spectrum once for a whole recording."""
+        self.hop = hop
+        self.sr = sr
+        try:
+            spectrum = librosa.feature.melspectrogram(
+                y=y, sr=sr, n_mels=32, hop_length=hop
+            )
+        except (RuntimeError, ValueError, librosa.ParameterError):
+            spectrum = np.zeros((1, 1))
+        frames = spectrum.shape[1]
+        if frames < 2:
+            self.lags = np.zeros(1)
+        else:
+            size = 2 * frames
+            fft = np.fft.rfft(spectrum, n=size, axis=1)
+            autocorr = np.fft.irfft(fft * np.conj(fft), n=size, axis=1)[:, :frames]
+            lags = autocorr.mean(axis=0)
+            self.lags = lags / lags[0] if lags[0] > 0 else np.zeros(frames)
+        self._reference: float | None = None
+
+    def lag_excess(self, lag: int) -> float:
+        """Return mean peak energy at integer multiples of ``lag`` in frames.
+
+        Each multiple contributes its neighborhood peak minus the neighborhood
+        mean, weighted by how close that peak lands to the exact multiple, so a
+        lag that merely grazes a true period's peaks accumulates far less than
+        the period itself. A flat spectrum or an out-of-range lag yields 0.0.
+        The ±lag/4 + 2-frame window tolerates the small timing deviations REPET
+        expects from tempo drift.
+        """
+        if lag < 1 or lag >= len(self.lags):
+            return 0.0
+        half = max(lag // 4, 1) + 2
+        total = 0.0
+        count = 0
+        for k in range(1, len(self.lags) // lag + 1):
+            center = k * lag
+            lo = max(center - half, 0)
+            hi = min(center + half + 1, len(self.lags))
+            window = self.lags[lo:hi]
+            offset = abs(int(np.argmax(window)) + lo - center)
+            alignment = 1.0 - offset / (half + 1)
+            total += max(0.0, float(window.max()) - float(window.mean())) * alignment
+            count += 1
+        return total / count if count else 0.0
+
+    def reference_excess(self) -> float:
+        """Return the strongest achievable lag excess across plausible periods.
+
+        Like REPET, periods are limited to those allowing at least three cycles
+        within the reliable first 3/4 of lags, avoiding both lower-order and
+        higher-order period errors.
+        """
+        if self._reference is None:
+            usable = len(self.lags) * 3 // 4
+            self._reference = max(
+                (self.lag_excess(p) for p in range(1, usable // 3 + 1)),
+                default=0.0,
+            )
+        return self._reference
 
 
 # ---------------------------------------------------------------------------
@@ -554,6 +660,7 @@ class LoopEvaluator:
         y: np.ndarray,
         sr: int,
         beat_times: np.ndarray,
+        beat_spectrum: _BeatSpectrum | None = None,
     ) -> ScoredLoopCandidate:
         """Score a single candidate using all heuristics."""
         s = LoopHeuristicScores()
@@ -563,6 +670,9 @@ class LoopEvaluator:
         if len(loop_audio) == 0:
             issues.append("Empty loop audio")
             return ScoredLoopCandidate(candidate=candidate, scores=s, issues=issues)
+
+        if beat_spectrum is None:
+            beat_spectrum = _BeatSpectrum(y, sr)
 
         s.beat_alignment = self._score_beat_alignment(candidate, beat_times)
         s.spectral_similarity = self._score_spectral_similarity(loop_audio, sr)
@@ -578,6 +688,9 @@ class LoopEvaluator:
         s.spectral_stability = self._score_spectral_stability(loop_audio, sr)
         s.boundary_masking = self._score_boundary_masking(loop_audio, sr)
         s.repetition_support = self._score_repetition_support(candidate)
+        s.periodic_recurrence = self._score_periodic_recurrence(
+            candidate, beat_spectrum
+        )
 
         overall = sum(
             self.weights[name] * getattr(s, name) for name in dataclasses.asdict(s)
@@ -599,7 +712,11 @@ class LoopEvaluator:
     ) -> list[ScoredLoopCandidate]:
         """Score a list of candidates."""
         beat_times = self._get_beat_times(y, sr)
-        return [self.score_candidate(c, y, sr, beat_times) for c in candidates]
+        beat_spectrum = _BeatSpectrum(y, sr)
+        return [
+            self.score_candidate(c, y, sr, beat_times, beat_spectrum)
+            for c in candidates
+        ]
 
     # ------------------------------------------------------------------
     # Selection (pick best N)
@@ -1013,6 +1130,26 @@ class LoopEvaluator:
         an exhaustive count of repetitions in the recording.
         """
         return _clamp(min(candidate.recurrence_count, 3) / 3.0)
+
+    @staticmethod
+    def _score_periodic_recurrence(
+        candidate: LoopCandidate,
+        beat_spectrum: _BeatSpectrum,
+    ) -> float:
+        """Score the candidate's lag against the beat spectrum's strongest period.
+
+        Following REPET's Algorithm 1, the mean peak energy at integer multiples
+        of the candidate's lag is normalized by the strongest periodicity found,
+        so the dominant repeating period scores 1.0 and unrelated lags near 0.
+        An unmeasurable spectrum (silence, too few frames) stays neutral.
+        """
+        lag = int(round(candidate.duration * beat_spectrum.sr / beat_spectrum.hop))
+        if lag < 1 or lag >= len(beat_spectrum.lags):
+            return 0.3
+        reference = beat_spectrum.reference_excess()
+        if reference <= 0:
+            return 0.3
+        return _clamp(beat_spectrum.lag_excess(lag) / reference)
 
     # ------------------------------------------------------------------
     # Utility

@@ -657,6 +657,103 @@ class TestHeuristics:
         assert score_lone.scores.repetition_support == pytest.approx(1 / 3)
         assert score_recurring.overall_score > score_lone.overall_score
 
+    def test_periodic_recurrence_rewards_true_period(self, evaluator):
+        """The actual repeating period should dominate a shifted lag."""
+        from src.core.loop_evaluator import _BeatSpectrum
+
+        sr = 8000
+        motif = np.concatenate(
+            [_sine_wave(frequency, 0.5, sr) for frequency in (220, 330, 440, 660)]
+        )
+        audio = np.tile(motif, 8)
+        spectrum = _BeatSpectrum(audio, sr)
+        true = LoopEvaluator._make_candidate(0, 2.0, sr, 120.0, 2.0)
+        shifted = LoopEvaluator._make_candidate(0, 2.7, sr, 120.0, 2.0)
+        score_true = evaluator._score_periodic_recurrence(true, spectrum)
+        score_shifted = evaluator._score_periodic_recurrence(shifted, spectrum)
+        assert score_true > 0.7
+        assert score_true > score_shifted
+
+    def test_periodic_recurrence_silence_is_neutral(self, evaluator):
+        """A flat spectrum provides no periodicity evidence."""
+        from src.core.loop_evaluator import _BeatSpectrum
+
+        spectrum = _BeatSpectrum(np.zeros(8000 * 8), 8000)
+        c = LoopEvaluator._make_candidate(0, 2.0, 8000, 120.0, 2.0)
+        assert evaluator._score_periodic_recurrence(c, spectrum) == pytest.approx(0.3)
+
+    def test_beat_spectrum_peaks_at_integer_multiples(self):
+        """Integer multiples of the motif period accumulate peak energy."""
+        from src.core.loop_evaluator import _BeatSpectrum
+
+        sr = 8000
+        motif = np.concatenate(
+            [_sine_wave(frequency, 0.5, sr) for frequency in (220, 330, 440, 660)]
+        )
+        audio = np.tile(motif, 4)
+        spectrum = _BeatSpectrum(audio, sr)
+        period = int(round(2.0 * sr / spectrum.hop))
+        assert spectrum.lag_excess(period) == pytest.approx(
+            spectrum.reference_excess(), rel=0.3
+        )
+        assert spectrum.lag_excess(0) == 0.0
+        assert spectrum.lag_excess(len(spectrum.lags)) == 0.0
+
+    def test_median_template_ejects_nonconsensus_member(self, evaluator):
+        """A family member far from the median model cannot claim the family."""
+        from src.core.loop_evaluator import _LoopCandidatePool, _LoopProposal
+
+        def proposal(index: int, descriptor: np.ndarray) -> _LoopProposal:
+            return _LoopProposal(
+                candidate=LoopEvaluator._make_candidate(
+                    index * 2, index * 2 + 2, 100, 120, 2
+                ),
+                descriptor=descriptor,
+                coarse_score=0.9,
+                duration_tier=1,
+                region=0,
+            )
+
+        group = [
+            proposal(0, np.array([1.0, 0.0])),
+            proposal(1, np.array([1.0, 0.0])),
+            proposal(2, np.array([0.0, 1.0])),
+        ]
+        for item in group:
+            item.candidate.family_anchor_id = group[0].candidate.candidate_id
+            item.candidate.family_id = "family:anchor"
+        pool = _LoopCandidatePool(12, recurrence_similarity=0.97)
+        pool._apply_median_template(group)
+        assert group[2].candidate.family_anchor_id == group[2].candidate.candidate_id
+        assert group[2].candidate.recurrence_count == 1
+        assert group[2].candidate.family_similarity == 1.0
+        assert all(item.candidate.recurrence_count == 2 for item in group[:2])
+        assert all(item.candidate.family_id == "family:anchor" for item in group[:2])
+        assert all(item.candidate.family_similarity == 1.0 for item in group[:2])
+
+    def test_median_template_ignores_small_and_degenerate_groups(self, evaluator):
+        """Pairs keep anchor similarity; a zero template leaves members unchanged."""
+        from src.core.loop_evaluator import _LoopCandidatePool, _LoopProposal
+
+        def proposal(index: int, descriptor: np.ndarray) -> _LoopProposal:
+            return _LoopProposal(
+                candidate=LoopEvaluator._make_candidate(
+                    index * 2, index * 2 + 2, 100, 120, 2
+                ),
+                descriptor=descriptor,
+                coarse_score=0.9,
+                duration_tier=1,
+                region=0,
+            )
+
+        pool = _LoopCandidatePool(12, recurrence_similarity=0.97)
+        pair = [proposal(0, np.array([1.0, 0.0])), proposal(1, np.array([0.0, 1.0]))]
+        pool._apply_median_template(pair)
+        assert pair[1].candidate.family_id is None
+        zeros = [proposal(i, np.zeros(2)) for i in range(3)]
+        pool._apply_median_template(zeros)
+        assert all(item.candidate.family_similarity is None for item in zeros)
+
     def test_default_weights_sum_to_one(self):
         total = sum(LoopEvaluator().weights.values())
         assert total == pytest.approx(1.0)
