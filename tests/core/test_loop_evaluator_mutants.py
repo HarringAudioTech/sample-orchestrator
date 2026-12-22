@@ -437,6 +437,59 @@ class TestSearchMutationContracts:
         assert {(c.start_sample, c.end_sample) for c in retained} == {(0, 1), (1, 2)}
         assert features.return_value.describe.call_count == 2
 
+    @pytest.mark.parametrize("sample_rate", [0, -1])
+    def test_search_rejects_nonpositive_sample_rates_before_dsp(
+        self, sample_rate: int
+    ) -> None:
+        """Invalid rate units fail explicitly before beat or feature extraction."""
+        evaluator = LoopEvaluator()
+        with patch.object(evaluator, "_get_beat_times") as beats:
+            with pytest.raises(ValueError, match="^sr must be positive$"):
+                evaluator.detect_candidates(np.zeros(16), sample_rate, 120)
+        beats.assert_not_called()
+
+    def test_search_accepts_the_smallest_positive_integer_sample_rate(self) -> None:
+        """A one-hertz source remains valid for sample-index timeline partitioning."""
+        evaluator = LoopEvaluator(min_loop_duration=2, max_loop_duration=2)
+        with (
+            patch.object(evaluator, "_get_beat_times", return_value=np.array([])),
+            patch(f"{MOD}._LoopSearchFeatures") as features,
+        ):
+            features.return_value.describe.return_value = (np.array([1.0, 0.0]), 1.0)
+            retained = evaluator.detect_candidates(np.zeros(2), 1, 120)
+        assert [(c.start_sample, c.end_sample) for c in retained] == [(0, 2)]
+
+    @pytest.mark.parametrize("sample_rate", [1024, 2**31])
+    def test_source_sample_regions_have_no_artificial_time_floor(
+        self, sample_rate: int
+    ) -> None:
+        """The same sample intervals occupy the same eight regions at any valid rate."""
+        bar_duration = 2 / sample_rate
+        evaluator = LoopEvaluator(
+            min_loop_duration=bar_duration,
+            max_loop_duration=bar_duration,
+            max_raw_candidates=16,
+        )
+        pool = _LoopCandidatePool(16, 0.97)
+        with (
+            patch.object(
+                evaluator, "_get_beat_times", return_value=np.arange(9) * bar_duration
+            ),
+            patch(f"{MOD}._LoopSearchFeatures") as features,
+            patch(f"{MOD}._LoopCandidatePool", return_value=pool),
+        ):
+            features.return_value.describe.return_value = (np.array([1.0, 0.0]), 1.0)
+            retained = evaluator.detect_candidates(
+                np.zeros(16), sample_rate, 240 / bar_duration
+            )
+        assert len(retained) == 8
+        assert set(pool.regions) == set(range(8))
+        assert {
+            (p.candidate.start_sample, p.region)
+            for heap in pool.regions.values()
+            for p in heap.best()
+        } == {(i * 2, i) for i in range(8)}
+
     def test_source_timeline_is_partitioned_into_eight_equal_regions(self) -> None:
         """Source positions, rather than encounter order or loop length, choose regions."""
         evaluator = LoopEvaluator(

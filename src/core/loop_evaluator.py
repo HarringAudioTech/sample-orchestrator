@@ -460,6 +460,8 @@ class LoopEvaluator:
         searched; max_raw_candidates bounds expensive scoring, not enumeration.
         Quality, duration, regional, and family heaps share the final budget.
         """
+        if sr <= 0:
+            raise ValueError("sr must be positive")
         bar_duration = (60.0 / bpm) * 4 if bpm > 0 else 2.0  # 4/4 time
         audio_duration = len(y) / sr
 
@@ -480,7 +482,7 @@ class LoopEvaluator:
             if features is None:
                 features = _LoopSearchFeatures(y, sr)
             descriptor, boundary_score = features.describe(candidate)
-            region = int(start / max(audio_duration, 1e-8) * 8)
+            region = candidate.start_sample * 8 // len(y)
             pool.add(
                 _LoopProposal(
                     candidate=candidate,
