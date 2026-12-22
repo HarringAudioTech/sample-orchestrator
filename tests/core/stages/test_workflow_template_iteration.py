@@ -29,8 +29,13 @@ def test_workflow_template_iteration():
         id = 1
         name = "test"
 
+    class MockURL:
+        path = "/mock/url"
+
     class MockRequest:
         endpoint = "index"
+        url = MockURL()
+        path_params = {}
 
     html = template.render(
             project=MockProject(),
@@ -38,6 +43,7 @@ def test_workflow_template_iteration():
             request=MockRequest(),
             now=datetime.datetime.now(),
             workflows=workflows_instances,
+            workflow_configs={},
             stages={},
             url_for=lambda endpoint, **kwargs: "/mock/url",
             get_flashed_messages=lambda **kwargs: []

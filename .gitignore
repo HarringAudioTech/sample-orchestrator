@@ -184,3 +184,7 @@ file:testdb*
 *.db
 *.db-journal
 .mutmut-cache
+node_modules/
+
+# Devin agent worktrees
+.devin/
