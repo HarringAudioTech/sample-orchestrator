@@ -1,7 +1,10 @@
-import os
 import logging
-from typing import Any, Optional, Dict, Union
+import os
 from pathlib import Path
+from typing import Any
+
+logger = logging.getLogger(__name__)
+
 
 class ProjectManager:
     """
@@ -28,7 +31,7 @@ class ProjectManager:
         return os.path.join(upload_base_dir, project_specific_dir)
 
     @classmethod
-    def get_project_dir(cls, project_id: int, app_config: Optional[Dict[str, Any]] = None) -> Path:
+    def get_project_dir(cls, project_id: int, app_config: dict[str, Any] | None = None) -> Path:
         """
         Returns the path to the project's data directory.
         """
@@ -42,8 +45,8 @@ class ProjectManager:
         cls, 
         project_id: int, 
         project_type: str, 
-        app_config: Optional[Dict[str, Any]] = None,
-        base_dir: Optional[Union[str, Path]] = None
+        app_config: dict[str, Any] | None = None,
+        base_dir: str | Path | None = None
     ) -> str:
         """
         Creates the directory structure for a new project.
@@ -107,5 +110,5 @@ class ProjectManager:
         # Set permissions (read/write for owner, read for others)
         project_dir.chmod(0o755)
         
-        logging.info(f"Created project directory at: {project_dir}")
+        logger.info(f"Created project directory at: {project_dir}")
         return str(project_dir)

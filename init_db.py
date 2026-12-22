@@ -2,6 +2,7 @@
 
 from src.database.utils import init_db
 
+
 def init_database():
     """Initialize the database with required tables."""
     init_db()

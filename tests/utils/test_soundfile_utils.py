@@ -1,15 +1,18 @@
 """Unit tests for src.utils.soundfile_utils.py"""
-import pytest
-import soundfile # type: ignore # pylint: disable=import-error
-import numpy as np # type: ignore # pylint: disable=import-error
 import logging
+
+import numpy as np  # type: ignore # pylint: disable=import-error
+import pytest
+import soundfile  # type: ignore # pylint: disable=import-error
+
+logger = logging.getLogger(__name__)
 
 # Adjust import path as necessary
 # pylint: disable=import-error
 try:
     from src.utils import soundfile_utils
 except ImportError:
-    from utils import soundfile_utils # type: ignore
+    from utils import soundfile_utils  # type: ignore
 # pylint: enable=import-error
 
 
@@ -111,9 +114,9 @@ def test_read_standard_metadata_on_plain_file(tmp_wav_file, caplog):
     # However, after a simple write with no explicit metadata, it might be empty or None.
     software_tag = retrieved_meta.get("software")
     if software_tag and "libsndfile" in software_tag.lower():
-        logging.info("Default software tag found: %s", software_tag)
+        logger.info("Default software tag found: %s", software_tag)
     elif software_tag == "" or software_tag is None:
-        logging.info("Software tag is empty or None on plain file, which is acceptable.")
+        logger.info("Software tag is empty or None on plain file, which is acceptable.")
     else:
         # If it's present but doesn't mention libsndfile, that's unexpected for a default.
         pytest.fail(
@@ -129,7 +132,7 @@ def test_write_no_metadata(tmp_wav_file):
     retrieved_meta = soundfile_utils.read_standard_metadata(tmp_wav_file)
     custom_tags_count = 0
     for key in ["title", "artist", "comment", "album", "genre", "date", "tracknumber", "license", "copyright"]:
-        if key in retrieved_meta and retrieved_meta[key]: # if key exists and is not empty
+        if retrieved_meta.get(key): # if key exists and is not empty
             custom_tags_count +=1
     assert custom_tags_count == 0, "No custom tags should have been written."
 

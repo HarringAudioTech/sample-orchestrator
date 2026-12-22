@@ -7,12 +7,11 @@ segment classification → slicing → sample creation.
 """
 
 import logging
-from typing import Dict, Any, List
-
-from src.core.workflows.base import BaseWorkflow, register_workflow
+from typing import Any
 
 # Ensure the intelligent_slicing stage is registered
 import src.core.stages.intelligent_slicing_stage  # noqa: F401
+from src.core.workflows.base import BaseWorkflow, register_workflow
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +38,7 @@ class AudioIngestionWorkflow(BaseWorkflow):
         )
 
     @property
-    def stages_definition(self) -> List[Dict[str, Any]]:
+    def stages_definition(self) -> list[dict[str, Any]]:
         return [
             {
                 "stage_name": "intelligent_slicing",

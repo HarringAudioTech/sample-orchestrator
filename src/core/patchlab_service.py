@@ -3,8 +3,10 @@ Patchlab service for synthesizer manipulation.
 """
 
 from __future__ import annotations
+
 import logging
-from typing import Optional, Dict, Any, List
+from typing import Any
+
 import patchlab
 
 logger = logging.getLogger(__name__)
@@ -18,16 +20,16 @@ class PatchlabService:
         """
         Initializes the PatchlabService.
         """
-        self.device: Optional[Any] = None
-        self.device_type: Optional[str] = None
+        self.device = None
+        self.device_type = None
 
-    def list_ports(self) -> List[str]:
+    def list_ports(self) -> list[str]:
         """
         Lists available MIDI output ports.
         """
         try:
             return patchlab.list_output_ports()
-        except Exception as e:
+        except (OSError, RuntimeError) as e:
             logger.error(f"Error listing MIDI output ports: {e}")
             return []
 
@@ -50,13 +52,13 @@ class PatchlabService:
             self.device_type = device_type
             logger.info(f"Connected to {device_type} successfully.")
             return True
-        except Exception as e:
+        except (OSError, RuntimeError) as e:
             logger.error(f"Failed to connect to {device_type}: {e}")
             self.device = None
             self.device_type = None
             return False
 
-    def load_patch(self, patch_data: Dict[str, Any], location: int = 0) -> bool:
+    def load_patch(self, patch_data: dict[str, Any], location: int = 0) -> bool:
         """
         Loads a patch/kit into the connected synthesizer.
 
@@ -83,7 +85,7 @@ class PatchlabService:
             
             logger.info(f"Patch loaded into {self.device_type} at location {location}.")
             return True
-        except Exception as e:
+        except (OSError, RuntimeError) as e:
             logger.error(f"Error loading patch: {e}")
             return False
 
@@ -97,7 +99,7 @@ class PatchlabService:
         try:
             self.device.set_parameter(parameter_number, value)
             return True
-        except Exception as e:
+        except (OSError, RuntimeError) as e:
             logger.error(f"Error setting parameter: {e}")
             return False
 

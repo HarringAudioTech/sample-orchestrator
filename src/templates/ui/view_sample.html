@@ -2,21 +2,157 @@
 
 {% block title %}Sample - {{ sample.name }}{% endblock %}
 
+{% set meta = sample.meta_data %}
+{% set rel = meta.loop_relationships %}
+{% set scores = meta.loop_scores %}
+
 {% block content %}
-<div class="container">
-    <h1 class="my-4">Sample: {{ sample.name }}</h1>
+<div class="mx-auto max-w-3xl space-y-6">
+    <div class="page-heading"><div><p class="eyebrow">Sample details</p><h1>Sample: {{ sample.name }}</h1></div></div>
 
-    <div class="card mb-4">
-        <div class="card-header">
-            Sample Details
-        </div>
+    <section class="card">
+        <div class="panel-heading"><h2 class="text-lg">Sample Details</h2></div>
         <div class="card-body">
-            <p><strong>ID:</strong> {{ sample.id }}</p>
-            <p><strong>File Path:</strong> {{ sample.file_path }}</p>
-            <p><strong>Created At:</strong> {{ sample.created_at.strftime('%Y-%m-%d %H:%M:%S') }}</p>
+            {% if audio_available %}
+            <audio controls preload="none" class="w-full mb-4"
+                   src="{{ url_for('sample_audio', project_id=request.path_params.project_id, sample_id=sample.id) }}">
+            </audio>
+            {% endif %}
+            <dl class="detail-grid">
+                <div><dt>ID</dt><dd>{{ sample.id }}</dd></div>
+                <div><dt>Type</dt><dd>{{ (sample.sample_type or 'one_shot')|replace('_', ' ')|title }}</dd></div>
+                <div><dt>Status</dt><dd>{{ (sample.status or 'pending')|replace('_', ' ')|title }}</dd></div>
+                <div><dt>Start Time</dt><dd>{{ '%.3f'|format(sample.start_time or 0) }} s</dd></div>
+                <div><dt>Duration</dt><dd>{{ '%.3f'|format(sample.duration or 0) }} s</dd></div>
+                <div><dt>Created At</dt><dd>{{ sample.created_at.strftime('%Y-%m-%d %H:%M:%S') }}</dd></div>
+                <div class="sm:col-span-2"><dt>File Path</dt><dd class="font-mono text-sm">{{ sample.file_path }}</dd></div>
+            </dl>
+            {% if audio_available %}
+            <div class="mt-4"><a class="btn btn-sm btn-outline" href="{{ url_for('sample_audio', project_id=request.path_params.project_id, sample_id=sample.id) }}?download=1">Download</a></div>
+            {% endif %}
         </div>
-    </div>
+    </section>
 
-    <a href="{{ url_for('view_recording', project_id=request.path_params.project_id, recording_id=sample.recording_id) }}" class="btn btn-secondary">Back to Recording</a>
+    {% if meta %}
+    <section class="card">
+        <div class="panel-heading"><h2 class="text-lg">Slice Metadata</h2></div>
+        <div class="card-body">
+            <dl class="detail-grid">
+                {% if meta.source %}<div><dt>Source</dt><dd>{{ meta.source|replace('_', ' ')|title }}</dd></div>{% endif %}
+                {% if meta.confidence is defined and meta.confidence is not none %}<div><dt>Confidence</dt><dd>{{ '%.0f'|format((meta.confidence or 0) * 100) }}%</dd></div>{% endif %}
+                {% if meta.rank is defined and meta.rank is not none %}<div><dt>Rank</dt><dd>#{{ meta.rank }}</dd></div>{% endif %}
+                {% if meta.bpm is defined and meta.bpm is not none %}<div><dt>Detected BPM</dt><dd>{{ '%.1f'|format(meta.bpm) }}</dd></div>{% endif %}
+                {% if meta.duration_bars is defined and meta.duration_bars is not none %}<div><dt>Loop Length</dt><dd>{{ '%.2f'|format(meta.duration_bars) }} bars</dd></div>{% endif %}
+                {% if meta.source_start_time is defined and meta.source_start_time is not none %}<div><dt>Source Region</dt><dd>{{ '%.3f'|format(meta.source_start_time) }}s – {{ '%.3f'|format(meta.source_end_time) }}s</dd></div>{% endif %}
+                {% if meta.loop_start is defined and meta.loop_start is not none %}<div><dt>Loop Points</dt><dd>frames {{ meta.loop_start }} – {{ meta.loop_end }}</dd></div>{% endif %}
+                {% if meta.tail_seconds %}<div><dt>Decay Tail</dt><dd>{{ '%.3f'|format(meta.tail_seconds) }} s (musical end {{ '%.3f'|format(meta.musical_end_time) }}s)</dd></div>{% endif %}
+            </dl>
+            {% if meta.issues %}
+            <div class="mt-3">
+                <h3 class="text-sm font-semibold">Issues</h3>
+                <ul class="list-disc list-inside text-sm text-warning">
+                    {% for issue in meta.issues %}<li>{{ issue }}</li>{% endfor %}
+                </ul>
+            </div>
+            {% endif %}
+        </div>
+    </section>
+    {% endif %}
+
+    {% if scores %}
+    <section class="card">
+        <div class="panel-heading"><h2 class="text-lg">Loop Scores</h2></div>
+        <div class="card-body space-y-2">
+            {% for name, value in scores.items() %}
+            <div class="flex items-center gap-3">
+                <span class="w-48 shrink-0 text-sm">{{ name|replace('_', ' ')|title }}</span>
+                <progress class="progress progress-primary flex-1" value="{{ value }}" max="1" aria-label="{{ name|replace('_', ' ') }} score"></progress>
+                <span class="w-12 text-right text-sm font-mono">{{ '%.0f'|format(value * 100) }}%</span>
+            </div>
+            {% endfor %}
+        </div>
+    </section>
+    {% endif %}
+
+    {% if rel %}
+    <section class="card">
+        <div class="panel-heading"><h2 class="text-lg">Loop Relationships</h2></div>
+        <div class="card-body space-y-4">
+            <dl class="detail-grid">
+                <div class="sm:col-span-2"><dt>Candidate ID</dt><dd class="font-mono text-xs">{{ rel.candidate_id }}</dd></div>
+                {% if rel.family_id %}<div><dt>Family</dt><dd class="font-mono text-xs">{{ rel.family_id }}</dd></div>{% endif %}
+                <div><dt>Scope</dt><dd>{{ rel.scope|replace('_', ' ') }} (schema v{{ rel.schema_version }})</dd></div>
+                <div><dt>Interval Basis</dt><dd>{{ rel.interval_basis|replace('_', ' ') }}</dd></div>
+                {% if rel.sample_rate %}<div><dt>Analysis Sample Rate</dt><dd>{{ rel.sample_rate }} Hz</dd></div>{% endif %}
+            </dl>
+
+            {% if rel.family %}
+            <div>
+                <h3 class="text-sm font-semibold">Recurrence Family</h3>
+                <dl class="detail-grid">
+                    <div><dt>Anchor</dt><dd class="font-mono text-xs">{{ rel.family.anchor_candidate_id }}</dd></div>
+                    <div><dt>Representative</dt><dd class="font-mono text-xs">{{ rel.family.representative_candidate_id }}</dd></div>
+                    <div><dt>Members</dt><dd>{{ rel.family.member_candidate_ids|length }}</dd></div>
+                </dl>
+            </div>
+            {% endif %}
+
+            {% if rel.occurrences %}
+            <div>
+                <h3 class="text-sm font-semibold">Family Occurrences</h3>
+                <div class="table-region" role="region" aria-label="Family occurrences" tabindex="0">
+                <table class="table table-sm">
+                    <thead><tr><th>Candidate</th><th>Start (s)</th><th>End (s)</th><th>Confidence</th><th>Similarity</th></tr></thead>
+                    <tbody>
+                        {% for occ in rel.occurrences %}
+                        <tr class="{% if occ.candidate_id == rel.candidate_id %}font-semibold{% endif %}">
+                            <td class="font-mono text-xs">{{ occ.candidate_id }}</td>
+                            <td>{{ '%.3f'|format(occ.start_time) }}</td>
+                            <td>{{ '%.3f'|format(occ.end_time) }}</td>
+                            <td>{{ '%.0f'|format((occ.confidence or 0) * 100) }}%</td>
+                            <td>{{ '%.0f'|format((occ.similarity_to_anchor or 0) * 100) }}%</td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+                </div>
+            </div>
+            {% endif %}
+
+            {% if rel.parent %}
+            <div>
+                <h3 class="text-sm font-semibold">Contained By</h3>
+                <p class="text-sm"><span class="font-mono text-xs">{{ rel.parent.candidate_id }}</span>
+                — starts {{ '%.3f'|format(rel.parent.start_time) }}s, offset {{ '%.3f'|format(rel.parent.offset_seconds) }}s,
+                duration ratio {{ '%.2f'|format(rel.parent.duration_ratio) }}</p>
+            </div>
+            {% endif %}
+
+            {% if rel.children %}
+            <div>
+                <h3 class="text-sm font-semibold">Contained Loops</h3>
+                <div class="table-region" role="region" aria-label="Contained loops" tabindex="0">
+                <table class="table table-sm">
+                    <thead><tr><th>Candidate</th><th>Start (s)</th><th>Offset (s)</th><th>Duration Ratio</th><th>Confidence</th></tr></thead>
+                    <tbody>
+                        {% for child in rel.children %}
+                        <tr>
+                            <td class="font-mono text-xs">{{ child.candidate_id }}</td>
+                            <td>{{ '%.3f'|format(child.start_time) }}</td>
+                            <td>{{ '%.3f'|format(child.offset_seconds) }}</td>
+                            <td>{{ '%.2f'|format(child.duration_ratio) }}</td>
+                            <td>{{ '%.0f'|format((child.confidence or 0) * 100) }}%</td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+                </div>
+            </div>
+            {% endif %}
+        </div>
+    </section>
+    {% endif %}
+
+    <a href="{{ url_for('view_recording', project_id=request.path_params.project_id, recording_id=sample.recording_id) }}" class="btn btn-ghost">Back to Recording</a>
 </div>
 {% endblock %}

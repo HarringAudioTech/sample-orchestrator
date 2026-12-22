@@ -1,0 +1,1972 @@
+diff --git a/AGENTS.md b/AGENTS.md
+index 2f00234..50114ea 100644
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -66,3 +66,11 @@ This phase focuses on building out features for managing collections of samples.
+ - Run UI integration and real-browser tests with `.venv/bin/python -m pytest tests/ui tests/e2e -q -o log_cli=false`. The E2E fixtures start an isolated server and SQLite database with hardware libraries stubbed; Chromium must already be installed for Playwright.
+ - Responsive browser checks cover 320, 390, 768, and 1280 pixel widths, keyboard skip navigation, form labels, contained table overflow, and project/configuration navigation.
+ - Format changed Python tests with `.venv/bin/python -m black <files>` and lint with `ruff check <files>` (Ruff is available on PATH, not in the current virtualenv).
++
++## Loop Search and Relationships
++
++- `LoopEvaluator.max_raw_candidates` is the expensive-scoring budget, not an early-stop limit. Global, duration, timeline-region, and recurrence-family heaps search the full recording with bounded candidate storage; cached spectral features still scale with recording length.
++- Recurrence families use gain-normalized, time-ordered spectral descriptors at the same loop-length scale. `recurrence_similarity` defaults to 0.97; immutable anchors prevent transitive similarity drift. Family representatives use the final heuristic score, not the coarse search score.
++- `LoopDetectionResult.families` and `.containments` describe the retained inventory, including unselected alternatives. Containment links choose the nearest larger-scale temporal container, not proof of musical repetition. IDs are source/analysis-sample-rate local and family membership can change with search settings.
++- Stage output and audio-analysis dictionaries expose versioned `loop_relationships` metadata. Preserve this JSON metadata when passing slices downstream; retained occurrence counts are not exhaustive recording-wide recurrence counts. Relationship intervals refer to analysis-source bounds, before downstream seam nudging or rendering.
++- Verify loop changes with `.venv/bin/python -m pytest tests/core/test_loop_evaluator.py tests/core/test_loop_evaluator_mutants.py tests/core/test_audio_analysis_mutants.py tests/core/stages/test_loop_detection_stage.py tests/core/stages/test_slice_planning_stage.py tests/core/stages/test_slice_planning_mutants.py tests/core/stages/test_slicing_real_audio.py -q -o log_cli=false`.
+diff --git a/src/core/audio_analysis.py b/src/core/audio_analysis.py
+index 0462f0c..228627f 100644
+--- a/src/core/audio_analysis.py
++++ b/src/core/audio_analysis.py
+@@ -6,6 +6,7 @@ for sample pack creation, including BPM, key, loudness, and loop points.
+ """
+ 
+ import logging
++from typing import Any
+ 
+ import librosa
+ import numpy as np
+@@ -13,20 +14,21 @@ import soundfile as sf
+ 
+ logger = logging.getLogger(__name__)
+ 
++
+ def detect_bpm(audio_path: str, sr: int | None = None) -> float:
+     """
+     Detect the BPM of an audio file.
+-    
++
+     Args:
+         audio_path: Path to the audio file
+         sr: Sample rate (None to use file's native sample rate)
+-        
++
+     Returns:
+         float: Detected BPM
+     """
+     try:
+         y, sr = librosa.load(audio_path, sr=sr, mono=True)
+-        
++
+         # First, get an estimate of the tempo
+         tempo, _ = librosa.beat.beat_track(y=y, sr=sr)
+         # Modern librosa returns a 1-element ndarray for tempo
+@@ -39,48 +41,49 @@ def detect_bpm(audio_path: str, sr: int | None = None) -> float:
+         elif tempo > 200:
+             # Possibly double-time detection, try halving
+             tempo /= 2
+-            
++
+         return float(tempo)
+     except (OSError, RuntimeError, ValueError) as e:
+         logger.warning(f"BPM detection failed: {e!s}")
+         return 0.0
+ 
++
+ def detect_key(audio_path: str, sr: int | None = None) -> str:
+     """
+     Detect the musical key of an audio file.
+-    
++
+     Args:
+         audio_path: Path to the audio file
+         sr: Sample rate (None to use file's native sample rate)
+-        
++
+     Returns:
+         str: Detected key (e.g., "C", "D#m", etc.)
+     """
+     try:
+         y, sr = librosa.load(audio_path, sr=sr, mono=True)
+-        
++
+         # Compute the constant-Q transform
+         cqt = np.abs(librosa.cqt(y, sr=sr))
+-        
++
+         # Get the chromagram
+         chroma = librosa.feature.chroma_cqt(C=cqt, sr=sr)
+-        
++
+         # Get the average over time
+         chroma_avg = np.mean(chroma, axis=1)
+-        
++
+         # Get the pitch class with maximum energy
+         pitch_class = np.argmax(chroma_avg)
+-        
++
+         # Determine if it's major or minor
+         # This is a simple heuristic - in a real app you'd want something more sophisticated
+         major_third = (pitch_class + 4) % 12
+         minor_third = (pitch_class + 3) % 12
+-        
++
+         # Check which third is more prominent
+         is_major = chroma_avg[major_third] > chroma_avg[minor_third]
+ 
+         # Map pitch class to note name
+-        notes = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']
++        notes = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+         note = notes[pitch_class]
+ 
+         return f"{note}{'' if is_major else 'm'}"
+@@ -88,12 +91,13 @@ def detect_key(audio_path: str, sr: int | None = None) -> str:
+         logger.warning(f"Key detection failed: {e!s}")
+         return ""
+ 
++
+ def detect_loop_points(
+     audio_path: str,
+     sr: int | None = None,
+     n: int = 5,
+     min_score: float = 0.3,
+-) -> list[dict[str, int | float]]:
++) -> list[dict[str, Any]]:
+     """
+     Detect potential loop regions in an audio file.
+ 
+@@ -115,8 +119,10 @@ def detect_loop_points(
+              'start_time': float, # seconds
+              'end_time': float,   # seconds
+              'duration_bars': float,
+-             'bpm': float}
++             'bpm': float,
++             'loop_relationships': dict}
+ 
++        Relationships describe retained family occurrences and nearest containers.
+         Ordered by descending confidence.  Returns an empty list on failure.
+     """
+     try:
+@@ -125,26 +131,29 @@ def detect_loop_points(
+         evaluator = LoopEvaluator()
+         result = evaluator.evaluate(audio_path, sr=sr, n=n, min_score=min_score)
+ 
+-        loops: list[dict[str, int | float]] = []  # pragma: no mutate — local annotation is never evaluated at runtime
++        loops: list[dict[str, Any]] = (
++            []
++        )  # pragma: no mutate — local annotation is never evaluated at runtime
+         for sc in result.selected_candidates:
+-            loops.append({
+-                'loop_start': sc.candidate.start_sample,
+-                'loop_end': sc.candidate.end_sample,
+-                'confidence': sc.overall_score,
+-                'start_time': sc.candidate.start_time,
+-                'end_time': sc.candidate.end_time,
+-                'duration_bars': sc.candidate.duration_bars,
+-                'bpm': sc.candidate.bpm,
+-            })
++            loops.append(
++                {
++                    "loop_start": sc.candidate.start_sample,
++                    "loop_end": sc.candidate.end_sample,
++                    "confidence": sc.overall_score,
++                    "start_time": sc.candidate.start_time,
++                    "end_time": sc.candidate.end_time,
++                    "duration_bars": sc.candidate.duration_bars,
++                    "bpm": sc.candidate.bpm,
++                    "loop_relationships": result.relationship_metadata(sc.candidate),
++                }
++            )
+         return loops
+     except (OSError, RuntimeError, ValueError) as e:
+         logger.warning(f"Loop detection failed: {e!s}")
+         return []
+ 
+ 
+-def detect_best_loop_point(
+-    audio_path: str, sr: int | None = None
+-) -> dict[str, int | float]:
++def detect_best_loop_point(audio_path: str, sr: int | None = None) -> dict[str, Any]:
+     """
+     Convenience wrapper returning only the single best loop point.
+ 
+@@ -158,14 +167,15 @@ def detect_best_loop_point(
+         return loops[0]
+     return {}
+ 
++
+ def analyze_audio_metadata(audio_path: str, sr: int | None = None) -> dict[str, any]:
+     """
+     Extract comprehensive metadata from an audio file.
+-    
++
+     Args:
+         audio_path: Path to the audio file
+         sr: Sample rate (None to use file's native sample rate)
+-        
++
+     Returns:
+         Dict containing audio metadata:
+         {
+@@ -185,14 +195,14 @@ def analyze_audio_metadata(audio_path: str, sr: int | None = None) -> dict[str,
+     try:
+         # Get basic file info
+         info = sf.info(audio_path)
+-        
++
+         # Load audio for analysis
+         y, sr = librosa.load(audio_path, sr=sr, mono=True)
+-        
++
+         # Detect BPM and key
+         bpm = detect_bpm(audio_path, sr)
+         key = detect_key(audio_path, sr)
+-        
++
+         # Detect loop points (returns list of candidates now)
+         loop_candidates = detect_loop_points(audio_path, sr)
+         best_loop = loop_candidates[0] if loop_candidates else None
+@@ -207,48 +217,51 @@ def analyze_audio_metadata(audio_path: str, sr: int | None = None) -> dict[str,
+         dynamic_range = 20 * np.log10(peak / noise_floor) if noise_floor > 0 else 0
+ 
+         # Detect transients (onsets)
+-        onset_frames = librosa.onset.onset_detect(y=y, sr=sr, units='time')
++        onset_frames = librosa.onset.onset_detect(y=y, sr=sr, units="time")
+ 
+         return {
+-            'duration': float(info.duration),
+-            'sample_rate': int(info.samplerate),
+-            'channels': info.channels,
+-            'bit_depth': _parse_bit_depth(info.subtype),
+-            'bpm': bpm,
+-            'key': key,
+-            'loudness': float(loudness),
+-            'dynamic_range': float(dynamic_range),
+-            'is_loop': best_loop is not None and best_loop.get('confidence', 0) > 0.7,
+-            'loop_points': best_loop,
+-            'loop_candidates': loop_candidates,
+-            'transient_positions': list(onset_frames)
++            "duration": float(info.duration),
++            "sample_rate": int(info.samplerate),
++            "channels": info.channels,
++            "bit_depth": _parse_bit_depth(info.subtype),
++            "bpm": bpm,
++            "key": key,
++            "loudness": float(loudness),
++            "dynamic_range": float(dynamic_range),
++            "is_loop": best_loop is not None and best_loop.get("confidence", 0) > 0.7,
++            "loop_points": best_loop,
++            "loop_candidates": loop_candidates,
++            "transient_positions": list(onset_frames),
+         }
+     except Exception:
+         logger.exception("Audio analysis failed")
+         raise
+ 
++
+ def _parse_bit_depth(subtype_str):
+     """Extract bit depth from soundfile info.subtype string."""
+     import re
++
+     if not subtype_str:
+         return None
+     # Look for a number in the subtype string
+-    match = re.search(r'(\d+)', subtype_str)
++    match = re.search(r"(\d+)", subtype_str)
+     if match:
+         return int(match.group(1))
+     # Fallback for float types
+-    if 'FLOAT' in subtype_str.upper():
++    if "FLOAT" in subtype_str.upper():
+         return 32
+     return None
+ 
++
+ def normalize_audio(y: np.ndarray, target_lufs: float = -14.0) -> np.ndarray:
+     """
+     Normalize audio to a target LUFS level.
+-    
++
+     Args:
+         y: Audio data
+         target_lufs: Target LUFS level
+-        
++
+     Returns:
+         Normalized audio data
+     """
+diff --git a/src/core/loop_evaluator.py b/src/core/loop_evaluator.py
+index 8658b46..40b4293 100644
+--- a/src/core/loop_evaluator.py
++++ b/src/core/loop_evaluator.py
+@@ -7,8 +7,10 @@ same evaluator pattern as vocal_chop_evaluator.py.
+ """
+ 
+ import dataclasses
++import heapq
+ import logging
+ from dataclasses import field
++from typing import Any
+ 
+ import audioread
+ import librosa
+@@ -43,6 +45,38 @@ class LoopCandidate:
+     duration: float  # seconds
+     duration_bars: float  # estimated musical bars at detected BPM
+     bpm: float  # BPM used for bar calculation
++    family_id: str | None = None
++    family_anchor_id: str | None = None
++    family_similarity: float | None = None
++
++    @property
++    def candidate_id(self) -> str:
++        """Return a deterministic ID scoped to this source and analysis sample rate."""
++        return f"loop:{self.start_sample}:{self.end_sample}"
++
++
++@dataclasses.dataclass
++class LoopFamily:
++    """An anchor-matched acoustic family among retained, same-length occurrences.
++
++    IDs are source-local, not cross-recording identities. Similarity is a heuristic,
++    not proof of identical audio; the representative is the best fully scored member.
++    """
++
++    family_id: str
++    anchor_candidate_id: str
++    representative_candidate_id: str
++    member_candidate_ids: list[str] = field(default_factory=list)
++
++
++@dataclasses.dataclass
++class LoopContainment:
++    """A child's nearest retained temporal container, not a motif repetition claim."""
++
++    parent_candidate_id: str
++    child_candidate_id: str
++    offset_seconds: float
++    duration_ratio: float
+ 
+ 
+ @dataclasses.dataclass
+@@ -81,6 +115,75 @@ class LoopDetectionResult:
+     all_candidates: list[ScoredLoopCandidate] = field(default_factory=list)
+     selected_candidates: list[ScoredLoopCandidate] = field(default_factory=list)
+     issues: list[str] = field(default_factory=list)
++    families: list[LoopFamily] = field(default_factory=list)
++    containments: list[LoopContainment] = field(default_factory=list)
++
++    def relationship_metadata(self, candidate: LoopCandidate) -> dict[str, Any]:
++        """Resolve versioned relationship metadata, including unselected occurrences.
++
++        The inventory is bounded by the scoring budget; it is not an exhaustive
++        count of repetitions in the recording. Source path and sample rate scope IDs.
++        Intervals refer to analysis source bounds, before downstream seam rendering.
++        """
++        by_id = {s.candidate.candidate_id: s for s in self.all_candidates}
++
++        def summary(candidate_id: str) -> dict[str, Any]:
++            """Describe a retained occurrence without requiring another lookup."""
++            scored = by_id[candidate_id]
++            item = scored.candidate
++            return {
++                "candidate_id": candidate_id,
++                "family_id": item.family_id,
++                "start_time": item.start_time,
++                "end_time": item.end_time,
++                "confidence": scored.overall_score,
++                "similarity_to_anchor": item.family_similarity,
++            }
++
++        family = next(
++            (f for f in self.families if f.family_id == candidate.family_id), None
++        )
++        parent = next(
++            (
++                edge
++                for edge in self.containments
++                if edge.child_candidate_id == candidate.candidate_id
++            ),
++            None,
++        )
++        return {
++            "schema_version": 1,
++            "scope": "retained_candidates",
++            "interval_basis": "analysis_source",
++            "audio_path": self.audio_path,
++            "sample_rate": self.sample_rate,
++            "candidate_id": candidate.candidate_id,
++            "family_id": candidate.family_id,
++            "family": dataclasses.asdict(family) if family else None,
++            "occurrences": (
++                [summary(item) for item in family.member_candidate_ids]
++                if family
++                else []
++            ),
++            "parent": (
++                {
++                    **summary(parent.parent_candidate_id),
++                    "offset_seconds": parent.offset_seconds,
++                    "duration_ratio": parent.duration_ratio,
++                }
++                if parent
++                else None
++            ),
++            "children": [
++                {
++                    **summary(edge.child_candidate_id),
++                    "offset_seconds": edge.offset_seconds,
++                    "duration_ratio": edge.duration_ratio,
++                }
++                for edge in self.containments
++                if edge.parent_candidate_id == candidate.candidate_id
++            ],
++        }
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -89,7 +192,7 @@ class LoopDetectionResult:
+ 
+ 
+ def _clamp(value: float, lo: float = 0.0, hi: float = 1.0) -> float:
+-    return max(lo, min(hi, value))
++    return float(max(lo, min(hi, value)))
+ 
+ 
+ def _cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
+@@ -101,6 +204,205 @@ def _cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
+     return _clamp(float(np.dot(a, b) / (norm_a * norm_b)))
+ 
+ 
++@dataclasses.dataclass(eq=False)
++class _LoopProposal:
++    """A cheap search proposal with a gain-normalized, time-ordered descriptor."""
++
++    candidate: LoopCandidate
++    descriptor: np.ndarray
++    coarse_score: float
++    duration_tier: int
++    region: int
++
++    @property
++    def priority(self) -> tuple[float, int, int]:
++        """Order equal-quality proposals deterministically by source position."""
++        return (
++            self.coarse_score,
++            -self.candidate.start_sample,
++            -self.candidate.end_sample,
++        )
++
++
++class _BoundedLoopHeap:
++    """Keep only the best proposals without retaining the full search space."""
++
++    def __init__(self, capacity: int) -> None:
++        """Set the maximum number of retained entries."""
++        self.capacity = capacity
++        self._entries: list[tuple[tuple[float, int, int], int, _LoopProposal]] = []
++        self._sequence = 0
++
++    def add(self, proposal: _LoopProposal) -> None:
++        """Admit a proposal only when there is room or it beats the worst entry."""
++        entry = (proposal.priority, self._sequence, proposal)
++        self._sequence += 1
++        if len(self._entries) < self.capacity:
++            heapq.heappush(self._entries, entry)
++        elif self.capacity and proposal.priority > self._entries[0][0]:
++            heapq.heapreplace(self._entries, entry)
++
++    def best(self) -> list[_LoopProposal]:
++        """Return retained entries in descending priority order."""
++        return [entry[2] for entry in sorted(self._entries, reverse=True)]
++
++
++@dataclasses.dataclass(eq=False)
++class _RecurrenceBucket:
++    """A fixed anchor prevents transitive similarity chains from merging motifs."""
++
++    anchor: _LoopProposal
++    occurrences: _BoundedLoopHeap
++
++
++def _matching_family(
++    proposal: _LoopProposal,
++    families: list[_RecurrenceBucket],
++    threshold: float,
++) -> tuple[_RecurrenceBucket | None, float | None]:
++    """Find the closest same-scale anchor without equating silence to recurrence."""
++    if not np.any(proposal.descriptor):
++        return None, None
++    best = None
++    best_similarity = threshold
++    for family in families:
++        anchor = family.anchor
++        if (
++            anchor.duration_tier != proposal.duration_tier
++            or abs(proposal.candidate.duration / anchor.candidate.duration - 1) > 0.05
++        ):
++            continue
++        similarity = _clamp(float(np.dot(proposal.descriptor, anchor.descriptor)))
++        if similarity >= best_similarity:
++            best, best_similarity = family, similarity
++    return best, best_similarity if best is not None else None
++
++
++class _LoopCandidatePool:
++    """Tiered bounded heaps balance quality, duration, source coverage, and families.
++
++    For budget B, heap slots total at most 6B + 13, with at most B immutable
++    family anchors. Only B deduplicated candidates proceed to expensive scoring.
++    Small budgets prioritize the global best, then duration and regional coverage.
++    """
++
++    def __init__(self, budget: int, recurrence_similarity: float) -> None:
++        """Allocate bounded global, duration, regional, and recurrence tiers."""
++        self.budget = budget
++        self.recurrence_similarity = recurrence_similarity
++        self.global_heap = _BoundedLoopHeap(budget)
++        self.durations: dict[int, _BoundedLoopHeap] = {}
++        self.regions: dict[int, _BoundedLoopHeap] = {}
++        self.families: list[_RecurrenceBucket] = []
++
++    def add(self, proposal: _LoopProposal) -> None:
++        """Offer every candidate across the full recording to the bounded tiers."""
++        self.global_heap.add(proposal)
++        if proposal.duration_tier not in self.durations:
++            self.durations[proposal.duration_tier] = _BoundedLoopHeap(
++                (self.budget + 4) // 5
++            )
++        if proposal.region not in self.regions:
++            self.regions[proposal.region] = _BoundedLoopHeap((self.budget + 7) // 8)
++        self.durations[proposal.duration_tier].add(proposal)
++        self.regions[proposal.region].add(proposal)
++        family, _ = _matching_family(
++            proposal, self.families, self.recurrence_similarity
++        )
++        if family is None:
++            if len(self.families) >= self.budget:
++                weakest = min(
++                    self.families, key=lambda f: f.occurrences.best()[0].priority
++                )
++                if proposal.priority <= weakest.occurrences.best()[0].priority:
++                    return
++                self.families.remove(weakest)
++            family = _RecurrenceBucket(proposal, _BoundedLoopHeap(3))
++            self.families.append(family)
++        family.occurrences.add(proposal)
++
++    def retained(self) -> list[LoopCandidate]:
++        """Merge tiers under the scoring cap and label final anchored families."""
++        chosen: dict[str, _LoopProposal] = {}
++
++        def take(proposal: _LoopProposal) -> None:
++            """Deduplicate interval IDs while enforcing the single scoring budget."""
++            if len(chosen) < self.budget:
++                chosen[proposal.candidate.candidate_id] = proposal
++
++        global_best = self.global_heap.best()
++        if not global_best:
++            return []
++        take(global_best[0])
++        coverage = [self.durations[key].best() for key in sorted(self.durations)]
++        coverage += [self.regions[key].best() for key in sorted(self.regions)]
++        for entries in coverage:
++            take(entries[0])
++        families = sorted(
++            (family.occurrences.best() for family in self.families),
++            key=lambda entries: entries[0].priority,
++            reverse=True,
++        )
++        for entries in families:
++            if len(chosen) >= max(len(coverage) + 1, self.budget // 2):
++                break
++            take(entries[0])
++        queues = coverage + families + [global_best]
++        for depth in range(self.budget):
++            if len(chosen) >= self.budget:
++                break
++            for entries in queues:
++                if depth < len(entries):
++                    take(entries[depth])
++        anchors: list[_RecurrenceBucket] = []
++        retained = sorted(
++            chosen.values(), key=lambda proposal: proposal.priority, reverse=True
++        )
++        for proposal in retained:
++            family, similarity = _matching_family(
++                proposal, anchors, self.recurrence_similarity
++            )
++            if family is None:
++                family = _RecurrenceBucket(proposal, _BoundedLoopHeap(0))
++                anchors.append(family)
++                similarity = 1.0 if np.any(proposal.descriptor) else None
++            candidate = proposal.candidate
++            candidate.family_anchor_id = family.anchor.candidate.candidate_id
++            candidate.family_id = f"family:{candidate.family_anchor_id}"
++            candidate.family_similarity = similarity
++        return [proposal.candidate for proposal in retained]
++
++
++class _LoopSearchFeatures:
++    """Cache spectral prefix sums once instead of recomputing features per proposal."""
++
++    def __init__(self, y: np.ndarray, sr: int) -> None:
++        """Build 16-band magnitude sums at the existing 512-sample analysis hop."""
++        self.hop = 512
++        spectrum = np.sqrt(librosa.feature.melspectrogram(y=y, sr=sr, n_mels=16))
++        self.frame_count = spectrum.shape[1]
++        self.prefix = np.zeros((16, self.frame_count + 1))
++        self.prefix[:, 1:] = np.cumsum(spectrum, axis=1, dtype=np.float64)
++
++    def describe(self, candidate: LoopCandidate) -> tuple[np.ndarray, float]:
++        """Return a 16-phase spectral descriptor and a cheap boundary-timbre score."""
++        offsets = (candidate.end_sample - candidate.start_sample) * np.arange(17) // 16
++        boundaries = np.clip(
++            (candidate.start_sample + offsets) // self.hop, 0, self.frame_count
++        )
++        left = np.minimum(boundaries[:-1], self.frame_count - 1)
++        right = np.maximum(boundaries[1:], left + 1)
++        bands = (self.prefix[:, right] - self.prefix[:, left]) / (right - left)
++        boundary_score = _cosine_similarity(bands[:, 0], bands[:, -1])
++        descriptor = bands.reshape(-1)
++        norm = float(np.linalg.norm(descriptor))
++        if norm > 1e-8:
++            descriptor = descriptor / norm
++        else:
++            descriptor = np.zeros_like(descriptor)
++        return descriptor, boundary_score
++
++
+ # ---------------------------------------------------------------------------
+ # LoopEvaluator
+ # ---------------------------------------------------------------------------
+@@ -115,7 +417,14 @@ class LoopEvaluator:
+         min_loop_duration: float = 0.5,
+         max_loop_duration: float = 32.0,
+         max_raw_candidates: int = 200,
+-    ):
++        recurrence_similarity: float = 0.97,
++    ) -> None:
++        """Configure scoring, bounded retention, and anchor similarity tolerance."""
++        if max_raw_candidates < 1:
++            raise ValueError("max_raw_candidates must be positive")
++        if not 0 < recurrence_similarity <= 1:
++            raise ValueError("recurrence_similarity must be in (0, 1]")
++        self.recurrence_similarity = recurrence_similarity
+         self.weights = dict(DEFAULT_WEIGHTS)
+         if weights:
+             self.weights.update(weights)
+@@ -137,7 +446,9 @@ class LoopEvaluator:
+ 
+         For each pair of beats that are N bars apart (N in {1, 2, 4, 8, 16}),
+         create a candidate if within duration bounds.  Falls back to a fixed-
+-        interval grid when fewer than 4 beats are detected.
++        interval grid when fewer than 4 beats are detected. The full recording is
++        searched; max_raw_candidates bounds expensive scoring, not enumeration.
++        Quality, duration, regional, and family heaps share the final budget.
+         """
+         bar_duration = (60.0 / bpm) * 4 if bpm > 0 else 2.0  # 4/4 time
+         audio_duration = len(y) / sr
+@@ -145,7 +456,27 @@ class LoopEvaluator:
+         # Get beat positions
+         beat_times = self._get_beat_times(y, sr)
+ 
+-        candidates: list[LoopCandidate] = []
++        pool = _LoopCandidatePool(self.max_raw_candidates, self.recurrence_similarity)
++        features: _LoopSearchFeatures | None = None
++
++        def offer(start: float, end: float, duration_tier: int) -> None:
++            """Describe a proposal once and share it across bounded heap tiers."""
++            nonlocal features
++            if features is None:
++                features = _LoopSearchFeatures(y, sr)
++            candidate = self._make_candidate(start, end, sr, bpm, bar_duration)
++            descriptor, boundary_score = features.describe(candidate)
++            region = min(7, max(0, int(start / max(audio_duration, 1e-8) * 8)))
++            pool.add(
++                _LoopProposal(
++                    candidate=candidate,
++                    descriptor=descriptor,
++                    coarse_score=0.7 * boundary_score
++                    + 0.3 * self._score_duration_quantization(candidate),
++                    duration_tier=duration_tier,
++                    region=region,
++                )
++            )
+ 
+         bar_counts = [1, 2, 4, 8, 16]
+ 
+@@ -169,17 +500,7 @@ class LoopEvaluator:
+                             continue
+                         if dur > target_dur + tol:
+                             break  # pragma: no mutate — beat_times sorted, so continue re-enters the same check
+-                        candidates.append(
+-                            self._make_candidate(
+-                                start_t,
+-                                beat_times[j],
+-                                sr,
+-                                bpm,
+-                                bar_duration,
+-                            )
+-                        )
+-                        if len(candidates) >= self.max_raw_candidates:
+-                            return candidates
++                        offer(float(start_t), float(beat_times[j]), n_bars)
+         else:
+             # Fallback: fixed-interval grid from BPM
+             logger.info("Fewer than 4 beats detected; using fixed-interval grid")
+@@ -194,20 +515,10 @@ class LoopEvaluator:
+                 start_t = 0.0
+                 while start_t + target_dur <= audio_duration:
+                     end_t = start_t + target_dur
+-                    candidates.append(
+-                        self._make_candidate(
+-                            start_t,
+-                            end_t,
+-                            sr,
+-                            bpm,
+-                            bar_duration,
+-                        )
+-                    )
++                    offer(start_t, end_t, n_bars)
+                     start_t += step
+-                    if len(candidates) >= self.max_raw_candidates:
+-                        return candidates
+ 
+-        return candidates
++        return pool.retained()
+ 
+     # ------------------------------------------------------------------
+     # Scoring
+@@ -276,20 +587,52 @@ class LoopEvaluator:
+         min_score: float = 0.3,
+         overlap_threshold: float = 0.5,
+     ) -> list[ScoredLoopCandidate]:
+-        """Select top-N non-overlapping candidates via greedy NMS."""
++        """Select quality-ranked alternatives while preserving nested loop scales.
++
++        An unseen acoustic family is preferred only within 0.05 of the strongest
++        eligible score. Same-scale overlap still uses NMS; strict larger-scale
++        containers remain eligible. Recurring copies can fill remaining slots.
++        """
+         filtered = [s for s in scored if s.overall_score >= min_score]
+         filtered.sort(key=lambda s: s.overall_score, reverse=True)
++        for sc in scored:
++            sc.rank = 0
+ 
+         selected: list[ScoredLoopCandidate] = []
+-        for sc in filtered:
++        seen_families: set[str] = set()
++        for _ in range(len(filtered)):
+             if len(selected) >= n:
+                 break  # pragma: no mutate — break→continue re-enters this check next iteration, same outcome
+-            if any(
+-                self._overlap_ratio(sc, existing) > overlap_threshold
+-                for existing in selected
+-            ):
+-                continue
++            eligible = [
++                sc
++                for sc in filtered
++                if not any(
++                    self._overlap_ratio(sc, existing) > overlap_threshold
++                    and not self._contains(sc.candidate, existing.candidate)
++                    and not self._contains(existing.candidate, sc.candidate)
++                    for existing in selected
++                )
++            ]
++            if not eligible:
++                break
++            best = eligible[0]
++            sc = next(
++                (
++                    item
++                    for item in eligible
++                    if item.overall_score >= best.overall_score - 0.05
++                    and (
++                        item.candidate.family_id is None
++                        or item.candidate.family_id not in seen_families
++                    )
++                ),
++                best,
++            )
++            filtered.remove(sc)
+             selected.append(sc)
++            if sc.candidate.family_id:
++                seen_families.add(sc.candidate.family_id)
++        selected.sort(key=lambda s: s.overall_score, reverse=True)
+ 
+         # Assign ranks
+         for i, sc in enumerate(selected):
+@@ -297,6 +640,59 @@ class LoopEvaluator:
+ 
+         return selected
+ 
++    @staticmethod
++    def _contains(parent: LoopCandidate, child: LoopCandidate) -> bool:
++        """Identify strict temporal containment across distinct loop-length scales."""
++        return (
++            parent.start_time <= child.start_time
++            and parent.end_time >= child.end_time
++            and parent.duration >= child.duration * 1.5
++            and child.duration > 0
++        )
++
++    def _relationships(
++        self, scored: list[ScoredLoopCandidate]
++    ) -> tuple[list[LoopFamily], list[LoopContainment]]:
++        """Build families and a nearest-container forest over the bounded inventory."""
++        groups: dict[str, list[ScoredLoopCandidate]] = {}
++        for item in scored:
++            if item.candidate.family_id:
++                groups.setdefault(item.candidate.family_id, []).append(item)
++        families: list[LoopFamily] = []
++        for family_id, members in sorted(groups.items()):
++            members.sort(
++                key=lambda s: (s.candidate.start_sample, s.candidate.end_sample)
++            )
++            representative = max(
++                members, key=lambda s: (s.overall_score, -s.candidate.start_sample)
++            )
++            families.append(
++                LoopFamily(
++                    family_id=family_id,
++                    anchor_candidate_id=members[0].candidate.family_anchor_id
++                    or members[0].candidate.candidate_id,
++                    representative_candidate_id=representative.candidate.candidate_id,
++                    member_candidate_ids=[s.candidate.candidate_id for s in members],
++                )
++            )
++        containments: list[LoopContainment] = []
++        candidates = [s.candidate for s in scored]
++        for child in sorted(candidates, key=lambda c: (c.start_sample, c.end_sample)):
++            parents = [parent for parent in candidates if self._contains(parent, child)]
++            if parents:
++                parent = min(
++                    parents, key=lambda c: (c.duration, c.start_sample, c.end_sample)
++                )
++                containments.append(
++                    LoopContainment(
++                        parent_candidate_id=parent.candidate_id,
++                        child_candidate_id=child.candidate_id,
++                        offset_seconds=child.start_time - parent.start_time,
++                        duration_ratio=parent.duration / child.duration,
++                    )
++                )
++        return families, containments
++
+     # ------------------------------------------------------------------
+     # Full evaluation entry point
+     # ------------------------------------------------------------------
+@@ -352,6 +748,7 @@ class LoopEvaluator:
+             scored, n=n, min_score=min_score, overlap_threshold=overlap_threshold
+         )
+ 
++        families, containments = self._relationships(scored)
+         return LoopDetectionResult(
+             audio_path=audio_path,
+             sample_rate=sr,
+@@ -360,6 +757,8 @@ class LoopEvaluator:
+             all_candidates=scored,
+             selected_candidates=selected,
+             issues=issues,
++            families=families,
++            containments=containments,
+         )
+ 
+     # ------------------------------------------------------------------
+diff --git a/src/core/stages/loop_detection_stage.py b/src/core/stages/loop_detection_stage.py
+index 49d3193..bec5644 100644
+--- a/src/core/stages/loop_detection_stage.py
++++ b/src/core/stages/loop_detection_stage.py
+@@ -53,6 +53,8 @@ class LoopDetectionStage(AudioProcessingStage):
+             "min_score": 0.3,
+             "overlap_threshold": 0.5,
+             "weights": None,
++            "max_raw_candidates": 200,
++            "recurrence_similarity": 0.97,
+         }
+ 
+     def process(
+@@ -87,6 +89,8 @@ class LoopDetectionStage(AudioProcessingStage):
+             weights=merged.get("weights"),
+             min_loop_duration=merged["min_loop_duration"],
+             max_loop_duration=merged["max_loop_duration"],
++            max_raw_candidates=merged["max_raw_candidates"],
++            recurrence_similarity=merged["recurrence_similarity"],
+         )
+ 
+         result = evaluator.evaluate(
+@@ -107,19 +111,24 @@ class LoopDetectionStage(AudioProcessingStage):
+         # Convert selected candidates to the standard slice-point format
+         slice_points: list[dict[str, Any]] = []
+         for sc in result.selected_candidates:
+-            slice_points.append({
+-                "start_time": sc.candidate.start_time,
+-                "end_time": sc.candidate.end_time,
+-                "type": "loop",
+-                "metadata": {
+-                    "confidence": sc.overall_score,
+-                    "source": "loop_detection",
+-                    "loop_scores": dataclasses.asdict(sc.scores),
+-                    "rank": sc.rank,
+-                    "duration_bars": sc.candidate.duration_bars,
+-                    "bpm": sc.candidate.bpm,
+-                },
+-            })
++            slice_points.append(
++                {
++                    "start_time": sc.candidate.start_time,
++                    "end_time": sc.candidate.end_time,
++                    "type": "loop",
++                    "metadata": {
++                        "confidence": sc.overall_score,
++                        "source": "loop_detection",
++                        "loop_scores": dataclasses.asdict(sc.scores),
++                        "rank": sc.rank,
++                        "duration_bars": sc.candidate.duration_bars,
++                        "bpm": sc.candidate.bpm,
++                        "loop_relationships": result.relationship_metadata(
++                            sc.candidate
++                        ),
++                    },
++                }
++            )
+ 
+         return slice_points
+ 
+diff --git a/src/core/stages/slice_planning_stage.py b/src/core/stages/slice_planning_stage.py
+index 94a12a6..3ad281c 100644
+--- a/src/core/stages/slice_planning_stage.py
++++ b/src/core/stages/slice_planning_stage.py
+@@ -51,6 +51,8 @@ class SlicePlanningStage(AudioProcessingStage):
+                 "max_loop_length": 32.0,
+                 "max_candidates": 5,
+                 "min_score": 0.3,
++                "max_raw_candidates": 200,
++                "recurrence_similarity": 0.97,
+             },
+         }
+ 
+@@ -93,7 +95,7 @@ class SlicePlanningStage(AudioProcessingStage):
+             )
+ 
+         return slices
+-    
++
+     def _plan_melodic_loops(
+         self,
+         onset_times: list[float],
+@@ -131,9 +133,13 @@ class SlicePlanningStage(AudioProcessingStage):
+                 evaluator = LoopEvaluator(
+                     min_loop_duration=min_loop,
+                     max_loop_duration=max_loop,
++                    max_raw_candidates=loop_params["max_raw_candidates"],
++                    recurrence_similarity=loop_params["recurrence_similarity"],
+                 )
+                 result = evaluator.evaluate(
+-                    file_path, n=max_candidates, min_score=min_score,
++                    file_path,
++                    n=max_candidates,
++                    min_score=min_score,
+                 )
+                 if result.selected_candidates:
+                     if context is not None:
+@@ -149,6 +155,9 @@ class SlicePlanningStage(AudioProcessingStage):
+                                 "rank": sc.rank,
+                                 "duration_bars": sc.candidate.duration_bars,
+                                 "bpm": sc.candidate.bpm,
++                                "loop_relationships": result.relationship_metadata(
++                                    sc.candidate
++                                ),
+                             },
+                         }
+                         for sc in result.selected_candidates
+@@ -160,15 +169,14 @@ class SlicePlanningStage(AudioProcessingStage):
+         if not onset_times:
+             return []
+ 
+-        return [{
+-            "start_time": 0.0,
+-            "end_time": max(onset_times) + 1.0,
+-            "type": "loop",
+-            "metadata": {
+-                "confidence": 0.5,
+-                "source": "full_audio_fallback"
++        return [
++            {
++                "start_time": 0.0,
++                "end_time": max(onset_times) + 1.0,
++                "type": "loop",
++                "metadata": {"confidence": 0.5, "source": "full_audio_fallback"},
+             }
+-        }]
++        ]
+ 
+     def process(
+         self,
+@@ -206,7 +214,7 @@ class SlicePlanningStage(AudioProcessingStage):
+             data = data.tolist()
+ 
+         onset_times = [t for t in data if isinstance(t, (int, float))]
+-        
++
+         # Plan slices based on project type
+         if project_type == ProjectType.VIRTUAL_INSTRUMENT.value:
+             # Note: ProjectType.VIRTUAL_INSTRUMENT maps to melodic loops slice planning for now,
+diff --git a/tests/core/stages/test_loop_detection_stage.py b/tests/core/stages/test_loop_detection_stage.py
+index 1e883a6..f1119f0 100644
+--- a/tests/core/stages/test_loop_detection_stage.py
++++ b/tests/core/stages/test_loop_detection_stage.py
+@@ -35,9 +35,7 @@ def click_wav(tmp_path):
+     while t < duration:
+         idx = int(t * SR)
+         end = min(idx + click_len, n_samples)
+-        y[idx:end] = 0.8 * np.sin(
+-            2 * np.pi * 1000 * np.arange(end - idx) / SR
+-        )
++        y[idx:end] = 0.8 * np.sin(2 * np.pi * 1000 * np.arange(end - idx) / SR)
+         t += beat_interval
+     path = str(tmp_path / "click.wav")
+     sf.write(path, y, SR)
+@@ -117,8 +115,29 @@ class TestProcess:
+         assert "loop_detection_result" in context
+         assert isinstance(context["loop_detection_result"], LoopDetectionResult)
+ 
++    def test_relationship_metadata_is_resolvable(
++        self, stage: LoopDetectionStage, click_wav: str
++    ) -> None:
++        """Selected slices carry family and nested alternatives from the full result."""
++        context = {}
++        slices = stage.process(
++            click_wav, {"min_score": 0.0, "max_raw_candidates": 12}, context
++        )
++        result = context["loop_detection_result"]
++        assert len(result.all_candidates) <= 12
++        assert result.families
++        for item in slices:
++            metadata = item["metadata"]["loop_relationships"]
++            assert metadata["schema_version"] == 1
++            assert metadata["candidate_id"] in {
++                scored.candidate.candidate_id for scored in result.all_candidates
++            }
++            assert metadata["family"]["family_id"] == metadata["family_id"]
++
+     def test_max_candidates_param(self, stage, click_wav):
+-        result = stage.process(click_wav, params={"max_candidates": 2, "min_score": 0.0})
++        result = stage.process(
++            click_wav, params={"max_candidates": 2, "min_score": 0.0}
++        )
+         assert len(result) <= 2
+ 
+     def test_nonexistent_file_returns_empty(self, stage):
+@@ -141,9 +160,13 @@ class TestWithMockedEvaluator:
+             selected_candidates=[
+                 ScoredLoopCandidate(
+                     candidate=LoopCandidate(
+-                        start_sample=0, end_sample=2 * SR,
+-                        start_time=0.0, end_time=2.0,
+-                        duration=2.0, duration_bars=1.0, bpm=120.0,
++                        start_sample=0,
++                        end_sample=2 * SR,
++                        start_time=0.0,
++                        end_time=2.0,
++                        duration=2.0,
++                        duration_bars=1.0,
++                        bpm=120.0,
+                     ),
+                     scores=LoopHeuristicScores(
+                         beat_alignment=0.9,
+@@ -210,32 +233,47 @@ class TestExactParamsAndMetadata:
+             "min_score": 0.3,
+             "overlap_threshold": 0.5,
+             "weights": None,
++            "max_raw_candidates": 200,
++            "recurrence_similarity": 0.97,
+         }
+ 
+     def test_weights_forwarded_to_evaluator(self, stage):
+         w = {"beat_alignment": 2.0}
+-        with patch(
+-            "src.core.stages.loop_detection_stage.LoopEvaluator"
+-        ) as MockEval:
++        with patch("src.core.stages.loop_detection_stage.LoopEvaluator") as MockEval:
+             MockEval.return_value.evaluate.return_value = LoopDetectionResult(
+-                audio_path="/t.wav", sample_rate=SR, duration=1.0,
+-                detected_bpm=120.0, selected_candidates=[],
++                audio_path="/t.wav",
++                sample_rate=SR,
++                duration=1.0,
++                detected_bpm=120.0,
++                selected_candidates=[],
++            )
++            stage.process(
++                "/t.wav",
++                params={
++                    "weights": w,
++                    "max_raw_candidates": 37,
++                    "recurrence_similarity": 0.99,
++                },
+             )
+-            stage.process("/t.wav", params={"weights": w})
+         assert MockEval.call_args.kwargs["weights"] is w
++        assert MockEval.call_args.kwargs["max_raw_candidates"] == 37
++        assert MockEval.call_args.kwargs["recurrence_similarity"] == 0.99
+ 
+     def test_evaluator_ctor_params_exact(self, stage):
+-        with patch(
+-            "src.core.stages.loop_detection_stage.LoopEvaluator"
+-        ) as MockEval:
++        with patch("src.core.stages.loop_detection_stage.LoopEvaluator") as MockEval:
+             MockEval.return_value.evaluate.return_value = LoopDetectionResult(
+-                audio_path="/t.wav", sample_rate=SR, duration=1.0,
+-                detected_bpm=120.0, selected_candidates=[],
++                audio_path="/t.wav",
++                sample_rate=SR,
++                duration=1.0,
++                detected_bpm=120.0,
++                selected_candidates=[],
+             )
+             stage.process("/t.wav")
+         kw = MockEval.call_args.kwargs
+         assert kw["min_loop_duration"] == 0.5
+         assert kw["max_loop_duration"] == 32.0
++        assert kw["max_raw_candidates"] == 200
++        assert kw["recurrence_similarity"] == 0.97
+         ek = MockEval.return_value.evaluate.call_args.kwargs
+         assert ek["n"] == 5 and ek["min_score"] == 0.3
+         assert ek["overlap_threshold"] == 0.5
+@@ -243,12 +281,13 @@ class TestExactParamsAndMetadata:
+     def test_issues_logged(self, stage, caplog):
+         import logging
+ 
+-        with patch(
+-            "src.core.stages.loop_detection_stage.LoopEvaluator"
+-        ) as MockEval:
++        with patch("src.core.stages.loop_detection_stage.LoopEvaluator") as MockEval:
+             MockEval.return_value.evaluate.return_value = LoopDetectionResult(
+-                audio_path="/t.wav", sample_rate=SR, duration=1.0,
+-                detected_bpm=120.0, selected_candidates=[],
++                audio_path="/t.wav",
++                sample_rate=SR,
++                duration=1.0,
++                detected_bpm=120.0,
++                selected_candidates=[],
+                 issues=["too short", "noisy"],
+             )
+             with caplog.at_level(
+@@ -261,28 +300,36 @@ class TestExactParamsAndMetadata:
+ 
+     def test_metadata_duration_bars_and_bpm(self, stage):
+         mock_result = LoopDetectionResult(
+-            audio_path="/t.wav", sample_rate=SR, duration=8.0,
++            audio_path="/t.wav",
++            sample_rate=SR,
++            duration=8.0,
+             detected_bpm=120.0,
+             selected_candidates=[
+                 ScoredLoopCandidate(
+                     candidate=LoopCandidate(
+-                        start_sample=0, end_sample=2 * SR,
+-                        start_time=0.0, end_time=2.0,
+-                        duration=2.0, duration_bars=4.0, bpm=120.0,
++                        start_sample=0,
++                        end_sample=2 * SR,
++                        start_time=0.0,
++                        end_time=2.0,
++                        duration=2.0,
++                        duration_bars=4.0,
++                        bpm=120.0,
+                     ),
+                     scores=LoopHeuristicScores(
+-                        beat_alignment=0.9, spectral_similarity=0.8,
+-                        duration_quantization=1.0, zero_crossing_cleanliness=1.0,
+-                        rms_energy_consistency=0.7, onset_regularity=0.6,
++                        beat_alignment=0.9,
++                        spectral_similarity=0.8,
++                        duration_quantization=1.0,
++                        zero_crossing_cleanliness=1.0,
++                        rms_energy_consistency=0.7,
++                        onset_regularity=0.6,
+                         spectral_stability=0.5,
+                     ),
+-                    overall_score=0.82, rank=1,
++                    overall_score=0.82,
++                    rank=1,
+                 ),
+             ],
+         )
+-        with patch(
+-            "src.core.stages.loop_detection_stage.LoopEvaluator"
+-        ) as MockEval:
++        with patch("src.core.stages.loop_detection_stage.LoopEvaluator") as MockEval:
+             MockEval.return_value.evaluate.return_value = mock_result
+             result = stage.process("/t.wav")
+         meta = result[0]["metadata"]
+diff --git a/tests/core/stages/test_slice_planning_mutants.py b/tests/core/stages/test_slice_planning_mutants.py
+index 96789fc..04d8a13 100644
+--- a/tests/core/stages/test_slice_planning_mutants.py
++++ b/tests/core/stages/test_slice_planning_mutants.py
+@@ -63,9 +63,7 @@ class TestExactSliceArithmetic:
+         assert result[0]["end_time"] == 0.05
+ 
+     def test_unsorted_onsets_sorted(self, stage):
+-        result = stage.process(
+-            [1.0, 0.0, 0.5], {"project_type": "sample_pack"}
+-        )
++        result = stage.process([1.0, 0.0, 0.5], {"project_type": "sample_pack"})
+         assert [s["start_time"] for s in result] == [0.0, 0.5, 1.0]
+ 
+     def test_segment_fields(self, stage):
+@@ -86,9 +84,7 @@ class TestInputHandling:
+         assert [s["start_time"] for s in result] == [0.0, 0.5]
+ 
+     def test_numpy_input_converted(self, stage):
+-        result = stage.process(
+-            np.array([0.1, 0.2]), {"project_type": "sample_pack"}
+-        )
++        result = stage.process(np.array([0.1, 0.2]), {"project_type": "sample_pack"})
+         assert len(result) == 2
+         assert result[0]["start_time"] == pytest.approx(0.1)
+ 
+@@ -99,9 +95,7 @@ class TestInputHandling:
+ 
+ class TestLoopPlanning:
+     def test_fallback_loop_exact_shape(self, stage):
+-        result = stage.process(
+-            [0.5, 1.5], {"project_type": "virtual_instrument"}
+-        )
++        result = stage.process([0.5, 1.5], {"project_type": "virtual_instrument"})
+         assert result == [
+             {
+                 "start_time": 0.0,
+@@ -112,19 +106,17 @@ class TestLoopPlanning:
+         ]
+ 
+     def test_fallback_empty_onsets(self, stage):
+-        result = stage.process(
+-            [], {"project_type": "virtual_instrument"}
+-        )
++        result = stage.process([], {"project_type": "virtual_instrument"})
+         assert result == []
+ 
+     def test_evaluator_candidates_returned(self, stage):
+         candidate = MagicMock(start_time=1.0, end_time=3.0, duration_bars=4, bpm=120.0)
+         scored = MagicMock(candidate=candidate, overall_score=0.9, rank=1)
+         result_mock = MagicMock(selected_candidates=[scored])
++        relationships = {"schema_version": 1, "scope": "retained_candidates"}
++        result_mock.relationship_metadata.return_value = relationships
+         context = {"project_type": "virtual_instrument", "file_path": "/f.wav"}
+-        with patch(
+-            "src.core.loop_evaluator.LoopEvaluator"
+-        ) as mock_eval_cls:
++        with patch("src.core.loop_evaluator.LoopEvaluator") as mock_eval_cls:
+             mock_eval_cls.return_value.evaluate.return_value = result_mock
+             result = stage.process([0.5], {}, context)
+         assert len(result) == 1
+@@ -138,15 +130,15 @@ class TestLoopPlanning:
+             "rank": 1,
+             "duration_bars": 4,
+             "bpm": 120.0,
++            "loop_relationships": relationships,
+         }
++        result_mock.relationship_metadata.assert_called_once_with(candidate)
+         # Result is stashed in context for downstream stages.
+         assert context["loop_detection_result"] is result_mock
+ 
+     def test_evaluator_failure_falls_back(self, stage):
+         context = {"project_type": "virtual_instrument", "file_path": "/f.wav"}
+-        with patch(
+-            "src.core.loop_evaluator.LoopEvaluator"
+-        ) as mock_eval_cls:
++        with patch("src.core.loop_evaluator.LoopEvaluator") as mock_eval_cls:
+             mock_eval_cls.return_value.evaluate.side_effect = OSError("bad")
+             result = stage.process([0.5, 1.5], {}, context)
+         assert result[0]["metadata"]["source"] == "full_audio_fallback"
+@@ -172,9 +164,7 @@ class TestProjectTypeRouting:
+     def test_enum_value_normalized(self, stage):
+         from src.database.models import ProjectType
+ 
+-        result = stage.process(
+-            [0.0], {"project_type": ProjectType.VIRTUAL_INSTRUMENT}
+-        )
++        result = stage.process([0.0], {"project_type": ProjectType.VIRTUAL_INSTRUMENT})
+         assert result[0]["type"] == "loop"
+ 
+ 
+@@ -198,6 +188,8 @@ class TestParamsAndProperties:
+                 "max_loop_length": 32.0,
+                 "max_candidates": 5,
+                 "min_score": 0.3,
++                "max_raw_candidates": 200,
++                "recurrence_similarity": 0.97,
+             },
+         }
+ 
+@@ -211,9 +203,7 @@ class TestParamsAndProperties:
+         assert result[0]["end_time"] == pytest.approx(0.35)
+ 
+     def test_numpy_array_input(self, stage):
+-        result = stage.process(
+-            np.array([0.0, 0.5]), {"project_type": "sample_pack"}
+-        )
++        result = stage.process(np.array([0.0, 0.5]), {"project_type": "sample_pack"})
+         assert [s["start_time"] for s in result] == [0.0, 0.5]
+ 
+     def test_enum_project_type_normalized(self, stage):
+@@ -221,9 +211,7 @@ class TestParamsAndProperties:
+ 
+         evaluator = MagicMock()
+         evaluator.evaluate.return_value = MagicMock(selected_candidates=[])
+-        with patch(
+-            "src.core.loop_evaluator.LoopEvaluator", return_value=evaluator
+-        ):
++        with patch("src.core.loop_evaluator.LoopEvaluator", return_value=evaluator):
+             result = stage.process(
+                 [0.0, 0.5],
+                 None,
+@@ -239,9 +227,7 @@ class TestParamsAndProperties:
+     def test_audio_file_context_key(self, stage):
+         evaluator = MagicMock()
+         evaluator.evaluate.return_value = MagicMock(selected_candidates=[])
+-        with patch(
+-            "src.core.loop_evaluator.LoopEvaluator", return_value=evaluator
+-        ):
++        with patch("src.core.loop_evaluator.LoopEvaluator", return_value=evaluator):
+             stage.process(
+                 [0.0, 0.5],
+                 {"project_type": "virtual_instrument"},
+@@ -284,12 +270,16 @@ class TestParamsAndProperties:
+                         "min_loop_length": 7.0,
+                         "max_candidates": 3,
+                         "min_score": 0.9,
++                        "max_raw_candidates": 37,
++                        "recurrence_similarity": 0.99,
+                     },
+                 },
+                 {"file_path": "/tmp/x.wav"},
+             )
+         assert cls.call_args.kwargs["min_loop_duration"] == 7.0
+         assert cls.call_args.kwargs["max_loop_duration"] == 32.0
++        assert cls.call_args.kwargs["max_raw_candidates"] == 37
++        assert cls.call_args.kwargs["recurrence_similarity"] == 0.99
+         assert evaluator.evaluate.call_args.kwargs["n"] == 3
+         assert evaluator.evaluate.call_args.kwargs["min_score"] == 0.9
+ 
+diff --git a/tests/core/stages/test_slicing_real_audio.py b/tests/core/stages/test_slicing_real_audio.py
+index d8d65e6..eeb2afd 100644
+--- a/tests/core/stages/test_slicing_real_audio.py
++++ b/tests/core/stages/test_slicing_real_audio.py
+@@ -7,6 +7,7 @@ incorrect unit conversions, ignored parameters, boundary clamping issues, and
+ crashes in the loop-planning path.
+ """
+ 
++import json
+ import os
+ from pathlib import Path
+ 
+@@ -33,14 +34,12 @@ DRUM_LOOP_DIR = FIXTURES / "drum_loops"
+ HARMONIC_LOOP_DIR = FIXTURES / "harmonic_loops"
+ RAW_DIR = FIXTURES / "raw_material"
+ 
+-HIHAT = ONESHOT_DIR / "WAEDMM Hihat1.wav"            # 0.365s, 44.1k stereo
+-SHORT_HIHAT = ONESHOT_DIR / "WAEDMM Hihat10.wav"    # 0.047s, 48k mono
+-HOT_HIHAT = ONESHOT_DIR / "WAEDMM Hihat11.wav"      # 0.129s, peak > 1.0
++HIHAT = ONESHOT_DIR / "WAEDMM Hihat1.wav"  # 0.365s, 44.1k stereo
++SHORT_HIHAT = ONESHOT_DIR / "WAEDMM Hihat10.wav"  # 0.047s, 48k mono
++HOT_HIHAT = ONESHOT_DIR / "WAEDMM Hihat11.wav"  # 0.129s, peak > 1.0
+ DRUM_LOOP = DRUM_LOOP_DIR / "WA_GP_Percussion_15_Wet_115BPM.wav"  # 16.7s
+-HARMONIC_LOOP = (
+-    HARMONIC_LOOP_DIR / "WA_GP_Synth_Bass_Pluck_Melody_01_115BPM_Gmin.wav"
+-)
+-RAW_QUIET = next(RAW_DIR.glob("monocap_*.wav"))     # 3.2s, peak ~0.18
++HARMONIC_LOOP = HARMONIC_LOOP_DIR / "WA_GP_Synth_Bass_Pluck_Melody_01_115BPM_Gmin.wav"
++RAW_QUIET = next(RAW_DIR.glob("monocap_*.wav"))  # 3.2s, peak ~0.18
+ 
+ pytestmark = pytest.mark.skipif(
+     not FIXTURES.is_dir(), reason="audio fixtures directory not present"
+@@ -206,7 +205,9 @@ class TestSlicingRealFiles:
+         assert samples[0]["start_time"] == pytest.approx(0.0, abs=0.05)
+         assert samples[-1]["end_time"] == pytest.approx(file_dur, abs=0.1)
+ 
+-    def test_files_actually_read_from_disk(self, tmp_path, session, recording, monkeypatch):
++    def test_files_actually_read_from_disk(
++        self, tmp_path, session, recording, monkeypatch
++    ):
+         """Two different files must not produce identical slices (the test-env
+         shortcut used to return random data regardless of the file path)."""
+         ctx = {
+@@ -263,9 +264,7 @@ class TestSlicePlanningWithRealFiles:
+         """Heuristic loop detection on a real 8-bar loop yields candidates."""
+         stage = SlicePlanningStage()
+         context = {"file_path": str(DRUM_LOOP)}
+-        result = stage.process(
+-            [0.0], {"project_type": "virtual_instrument"}, context
+-        )
++        result = stage.process([0.0], {"project_type": "virtual_instrument"}, context)
+         assert isinstance(result, list)
+ 
+ 
+@@ -285,9 +284,7 @@ class TestOnsetDetectionRealFiles:
+         """When detection_params requests units='time' the returned values are
+         already seconds and must not be treated as frames/samples."""
+         stage = OnsetDetectionStage()
+-        onsets = stage.process(
+-            str(DRUM_LOOP), {"detection_params": {"units": "time"}}
+-        )
++        onsets = stage.process(str(DRUM_LOOP), {"detection_params": {"units": "time"}})
+         file_dur = _duration(DRUM_LOOP)
+         assert max(onsets) > file_dur * 0.25
+         assert max(onsets) <= file_dur + 0.05
+@@ -317,6 +314,12 @@ class TestIntelligentSlicingEndToEnd:
+         assert "loop_detection_result" in ctx
+         assert len(samples) >= 1
+         assert any(s["sample_type"] == "loop" for s in samples)
++        for sample in samples:
++            row = ctx["db_session"].get(SampleModel, sample["id"])
++            relationships = json.loads(row.metadata_json)["loop_relationships"]
++            assert relationships["schema_version"] == 1
++            assert relationships["family"]["family_id"] == relationships["family_id"]
++            assert relationships["occurrences"]
+ 
+ 
+ class TestWorkflowExecution:
+diff --git a/tests/core/test_audio_analysis_mutants.py b/tests/core/test_audio_analysis_mutants.py
+index 1e411c5..3be5858 100644
+--- a/tests/core/test_audio_analysis_mutants.py
++++ b/tests/core/test_audio_analysis_mutants.py
+@@ -25,18 +25,16 @@ class TestDetectBpm:
+     @pytest.mark.parametrize(
+         "reported,expected",
+         [
+-            (120.0, 120.0),   # in-range: untouched
+-            (40.0, 40.0),     # boundary: NOT doubled (< 40 is)
+-            (39.9, 79.8),     # below: doubled
+-            (200.0, 200.0),   # boundary: NOT halved (> 200 is)
++            (120.0, 120.0),  # in-range: untouched
++            (40.0, 40.0),  # boundary: NOT doubled (< 40 is)
++            (39.9, 79.8),  # below: doubled
++            (200.0, 200.0),  # boundary: NOT halved (> 200 is)
+             (200.1, 100.05),  # above: halved
+         ],
+     )
+     def test_tempo_range_adjustments(self, reported, expected):
+         with (
+-            patch(
+-                f"{MOD}.librosa.load", return_value=(np.zeros(100), 22050)
+-            ),
++            patch(f"{MOD}.librosa.load", return_value=(np.zeros(100), 22050)),
+             patch(
+                 f"{MOD}.librosa.beat.beat_track",
+                 return_value=(np.array([reported]), None),
+@@ -46,9 +44,7 @@ class TestDetectBpm:
+ 
+     def test_scalar_tempo(self):
+         with (
+-            patch(
+-                f"{MOD}.librosa.load", return_value=(np.zeros(100), 22050)
+-            ),
++            patch(f"{MOD}.librosa.load", return_value=(np.zeros(100), 22050)),
+             patch(
+                 f"{MOD}.librosa.beat.beat_track",
+                 return_value=(120.0, None),
+@@ -67,42 +63,34 @@ class TestDetectBpm:
+     def test_error_returns_zero(self, caplog):
+         with (
+             caplog.at_level(logging.WARNING),
+-            patch(
+-                f"{MOD}.librosa.load", side_effect=OSError("unreadable")
+-            ),
++            patch(f"{MOD}.librosa.load", side_effect=OSError("unreadable")),
+         ):
+             assert aa.detect_bpm("x.wav") == 0.0
+-        assert any(
+-            m.startswith("BPM detection failed:") for m in _msgs(caplog)
+-        )
++        assert any(m.startswith("BPM detection failed:") for m in _msgs(caplog))
+ 
+ 
+ class TestDetectKey:
+     def _run(self, chroma_avg):
+         chroma = np.tile(chroma_avg.reshape(12, 1), (1, 4))
+         with (
+-            patch(
+-                f"{MOD}.librosa.load", return_value=(np.zeros(100), 22050)
+-            ),
++            patch(f"{MOD}.librosa.load", return_value=(np.zeros(100), 22050)),
+             patch(f"{MOD}.librosa.cqt", return_value=np.zeros((1, 1))),
+-            patch(
+-                f"{MOD}.librosa.feature.chroma_cqt", return_value=chroma
+-            ),
++            patch(f"{MOD}.librosa.feature.chroma_cqt", return_value=chroma),
+         ):
+             return aa.detect_key("x.wav")
+ 
+     def test_major_when_major_third_stronger(self):
+         chroma = np.zeros(12)
+-        chroma[0] = 10.0    # C is the pitch class
+-        chroma[4] = 5.0     # major third (E)
+-        chroma[3] = 1.0     # minor third (D#)
++        chroma[0] = 10.0  # C is the pitch class
++        chroma[4] = 5.0  # major third (E)
++        chroma[3] = 1.0  # minor third (D#)
+         assert self._run(chroma) == "C"
+ 
+     def test_minor_when_minor_third_stronger(self):
+         chroma = np.zeros(12)
+-        chroma[9] = 10.0    # A is the pitch class
+-        chroma[0] = 5.0     # A + 3 = 0 (C) minor third
+-        chroma[1] = 1.0     # A + 4 = 1 (C#) major third
++        chroma[9] = 10.0  # A is the pitch class
++        chroma[0] = 5.0  # A + 3 = 0 (C) minor third
++        chroma[1] = 1.0  # A + 4 = 1 (C#) major third
+         assert self._run(chroma) == "Am"
+ 
+     def test_tie_goes_minor(self):
+@@ -118,9 +106,7 @@ class TestDetectKey:
+             patch(f"{MOD}.librosa.load", side_effect=ValueError("bad")),
+         ):
+             assert aa.detect_key("x.wav") == ""
+-        assert any(
+-            m.startswith("Key detection failed:") for m in _msgs(caplog)
+-        )
++        assert any(m.startswith("Key detection failed:") for m in _msgs(caplog))
+ 
+     def test_load_is_mono(self):
+         chroma = np.zeros((12, 4))
+@@ -132,9 +118,7 @@ class TestDetectKey:
+                 return_value=(np.zeros(100), 22050),
+             ) as mock_load,
+             patch(f"{MOD}.librosa.cqt", return_value=np.zeros((1, 1))),
+-            patch(
+-                f"{MOD}.librosa.feature.chroma_cqt", return_value=chroma
+-            ),
++            patch(f"{MOD}.librosa.feature.chroma_cqt", return_value=chroma),
+         ):
+             aa.detect_key("x.wav")
+         mock_load.assert_called_once_with("x.wav", sr=None, mono=True)
+@@ -142,8 +126,18 @@ class TestDetectKey:
+     @pytest.mark.parametrize(
+         "pitch_class,expected",
+         [
+-            (0, "C"), (1, "C#"), (2, "D"), (3, "D#"), (4, "E"), (5, "F"),
+-            (6, "F#"), (7, "G"), (8, "G#"), (9, "A"), (10, "A#"), (11, "B"),
++            (0, "C"),
++            (1, "C#"),
++            (2, "D"),
++            (3, "D#"),
++            (4, "E"),
++            (5, "F"),
++            (6, "F#"),
++            (7, "G"),
++            (8, "G#"),
++            (9, "A"),
++            (10, "A#"),
++            (11, "B"),
+         ],
+     )
+     def test_full_note_table(self, pitch_class, expected):
+@@ -157,8 +151,8 @@ class TestDetectKey:
+         # changes the compared indices and must flip the result.
+         chroma = np.zeros(12)
+         chroma[9] = 10.0
+-        chroma[1] = 5.0   # major third of A
+-        chroma[0] = 1.0   # minor third of A
++        chroma[1] = 5.0  # major third of A
++        chroma[0] = 1.0  # minor third of A
+         assert self._run(chroma) == "A"
+ 
+ 
+@@ -179,12 +173,10 @@ def _sc(start, end, score):
+ 
+ class TestDetectLoopPoints:
+     def test_maps_candidates(self):
+-        result = MagicMock(
+-            selected_candidates=[_sc(0, 44100, 0.9), _sc(100, 200, 0.5)]
+-        )
+-        with patch(
+-            "src.core.loop_evaluator.LoopEvaluator"
+-        ) as cls:
++        result = MagicMock(selected_candidates=[_sc(0, 44100, 0.9), _sc(100, 200, 0.5)])
++        relationships = {"schema_version": 1, "scope": "retained_candidates"}
++        result.relationship_metadata.return_value = relationships
++        with patch("src.core.loop_evaluator.LoopEvaluator") as cls:
+             cls.return_value.evaluate.return_value = result
+             loops = aa.detect_loop_points("x.wav", sr=22050, n=5, min_score=0.3)
+         cls.return_value.evaluate.assert_called_once_with(
+@@ -199,6 +191,7 @@ class TestDetectLoopPoints:
+                 "end_time": 1.0,
+                 "duration_bars": 4.0,
+                 "bpm": 120.0,
++                "loop_relationships": relationships,
+             },
+             {
+                 "loop_start": 100,
+@@ -208,14 +201,13 @@ class TestDetectLoopPoints:
+                 "end_time": 200 / 44100.0,
+                 "duration_bars": 4.0,
+                 "bpm": 120.0,
++                "loop_relationships": relationships,
+             },
+         ]
+ 
+     def test_defaults_forwarded(self):
+         with patch("src.core.loop_evaluator.LoopEvaluator") as cls:
+-            cls.return_value.evaluate.return_value = MagicMock(
+-                selected_candidates=[]
+-            )
++            cls.return_value.evaluate.return_value = MagicMock(selected_candidates=[])
+             aa.detect_loop_points("x.wav")
+         cls.return_value.evaluate.assert_called_once_with(
+             "x.wav", sr=None, n=5, min_score=0.3
+@@ -228,9 +220,7 @@ class TestDetectLoopPoints:
+         ):
+             cls.return_value.evaluate.side_effect = RuntimeError("boom")
+             assert aa.detect_loop_points("x.wav") == []
+-        assert any(
+-            m.startswith("Loop detection failed:") for m in _msgs(caplog)
+-        )
++        assert any(m.startswith("Loop detection failed:") for m in _msgs(caplog))
+ 
+ 
+ class TestDetectBestLoopPoint:
+@@ -253,7 +243,7 @@ class TestParseBitDepth:
+             ("PCM_16", 16),
+             ("PCM_24", 24),
+             ("FLOAT", 32),
+-            ("DOUBLE", None),   # digits? none; FLOAT not present
++            ("DOUBLE", None),  # digits? none; FLOAT not present
+             ("", None),
+         ],
+     )
+@@ -303,9 +293,7 @@ class TestAnalyzeAudioMetadata:
+         y = np.linspace(0.01, 1.0, 2000)  # nonzero noise floor
+         with (
+             patch(f"{MOD}.sf.info") as info,
+-            patch(
+-                f"{MOD}.librosa.load", return_value=(y, 44100)
+-            ) as mock_load,
++            patch(f"{MOD}.librosa.load", return_value=(y, 44100)) as mock_load,
+             patch.object(aa, "detect_bpm", return_value=100.0),
+             patch.object(aa, "detect_key", return_value="C"),
+             patch.object(aa, "detect_loop_points", return_value=[]),
+@@ -323,9 +311,7 @@ class TestAnalyzeAudioMetadata:
+         assert out["loudness"] == pytest.approx(20 * np.log10(rms))
+         peak = np.max(np.abs(y))
+         nf = np.percentile(np.abs(y), 5)
+-        assert out["dynamic_range"] == pytest.approx(
+-            20 * np.log10(peak / nf)
+-        )
++        assert out["dynamic_range"] == pytest.approx(20 * np.log10(peak / nf))
+         assert out["is_loop"] is False
+         assert out["loop_points"] is None
+         assert out["transient_positions"] == [0.1]
+@@ -344,17 +330,17 @@ class TestAnalyzeAudioMetadata:
+                 ),
+                 patch.object(aa, "detect_bpm", return_value=100.0),
+                 patch.object(aa, "detect_key", return_value="C"),
+-                patch.object(
+-                    aa, "detect_loop_points", return_value=[best]
+-                ),
++                patch.object(aa, "detect_loop_points", return_value=[best]),
+                 patch(
+                     f"{MOD}.librosa.onset.onset_detect",
+                     return_value=np.array([]),
+                 ),
+             ):
+                 info.return_value = MagicMock(
+-                    duration=1.0, samplerate=44100,
+-                    channels=1, subtype="PCM_16",
++                    duration=1.0,
++                    samplerate=44100,
++                    channels=1,
++                    subtype="PCM_16",
+                 )
+                 out = aa.analyze_audio_metadata("x.wav")
+             assert out["is_loop"] is expected
+diff --git a/tests/core/test_loop_evaluator.py b/tests/core/test_loop_evaluator.py
+index 51fcdda..99bdbe6 100644
+--- a/tests/core/test_loop_evaluator.py
++++ b/tests/core/test_loop_evaluator.py
+@@ -1,7 +1,9 @@
+ """Tests for the LoopEvaluator loop detection and scoring module."""
+ 
+ import dataclasses
++import json
+ import os
++from unittest.mock import patch
+ 
+ import numpy as np
+ import pytest
+@@ -103,6 +105,12 @@ class TestUtilities:
+     def test_clamp_above_one(self):
+         assert _clamp(1.5) == 1.0
+ 
++    def test_clamp_normalizes_numpy_scalar_for_json(self) -> None:
++        """Scores must remain serializable when a heuristic returns float32."""
++        value = _clamp(np.float32(0.625))
++        assert type(value) is float
++        assert json.loads(json.dumps({"confidence": value})) == {"confidence": 0.625}
++
+     def test_cosine_similarity_identical(self):
+         v = np.array([1.0, 2.0, 3.0])
+         assert _cosine_similarity(v, v) == pytest.approx(1.0, abs=0.01)
+@@ -167,6 +175,267 @@ class TestCandidateDetection:
+ # ---------------------------------------------------------------------------
+ 
+ 
++class TestBoundedCandidateSearch:
++    """Exercise full-recording coverage and recurrence-aware retention."""
++
++    @pytest.mark.parametrize("beat_grid", [False, True])
++    def test_budget_preserves_late_regions_and_all_bar_lengths(
++        self, beat_grid: bool
++    ) -> None:
++        """The scoring cap must not truncate the search at early one-bar loops."""
++        sr = 8000
++        evaluator = LoopEvaluator(max_raw_candidates=24)
++        beats = np.arange(0.0, 128.5, 0.5) if beat_grid else np.array([])
++        with patch.object(evaluator, "_get_beat_times", return_value=beats):
++            candidates = evaluator.detect_candidates(np.zeros(sr * 128), sr, 120.0)
++        assert len(candidates) == 24
++        assert {round(c.duration_bars) for c in candidates} == {1, 2, 4, 8, 16}
++        assert max(c.start_time for c in candidates) > 100
++        assert len({c.candidate_id for c in candidates}) == len(candidates)
++
++    @pytest.mark.parametrize("budget", [0, -1])
++    def test_rejects_nonpositive_budget(self, budget: int) -> None:
++        """A zero-size heap must not accidentally admit a candidate."""
++        with pytest.raises(ValueError, match="max_raw_candidates"):
++            LoopEvaluator(max_raw_candidates=budget)
++
++    def test_recurrences_match_gain_variants_but_not_reordered_content(self) -> None:
++        """Families compare ordered content rather than an average spectrum."""
++        sr = 8000
++        motif = np.concatenate(
++            [_sine_wave(frequency, 0.5, sr) for frequency in (220, 330, 440, 660)]
++        )
++        reversed_motif = np.concatenate(
++            [_sine_wave(frequency, 0.5, sr) for frequency in (660, 440, 330, 220)]
++        )
++        noise = np.random.default_rng(7).normal(0, 0.0001, len(motif))
++        audio = np.concatenate([motif, motif * 0.65 + noise, reversed_motif, motif])
++        evaluator = LoopEvaluator()
++        with patch.object(evaluator, "_get_beat_times", return_value=np.array([])):
++            candidates = evaluator.detect_candidates(audio, sr, 120.0)
++        by_bounds = {(c.start_time, c.end_time): c for c in candidates}
++        first, variant = by_bounds[(0.0, 2.0)], by_bounds[(2.0, 4.0)]
++        assert first.family_id == variant.family_id
++        assert variant.family_similarity > 0.97
++        assert by_bounds[(4.0, 6.0)].family_id != first.family_id
++        assert by_bounds[(0.0, 4.0)].family_id != first.family_id
++
++    @pytest.mark.parametrize("threshold", [0.0, -0.1, 1.01, float("nan")])
++    def test_rejects_invalid_similarity(self, threshold: float) -> None:
++        """Similarity configuration has a meaningful cosine range."""
++        with pytest.raises(ValueError, match="recurrence_similarity"):
++            LoopEvaluator(recurrence_similarity=threshold)
++
++    def test_anchors_prevent_transitive_family_drift(self) -> None:
++        """A matches B and B matches C must not imply A matches C."""
++        from src.core.loop_evaluator import _LoopCandidatePool, _LoopProposal
++
++        pool = _LoopCandidatePool(12, recurrence_similarity=0.97)
++        for index, angle in enumerate((0.0, np.pi / 15, 2 * np.pi / 15)):
++            pool.add(
++                _LoopProposal(
++                    candidate=LoopEvaluator._make_candidate(
++                        index * 2, index * 2 + 2, 100, 120, 2
++                    ),
++                    descriptor=np.array([np.cos(angle), np.sin(angle)]),
++                    coarse_score=1.0 - index * 0.01,
++                    duration_tier=1,
++                    region=0,
++                )
++            )
++        retained = pool.retained()
++        assert retained[0].family_id == retained[1].family_id
++        assert retained[0].family_id != retained[2].family_id
++        assert all(c.family_similarity >= 0.97 for c in retained)
++        assert [c.candidate_id for c in pool.retained()] == [
++            c.candidate_id for c in retained
++        ]
++
++    def test_silence_does_not_claim_acoustic_recurrence(self) -> None:
++        """Zero descriptors do not provide similarity evidence."""
++        evaluator = LoopEvaluator()
++        with patch.object(evaluator, "_get_beat_times", return_value=np.array([])):
++            candidates = evaluator.detect_candidates(np.zeros(8000 * 8), 8000, 120.0)
++        assert len({c.family_id for c in candidates}) == len(candidates)
++        assert all(c.family_similarity is None for c in candidates)
++
++    @pytest.mark.parametrize("capacity", [0, 1, 3, 11])
++    def test_heap_matches_sorted_oracle_in_both_orders(self, capacity: int) -> None:
++        """Bounded heap retention is independent of insertion order, including ties."""
++        from src.core.loop_evaluator import _BoundedLoopHeap, _LoopProposal
++
++        proposals = [
++            _LoopProposal(
++                candidate=LoopEvaluator._make_candidate(i * 2, i * 2 + 2, 100, 120, 2),
++                descriptor=np.ones(16),
++                coarse_score=float(i % 7),
++                duration_tier=1,
++                region=i % 8,
++            )
++            for i in range(40)
++        ]
++        expected = sorted(
++            proposals,
++            key=lambda p: (
++                -p.coarse_score,
++                p.candidate.start_sample,
++                p.candidate.end_sample,
++            ),
++        )[:capacity]
++        for order in (proposals, list(reversed(proposals))):
++            heap = _BoundedLoopHeap(capacity)
++            for proposal in order:
++                heap.add(proposal)
++                assert len(heap.best()) <= capacity
++            assert [p.candidate.candidate_id for p in heap.best()] == [
++                p.candidate.candidate_id for p in expected
++            ]
++
++    def test_pool_bounds_family_storage_and_admits_late_better_candidate(self) -> None:
++        """Every tier is bounded while later high-quality material can displace early material."""
++        from src.core.loop_evaluator import _LoopCandidatePool, _LoopProposal
++
++        pool = _LoopCandidatePool(12, recurrence_similarity=0.97)
++        for i in range(100):
++            descriptor = np.zeros(128)
++            descriptor[i] = 1
++            pool.add(
++                _LoopProposal(
++                    candidate=LoopEvaluator._make_candidate(
++                        i * 2, i * 2 + 2, 100, 120, 2
++                    ),
++                    descriptor=descriptor,
++                    coarse_score=i / 100,
++                    duration_tier=1,
++                    region=min(7, i // 13),
++                )
++            )
++            assert len(pool.families) <= 12
++            assert all(len(group.occurrences.best()) <= 3 for group in pool.families)
++            heaps = [pool.global_heap, *pool.durations.values(), *pool.regions.values()]
++            heaps += [group.occurrences for group in pool.families]
++            assert sum(len(heap.best()) for heap in heaps) <= 6 * pool.budget + 13
++        retained = pool.retained()
++        assert len(retained) == 12
++        assert any(c.start_time == 198 for c in retained)
++
++    def test_family_tier_preserves_a_variant_outside_global_top_k(self) -> None:
++        """A flood of copies cannot crowd out a distinct musical idea."""
++        from src.core.loop_evaluator import _LoopCandidatePool, _LoopProposal
++
++        pool = _LoopCandidatePool(12, recurrence_similarity=0.97)
++        for i in range(80):
++            pool.add(
++                _LoopProposal(
++                    candidate=LoopEvaluator._make_candidate(
++                        i * 2, i * 2 + 2, 100, 120, 2
++                    ),
++                    descriptor=np.array([1.0, 0.0]),
++                    coarse_score=0.99,
++                    duration_tier=1,
++                    region=0,
++                )
++            )
++        pool.add(
++            _LoopProposal(
++                candidate=LoopEvaluator._make_candidate(160, 162, 100, 120, 2),
++                descriptor=np.array([0.0, 1.0]),
++                coarse_score=0.9,
++                duration_tier=1,
++                region=0,
++            )
++        )
++        retained = pool.retained()
++        assert any(c.start_time == 160 for c in retained)
++        assert len({c.family_id for c in retained}) == 2
++
++
++class TestLoopRelationships:
++    """Keep nested and recurring loop relationships available to product consumers."""
++
++    @staticmethod
++    def _scored(
++        start: float, end: float, score: float, family: str
++    ) -> ScoredLoopCandidate:
++        """Build a scored occurrence with an explicit recurrence family."""
++        candidate = LoopEvaluator._make_candidate(start, end, 100, 120, 2)
++        candidate.family_id = family
++        candidate.family_anchor_id = candidate.candidate_id
++        candidate.family_similarity = 1.0
++        return ScoredLoopCandidate(candidate, LoopHeuristicScores(), score)
++
++    def test_nested_loops_are_not_suppressed_as_duplicates(self) -> None:
++        """Different scales remain selectable even at the same source position."""
++        scored = [
++            self._scored(0, 2, 0.95, "short"),
++            self._scored(0, 4, 0.94, "medium"),
++            self._scored(0, 8, 0.93, "long"),
++        ]
++        selected = LoopEvaluator().select_best(scored, n=3)
++        assert selected == scored
++
++    @pytest.mark.parametrize(
++        "alternative_score, expected", [(0.92, "other"), (0.5, "same")]
++    )
++    def test_family_diversity_does_not_force_large_quality_loss(
++        self, alternative_score: float, expected: str
++    ) -> None:
++        """Promote an unseen family only within the quality window."""
++        scored = [
++            self._scored(0, 2, 0.95, "same"),
++            self._scored(4, 6, 0.94, "same"),
++            self._scored(8, 10, alternative_score, "other"),
++        ]
++        selected = LoopEvaluator().select_best(scored, n=2)
++        assert selected[1].candidate.family_id == expected
++        assert selected[0].overall_score >= selected[1].overall_score
++
++    def test_result_keeps_unselected_occurrences_and_nearest_containers(self) -> None:
++        """Versioned JSON metadata can resolve references to unexported alternatives."""
++        evaluator = LoopEvaluator()
++        scored = [
++            self._scored(0, 2, 0.95, "family:loop:0:200"),
++            self._scored(4, 6, 0.90, "family:loop:0:200"),
++            self._scored(0, 4, 0.85, "family:loop:0:400"),
++            self._scored(0, 8, 0.80, "family:loop:0:800"),
++        ]
++        scored[1].candidate.family_anchor_id = scored[0].candidate.candidate_id
++        with (
++            patch(
++                "src.core.loop_evaluator.librosa.load",
++                return_value=(np.zeros(800), 100),
++            ),
++            patch.object(evaluator, "_detect_bpm", return_value=120.0),
++            patch.object(
++                evaluator,
++                "detect_candidates",
++                return_value=[s.candidate for s in scored],
++            ),
++            patch.object(evaluator, "score_candidates", return_value=scored),
++        ):
++            result = evaluator.evaluate("source.wav", n=1)
++        assert len(result.selected_candidates) == 1
++        family = next(
++            f for f in result.families if f.family_id == scored[0].candidate.family_id
++        )
++        assert family.member_candidate_ids == ["loop:0:200", "loop:400:600"]
++        assert family.representative_candidate_id == "loop:0:200"
++        parents = {
++            edge.child_candidate_id: edge.parent_candidate_id
++            for edge in result.containments
++        }
++        assert parents["loop:0:200"] == "loop:0:400"
++        assert parents["loop:0:400"] == "loop:0:800"
++        assert parents["loop:400:600"] == "loop:0:800"
++        metadata = result.relationship_metadata(scored[0].candidate)
++        assert metadata["schema_version"] == 1
++        assert metadata["scope"] == "retained_candidates"
++        assert metadata["parent"]["candidate_id"] == "loop:0:400"
++        assert len(metadata["occurrences"]) == 2
++        assert json.loads(json.dumps(metadata)) == metadata
++        assert len(result.containments) < len(result.all_candidates)
++
++
+ class TestHeuristics:
+     def test_beat_alignment_on_beat_scores_higher(self, evaluator):
+         """A candidate aligned to beats should score higher than one off-beat."""

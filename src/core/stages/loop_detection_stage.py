@@ -7,14 +7,14 @@ scores them using heuristics, and selects the best N candidates.
 
 import dataclasses
 import logging
-from typing import Dict, Any, List, Optional
+from typing import Any
 
+from src.core.loop_evaluator import LoopEvaluator
 from src.core.processing_stages import (
-    AudioProcessingStage,
     DATA_TYPE_FILE_PATH,
+    AudioProcessingStage,
     register_stage,
 )
-from src.core.loop_evaluator import LoopEvaluator
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +45,7 @@ class LoopDetectionStage(AudioProcessingStage):
         return "slice_points"
 
     @property
-    def default_params(self) -> Dict[str, Any]:
+    def default_params(self) -> dict[str, Any]:
         return {
             "max_candidates": 5,
             "min_loop_duration": 0.5,
@@ -53,14 +53,16 @@ class LoopDetectionStage(AudioProcessingStage):
             "min_score": 0.3,
             "overlap_threshold": 0.5,
             "weights": None,
+            "max_raw_candidates": 200,
+            "recurrence_similarity": 0.97,
         }
 
     def process(
         self,
         data: str,
-        params: Optional[Dict[str, Any]] = None,
-        context: Optional[Dict[str, Any]] = None,
-    ) -> List[Dict[str, Any]]:
+        params: dict[str, Any] | None = None,
+        context: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
         """
         Detect loops, score them, and return the best candidates as slice points.
 
@@ -87,6 +89,8 @@ class LoopDetectionStage(AudioProcessingStage):
             weights=merged.get("weights"),
             min_loop_duration=merged["min_loop_duration"],
             max_loop_duration=merged["max_loop_duration"],
+            max_raw_candidates=merged["max_raw_candidates"],
+            recurrence_similarity=merged["recurrence_similarity"],
         )
 
         result = evaluator.evaluate(
@@ -105,24 +109,30 @@ class LoopDetectionStage(AudioProcessingStage):
                 logger.info("Loop detection: %s", issue)
 
         # Convert selected candidates to the standard slice-point format
-        slice_points: List[Dict[str, Any]] = []
+        slice_points: list[dict[str, Any]] = []
         for sc in result.selected_candidates:
-            slice_points.append({
-                "start_time": sc.candidate.start_time,
-                "end_time": sc.candidate.end_time,
-                "type": "loop",
-                "metadata": {
-                    "confidence": sc.overall_score,
-                    "source": "loop_detection",
-                    "loop_scores": dataclasses.asdict(sc.scores),
-                    "rank": sc.rank,
-                    "duration_bars": sc.candidate.duration_bars,
-                    "bpm": sc.candidate.bpm,
-                },
-            })
+            slice_points.append(
+                {
+                    "start_time": sc.candidate.start_time,
+                    "end_time": sc.candidate.end_time,
+                    "type": "loop",
+                    "metadata": {
+                        "confidence": sc.overall_score,
+                        "source": "loop_detection",
+                        "loop_scores": dataclasses.asdict(sc.scores),
+                        "issues": list(sc.issues),
+                        "rank": sc.rank,
+                        "duration_bars": sc.candidate.duration_bars,
+                        "bpm": sc.candidate.bpm,
+                        "loop_relationships": result.relationship_metadata(
+                            sc.candidate
+                        ),
+                    },
+                }
+            )
 
         return slice_points
 
 
 # Register the stage when this module is imported
-register_stage(LoopDetectionStage)
+register_stage(LoopDetectionStage)  # pragma: no mutate - import-time registration

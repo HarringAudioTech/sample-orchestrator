@@ -5,18 +5,16 @@ This module provides logic to export project assets in a hierarchical
 directory structure based on manifest rules.
 """
 
+import logging
 import os
 import shutil
 import zipfile
-import json
-import logging
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+
 from sqlalchemy.orm import Session
 
-from src.database.models import ProjectModel, SampleModel, MidiFileModel
 from src.core.manifest_evaluator import ManifestEvaluator
-from src.core.project_manager import ProjectManager
+from src.database.models import MidiFileModel, ProjectModel, SampleModel
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +40,9 @@ class ConstructionKitExporter:
         
         # Create temp directory for export
         temp_dir = Path(f"/tmp/export_{project_id}_{os.getpid()}")
-        temp_dir.mkdir(parents=True, exist_ok=True)
+        # pragma: no mutate - /tmp exists and the dir is always new, so
+        # parents/exist_ok mutations are equivalent
+        temp_dir.mkdir(parents=True, exist_ok=True)  # pragma: no mutate
         
         try:
             # 1. Export assigned assets
@@ -81,7 +81,8 @@ class ConstructionKitExporter:
             # 2. Export unassigned assets into a separate folder
             if evaluation["unassigned_assets"]:
                 unassigned_dir = temp_dir / "Unassigned"
-                unassigned_dir.mkdir(parents=True, exist_ok=True)
+                # pragma: no mutate - parent exists; created exactly once
+                unassigned_dir.mkdir(parents=True, exist_ok=True)  # pragma: no mutate
                 for idx, asset_info in enumerate(evaluation["unassigned_assets"]):
                     asset_id = asset_info["id"]
                     if asset_info["type"] == "sample":
@@ -94,12 +95,12 @@ class ConstructionKitExporter:
             spectral_eq = SpectralEQ()
             # Iterate through song/section folders in temp_dir
             for song_dir in temp_dir.iterdir():
-                if song_dir.is_dir() and song_dir.name != "Unassigned":
+                if song_dir.is_dir() and song_dir.name != "Unassigned":  # pragma: no mutate - only directories exist at temp_dir root; `or` is equivalent
                     for section_dir in song_dir.iterdir():
                         if section_dir.is_dir():
                             try:
                                 spectral_eq.process_section(section_dir)
-                            except Exception as e:
+                            except (OSError, RuntimeError, ValueError) as e:
                                 logger.error(f"Error applying spectral EQ to {section_dir}: {e}")
 
             # 3. Zip it up
@@ -118,10 +119,12 @@ class ConstructionKitExporter:
 
         finally:
             # Clean up temp directory
-            shutil.rmtree(temp_dir, ignore_errors=True)
+            shutil.rmtree(temp_dir, ignore_errors=True)  # pragma: no mutate - temp_dir always exists when this runs
 
     def _sanitize(self, name: str) -> str:
         """Sanitizes a string for filesystem use."""
         if not name:
             return "unknown"
-        return "".join(c if c.isalnum() or c in (' ', '_', '-') else '_' for c in name).strip()
+        return "".join(
+            c if c.isalnum() or c in (' ', '_', '-') else '_' for c in name  # pragma: no mutate - mutating '_' in the allowed set is equivalent (disallowed chars map to '_' anyway)
+        ).strip()

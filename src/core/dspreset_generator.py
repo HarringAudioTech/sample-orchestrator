@@ -1,15 +1,15 @@
-import xml.etree.ElementTree as ET
 import os
 import shutil
-from src.core.project import Project
+import xml.etree.ElementTree as ET
+
+import soundfile as sf
+
 from src.core.instrument_data import InstrumentData
+from src.core.project import Project
 from src.database.models import (
-    RecordingModel,
     SampleModel,
-    # SampleMappingModel,  # Not directly used in this file
-    SampleMappingItemModel,
+    SampleType,
 )
-from typing import List, Optional  # For type hinting
 
 
 class DecentSamplerPresetGenerator:
@@ -74,7 +74,6 @@ class DecentSamplerPresetGenerator:
             - Creating and appending the <ui> element (including background image).
             - Creating and appending the <groups> element (which involves copying
               sample files into the 'Samples' directory and creating <sample> tags).
-            - Creating and appending an empty <effects> element.
         5. Writes the generated XML structure to a .dspreset file in the main
            instrument directory.
 
@@ -109,7 +108,9 @@ class DecentSamplerPresetGenerator:
             return  # Stop if base directories can't be made
 
         # Copy Artwork
-        artwork_copied_successfully = False  # Initialize flag
+        artwork_copied_successfully = False  # pragma: no mutate
+        # (any falsy init is equivalent here; the truthy-init mutation is
+        #  covered by the missing-artwork test)
         if self.instrument_data.ui_background_image_path:
             source_artwork_path: str = self.instrument_data.ui_background_image_path
             artwork_filename: str = os.path.basename(source_artwork_path)
@@ -121,7 +122,7 @@ class DecentSamplerPresetGenerator:
                         f"INFO: Copied artwork: {source_artwork_path} to {dest_artwork_path}"
                     )
                     artwork_copied_successfully = True  # Set flag on success
-                except IOError as e:
+                except OSError as e:
                     print(f"ERROR: Could not copy artwork file {artwork_filename}: {e}")
                     # artwork_copied_successfully remains False
             else:
@@ -141,9 +142,6 @@ class DecentSamplerPresetGenerator:
         groups_element: ET.Element = self._create_groups_element(samples_dir)
         root_element.append(groups_element)
 
-        effects_element: ET.Element = self._create_effects_element()
-        root_element.append(effects_element)
-
         # Write .dspreset file
         dspreset_filename: str = instrument_name_fs + ".dspreset"
         dspreset_path: str = os.path.join(instrument_dir, dspreset_filename)
@@ -153,7 +151,7 @@ class DecentSamplerPresetGenerator:
             # Python 3.9+
             tree.write(dspreset_path, encoding="UTF-8", xml_declaration=True)
             print(f"INFO: Generated preset file: {dspreset_path}")
-        except IOError as e:
+        except OSError as e:
             print(f"ERROR: Could not write .dspreset file: {e}")
 
     def _create_root_element(self) -> ET.Element:
@@ -185,7 +183,7 @@ class DecentSamplerPresetGenerator:
 
     def _create_ui_element(
         self,
-        artwork_output_dir: Optional[str] = None,
+        artwork_output_dir: str | None = None,
         artwork_successfully_copied: bool = False,
     ) -> ET.Element:
         """Creates the <ui> XML element for the Decent Sampler preset.
@@ -211,7 +209,10 @@ class DecentSamplerPresetGenerator:
             potentially including a background image definition.
         """
         ui_element: ET.Element = ET.Element("ui")
-        if self.instrument_data.ui_background_image_path and artwork_successfully_copied:
+        if (
+            self.instrument_data.ui_background_image_path
+            and artwork_successfully_copied
+        ):
             source_artwork_path: str = self.instrument_data.ui_background_image_path
             artwork_filename: str = os.path.basename(source_artwork_path)
             # XML path should be relative to the .dspreset file location
@@ -248,22 +249,24 @@ class DecentSamplerPresetGenerator:
         groups_element = ET.Element("groups")
         project_model = self.project.project_model
 
-        if not project_model or not hasattr(project_model, 'velocity_groups'):
-            print("INFO: Project is not a virtual instrument or has no velocity groups.")
+        if not project_model or not hasattr(project_model, "velocity_groups"):
+            print(
+                "INFO: Project is not a virtual instrument or has no velocity groups."
+            )
             return groups_element
 
-        # Collect all samples with mapping items
-        all_samples = [
-            s for rec in project_model.recordings
-            for s in rec.samples if s.sample_mapping_items
-        ]
+        # Collect all samples; those without mapping items are placed in the
+        # default group with default key ranges.
+        all_samples = [s for rec in project_model.recordings for s in rec.samples]
 
         # Group samples by their velocity_group_id
         samples_by_group = {}
         unassigned_samples = []
         for sample in all_samples:
-            mapping_item = sample.sample_mapping_items[0]
-            group_id = mapping_item.velocity_group_id
+            mapping_item = (
+                sample.sample_mapping_items[0] if sample.sample_mapping_items else None
+            )
+            group_id = mapping_item.velocity_group_id if mapping_item else None
             if group_id:
                 if group_id not in samples_by_group:
                     samples_by_group[group_id] = []
@@ -278,7 +281,9 @@ class DecentSamplerPresetGenerator:
             group_element.set("hiVel", str(vel_group.high_vel))
 
             for sample_model in samples_by_group.get(vel_group.id, []):
-                self._add_sample_to_group(group_element, sample_model, samples_output_dir)
+                self._add_sample_to_group(
+                    group_element, sample_model, samples_output_dir
+                )
 
         # Create a default group for unassigned samples
         if unassigned_samples:
@@ -286,23 +291,32 @@ class DecentSamplerPresetGenerator:
             default_group.set("loVel", "0")
             default_group.set("hiVel", "127")
             for sample_model in unassigned_samples:
-                self._add_sample_to_group(default_group, sample_model, samples_output_dir)
+                self._add_sample_to_group(
+                    default_group, sample_model, samples_output_dir
+                )
 
         return groups_element
 
-    def _add_sample_to_group(self, group_element: ET.Element, sample_model: SampleModel, samples_output_dir: str):
+    def _add_sample_to_group(
+        self,
+        group_element: ET.Element,
+        sample_model: SampleModel,
+        samples_output_dir: str,
+    ):
         """Copies a sample file and adds its XML representation to a group element."""
         source_sample_path = sample_model.file_path
         sample_filename = os.path.basename(source_sample_path)
         dest_sample_path = os.path.join(samples_output_dir, sample_filename)
 
         if not os.path.exists(source_sample_path):
-            print(f"WARNING: Sample source file not found, skipping: {source_sample_path}")
+            print(
+                f"WARNING: Sample source file not found, skipping: {source_sample_path}"
+            )
             return
 
         try:
             shutil.copy2(source_sample_path, dest_sample_path)
-        except IOError as e:
+        except OSError as e:
             print(f"ERROR: Could not copy sample file {sample_filename}: {e}")
             return
 
@@ -310,30 +324,54 @@ class DecentSamplerPresetGenerator:
         xml_sample_path = os.path.join("Samples", sample_filename)
         sample_element.set("path", xml_sample_path)
 
-        mapping_item = sample_model.sample_mapping_items[0]
-        root_note_str = str(mapping_item.root_note or 60)
+        mapping_item = (
+            sample_model.sample_mapping_items[0]
+            if sample_model.sample_mapping_items
+            else None
+        )
+        root_note_str = str((mapping_item.root_note if mapping_item else None) or 60)
 
         sample_element.set("rootNote", root_note_str)
-        sample_element.set("loKey", str(mapping_item.key_range_start or root_note_str))
-        sample_element.set("hiKey", str(mapping_item.key_range_end or root_note_str))
+        sample_element.set(
+            "loKey",
+            str(
+                (mapping_item.key_range_start if mapping_item else None)
+                or root_note_str
+            ),
+        )
+        sample_element.set(
+            "hiKey",
+            str(
+                (mapping_item.key_range_end if mapping_item else None) or root_note_str
+            ),
+        )
 
-    def _create_effects_element(self) -> ET.Element:
-        """Creates the <effects> XML element for the Decent Sampler preset.
+        if sample_model.sample_type == SampleType.LOOP.value:
+            self._set_loop_attributes(sample_element, sample_model, dest_sample_path)
 
-        This method is responsible for defining any built-in effects (like
-        reverb, delay, etc.) for the instrument. Currently, it serves as a
-        placeholder and returns an empty <effects> tag, as the definition
-        and inclusion of specific effects are not yet implemented.
-        Future enhancements could involve parsing effect configurations from
-        `instrument_data` or other sources to populate this section.
+    @staticmethod
+    def _set_loop_attributes(
+        sample_element: ET.Element,
+        sample_model: SampleModel,
+        dest_sample_path: str,
+    ) -> None:
+        """Emit Decent Sampler loop attributes for a loop-type sample.
 
-        Args:
-            None.
-
-        Returns:
-            xml.etree.ElementTree.Element: An empty <effects> XML element.
+        File-relative ``loop_start``/``loop_end`` sample frames are read from
+        the sample's stored metadata when present (written by the slicing
+        stage); otherwise the whole file is looped.
         """
-        effects_element: ET.Element = ET.Element("effects")
-        # Example: ET.SubElement(effects_element, "effect", type="reverb", wetLevel="0.5")
-        # ET.Comment("Effects can be added here, e.g., reverb, delay.")
-        return effects_element
+        meta = sample_model.meta_data
+        loop_start = meta.get("loop_start")
+        loop_end = meta.get("loop_end")
+        if loop_start is None or loop_end is None:
+            loop_start = 0
+            try:
+                loop_end = sf.info(dest_sample_path).frames - 1
+            except (OSError, RuntimeError):
+                duration = sample_model.duration or 0.0
+                rate = meta.get("sample_rate") or 0
+                loop_end = int(duration * rate) - 1
+        sample_element.set("loopEnabled", "true")
+        sample_element.set("loopStart", str(max(int(loop_start), 0)))
+        sample_element.set("loopEnd", str(max(int(loop_end), 0)))

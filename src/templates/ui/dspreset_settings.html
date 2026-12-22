@@ -3,8 +3,8 @@
 {% block title %}DSPreset Settings - {{ project.name }}{% endblock %}
 
 {% block content %}
-<h2>DSPreset Settings for {{ project.name }}</h2>
-<form action="{{ url_for('dspreset_settings_submit', project_id=project.id) }}" method="post" enctype="multipart/form-data">
+<div class="page-heading"><div><p class="eyebrow">{{ project.name }}</p><h1>DSPreset Settings</h1><p class="page-description">Set instrument details, velocity layers, and sample mapping for Decent Sampler.</p></div></div>
+<form class="card card-body" action="{{ url_for('dspreset_settings_submit', project_id=project.id) }}" method="post" enctype="multipart/form-data">
     <div>
         <label for="project_name">Project Name:</label>
         <input type="text" id="project_name" name="project_name" value="{{ project.name }}" required>
@@ -15,7 +15,7 @@
     </div>
     <div>
         <label for="base_note">Base Note:</label>
-        <input type="number" id="base_note" name="base_note" value="{{ project.base_note or '' }}">
+        <input type="number" id="base_note" name="base_note" value="{{ project.base_note if project.base_note is not none else '' }}">
     </div>
     <div>
         <label for="round_robins">Round Robins:</label>
@@ -38,15 +38,15 @@
                 <label>Name: <input type="text" name="layer_name_{{ group.id }}" value="{{ group.name }}" onchange="updateLayerDropdowns()"></label>
                 <label>Low Velocity: <input type="number" name="layer_low_vel_{{ group.id }}" value="{{ group.low_vel }}" min="0" max="127"></label>
                 <label>High Velocity: <input type="number" name="layer_high_vel_{{ group.id }}" value="{{ group.high_vel }}" min="0" max="127" onchange="sortLayers()"></label>
-                <button type="button" onclick="removeLayer(this)">Remove</button>
+                <button type="button" class="btn btn-ghost text-error-content" onclick="removeLayer(this)">Remove</button>
             </div>
             {% endfor %}
         {% endif %}
     </div>
-    <button type="button" onclick="addLayer()">Add Velocity Layer</button>
+    <button type="button" class="btn btn-outline self-start" onclick="addLayer()">Add Velocity Layer</button>
 
-    <h3>Sample Mapping</h3>
-    <div class="sample-mapping-table">
+    <h3 id="mapping-heading">Sample Mapping</h3>
+    <div class="sample-mapping-table" role="region" aria-labelledby="mapping-heading" tabindex="0">
         <table>
             <thead>
                 <tr>
@@ -61,27 +61,27 @@
             <tbody>
                 {% for recording in project.recordings %}
                     <tr>
-                        <th colspan="6" style="text-align: left; background-color: #f2f2f2;">{{ recording.name }}</th>
+                        <th colspan="6" class="bg-base-200 text-left">{{ recording.name }}</th>
                     </tr>
                     {% for sample in recording.samples %}
                         {% set mapping = sample.sample_mapping_items[0] if sample.sample_mapping_items else none %}
                         {% set root_note = mapping.root_note if mapping and mapping.root_note is not none else 60 %}
                         <tr>
                             <td>
-                                <input type="checkbox" name="selected_samples" value="{{ sample.id }}" checked>
+                                <input type="checkbox" aria-label="Include {{ sample.name }}" name="selected_samples" value="{{ sample.id }}" checked>
                             </td>
                             <td>{{ sample.name }}</td>
                             <td>
-                                <input type="number" name="sample_root_note_{{ sample.id }}" value="{{ root_note }}" min="0" max="127">
+                                <input type="number" aria-label="Root note for {{ sample.name }}" name="sample_root_note_{{ sample.id }}" value="{{ root_note }}" min="0" max="127">
                             </td>
                             <td>
-                                <input type="number" name="sample_lo_key_{{ sample.id }}" value="{{ mapping.key_range_start if mapping and mapping.key_range_start is not none else root_note }}" min="0" max="127">
+                                <input type="number" aria-label="Low key for {{ sample.name }}" name="sample_lo_key_{{ sample.id }}" value="{{ mapping.key_range_start if mapping and mapping.key_range_start is not none else root_note }}" min="0" max="127">
                             </td>
                             <td>
-                                <input type="number" name="sample_hi_key_{{ sample.id }}" value="{{ mapping.key_range_end if mapping and mapping.key_range_end is not none else root_note }}" min="0" max="127">
+                                <input type="number" aria-label="High key for {{ sample.name }}" name="sample_hi_key_{{ sample.id }}" value="{{ mapping.key_range_end if mapping and mapping.key_range_end is not none else root_note }}" min="0" max="127">
                             </td>
                             <td>
-                                <select name="sample_velocity_group_{{ sample.id }}" class="velocity-group-dropdown">
+                                <select aria-label="Velocity layer for {{ sample.name }}" name="sample_velocity_group_{{ sample.id }}" class="velocity-group-dropdown">
                                     <option value="">-</option>
                                     {% for group in project.velocity_groups %}
                                     <option value="{{ group.id }}" {% if mapping and mapping.velocity_group_id == group.id %}selected{% endif %}>{{ group.name }}</option>
@@ -95,7 +95,7 @@
         </table>
     </div>
 
-    <button type="submit">Save Settings</button>
+    <button type="submit" class="btn btn-primary self-end">Save Settings</button>
 </form>
 
 <script>
@@ -112,7 +112,7 @@ function addLayer() {
         <label>Name: <input type="text" name="layer_name_new_${layerCounter}" value="Layer ${layerCounter}" onchange="updateLayerDropdowns()"></label>
         <label>Low Velocity: <input type="number" name="layer_low_vel_new_${layerCounter}" value="0" min="0" max="127"></label>
         <label>High Velocity: <input type="number" name="layer_high_vel_new_${layerCounter}" value="127" min="0" max="127" onchange="sortLayers()"></label>
-        <button type="button" onclick="removeLayer(this)">Remove</button>
+        <button type="button" class="btn btn-ghost text-error-content" onclick="removeLayer(this)">Remove</button>
     `;
     container.appendChild(newLayer);
     updateLayerDropdowns();

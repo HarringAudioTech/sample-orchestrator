@@ -1,167 +1,86 @@
 {% extends "base.html" %}
 {% import "macros/ui.html" as ui %}
 
-{% block title %}Dashboard - {{ project.name if project else 'Orchestrator UI' }}{% endblock %}
+{% block title %}{{ project.name }} - Sample Orchestrator{% endblock %}
 
 {% block content %}
-<div class="flex flex-col gap-8">
+<div class="space-y-8">
     <!-- Header Section -->
-    <div class="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-6">
-        <div class="flex-1">
-            <div class="flex items-center gap-3 mb-2">
-                <h1 class="text-4xl font-extrabold text-base-content tracking-tight">
-                    {{ project.name if project else "Unknown Project" }}
-                </h1>
-                {{ ui.badge(
-                    project.project_type | replace('_', ' ') | title, 
-                    class="badge-secondary badge-outline" if project.project_type == 'virtual_instrument' else "badge-accent badge-outline"
-                ) }}
-            </div>
-            <p class="text-base-content/60 text-lg max-w-2xl">
-                {{ project.description if project.description else "No description provided." }}
-            </p>
+    <div class="page-heading">
+        <div class="min-w-0">
+            <p class="eyebrow">Project overview</p>
+            <h1>{{ project.name }}</h1>
+            <p class="page-description">{{ project.description or "No description provided." }}</p>
+            <div class="mt-3">{{ ui.badge(project.project_type|replace('_', ' ')|title) }}</div>
         </div>
-        
-        <div class="flex flex-wrap gap-2">
-            {% if project.project_type == 'virtual_instrument' %}
-            {{ ui.button("DSPreset Settings", href=url_for('dspreset_settings_form', project_id=project.id), icon="bi-sliders", class="btn-ghost btn-sm border-base-300") }}
-            {% endif %}
-            
-            {% if project.project_type == 'construction_kit' %}
-            {{ ui.button("Manifest Builder", href=url_for('manifest_builder', project_id=project.id), icon="bi-list-check", class="btn-warning btn-sm shadow-sm") }}
-            {% endif %}
-
-            {{ ui.button("Loop Generation", href=url_for('loop_generation_ui', project_id=project.id), icon="bi-music-note-list", class="btn-success btn-sm shadow-sm text-success-content") }}
-            
-            {{ ui.button("Import Audio", href=url_for('import_project_audio_ui', project_id=project.id), icon="bi-upload", class="btn-primary btn-sm shadow-md") }}
+        <div class="flex shrink-0 flex-wrap gap-2">
+            {{ ui.button("Loop Generation", href=url_for('loop_generation_ui', project_id=project.id), icon="bi-music-note-list", class="btn-outline") }}
+            {{ ui.button("Import Audio", href=url_for('import_project_audio_ui', project_id=project.id), icon="bi-upload") }}
         </div>
     </div>
 
     <!-- Stats Overview -->
-    <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
-        {{ ui.stat_card("Files", (recordings | length) if recordings else 0, icon="bi-file-earmark-music", description="Total audio assets") }}
-        {{ ui.stat_card("Created", project.created_at.strftime('%Y-%m-%d') if project.created_at else 'N/A', icon="bi-calendar-event", description="Project initialization date") }}
-        {{ ui.stat_card("Status", ((recordings | length) if recordings else 0) ~ " items", icon="bi-activity", color_class="text-secondary") }}
+    <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
+        {{ ui.stat_card("Recordings", recordings|length, icon="bi-file-earmark-music", description="Imported audio files") }}
+        {{ ui.stat_card("Created", project.created_at.strftime('%b %d, %Y') if project.created_at else 'N/A', icon="bi-calendar-event", description="Project creation date") }}
+        {{ ui.stat_card("Project type", project.project_type|replace('_', ' ')|title, icon="bi-collection", description="Recording workflow") }}
     </div>
 
     {% if project.project_type == 'virtual_instrument' %}
     <!-- Virtual Instrument Details -->
-    {% call ui.card(title="Virtual Instrument Settings", body_class="bg-base-100/50") %}
-        <div class="grid grid-cols-1 sm:grid-cols-3 gap-6">
-            <div class="flex flex-col">
-                <span class="text-xs uppercase font-bold tracking-wider text-base-content/50 mb-1">Base Note</span>
-                <span class="text-lg font-semibold">{{ project.base_note if project.base_note is not none else 'Not set' }}</span>
-            </div>
-            <div class="flex flex-col">
-                <span class="text-xs uppercase font-bold tracking-wider text-base-content/50 mb-1">Velocity Layers</span>
-                <span class="text-lg font-semibold">{{ project.velocity_layers if project.velocity_layers is not none else 'Not set' }}</span>
-            </div>
-            <div class="flex flex-col">
-                <span class="text-xs uppercase font-bold tracking-wider text-base-content/50 mb-1">Round Robin</span>
-                <span class="text-lg font-semibold">{{ project.round_robin if project.round_robin is not none else 'Not set' }}</span>
-            </div>
-        </div>
+    {% set settings_footer %}{{ ui.button("DSPreset Settings", href=url_for('dspreset_settings_form', project_id=project.id), icon="bi-sliders", class="btn-outline") }}{% endset %}
+    {% call ui.card(title="Virtual Instrument Settings", footer=settings_footer) %}
+        <dl class="grid gap-5 sm:grid-cols-3 detail-grid">
+            <div><dt>Base note</dt><dd>{{ project.base_note if project.base_note is not none else 'Not set' }}</dd></div>
+            <div><dt>Velocity layers</dt><dd>{{ project.velocity_groups|length }}</dd></div>
+            <div><dt>Round robins</dt><dd>{{ project.round_robins if project.round_robins is not none else 'Not set' }}</dd></div>
+        </dl>
     {% endcall %}
+    {% elif project.project_type == 'construction_kit' %}
+    <div class="card">
+        <div class="card-body sm:flex-row sm:items-center sm:justify-between">
+            <div><h2 class="text-lg">Construction kit manifest</h2><p class="page-description">Define the assets your kit needs and track fulfillment.</p></div>
+            {{ ui.button("Manifest Builder", href=url_for('manifest_builder', project_id=project.id), icon="bi-list-check", class="btn-outline") }}
+        </div>
+    </div>
     {% endif %}
 
     <!-- Data Table Section -->
     {% if recordings %}
-    <div class="overflow-hidden bg-base-100 rounded-2xl shadow-xl border border-base-300">
-        <div class="px-6 py-4 border-b border-base-200 flex justify-between items-center bg-base-100/50">
-            <h3 class="text-xl font-bold">Imported Audio Files</h3>
-            <span class="badge badge-primary badge-md">{{ recordings | length }} Total</span>
+    <section class="card">
+        <div class="panel-heading">
+            <h2 class="text-lg" id="recordings-heading">Imported Audio Files</h2>
+            <span class="badge badge-ghost">{{ recordings|length }} total</span>
         </div>
-        <div class="overflow-x-auto">
-            <table class="table table-zebra w-full">
-                <thead>
-                    <tr class="text-base-content/60 uppercase text-xs tracking-widest">
-                        <th>Filename</th>
-                        <th>Size</th>
-                        <th>Duration</th>
-                        <th>Status</th>
-                        <th class="text-right">Actions</th>
-                    </tr>
-                </thead>
+        <div class="table-region border-0 rounded-none" role="region" aria-labelledby="recordings-heading" tabindex="0">
+            <table class="table">
+                <thead><tr><th scope="col">Filename</th><th scope="col">Size</th><th scope="col">Duration</th><th scope="col">Status</th><th scope="col" class="text-right">Actions</th></tr></thead>
                 <tbody>
                     {% for recording in recordings %}
                     <tr class="hover">
-                        <td>
-                            <div class="flex items-center gap-3">
-                                <div class="avatar placeholder">
-                                    <div class="bg-primary text-primary-content rounded-xl w-10">
-                                        <i class="bi bi-file-earmark-music text-xl"></i>
-                                    </div>
-                                </div>
-                                <div>
-                                    <div class="font-bold text-base">{{ recording.name }}</div>
-                                    <div class="text-xs opacity-50">{{ recording.file_format if recording.file_format else 'audio/*' }}</div>
-                                </div>
-                            </div>
-                        </td>
-                        <td>
-                            <span class="font-mono text-sm">
-                                {{ (recording.file_size_bytes / 1024 / 1024) | round(2) if recording.file_size_bytes is not none else 'N/A' }} MB
-                            </span>
-                        </td>
-                        <td>
-                            <span class="font-mono text-sm">
-                                {% if recording.duration_seconds %}
-                                    {{ "%d:%02d" | format(recording.duration_seconds // 60, recording.duration_seconds % 60) }}
-                                {% else %}
-                                    N/A
-                                {% endif %}
-                            </span>
-                        </td>
-                        <td>
-                            <div class="badge {% if recording.status.value == 'processed' %}badge-success{% else %}badge-warning{% endif %} badge-sm gap-1 uppercase text-[10px] font-bold">
-                                {{ recording.status.value }}
-                            </div>
-                        </td>
-                        <td class="text-right">
-                            <div class="join shadow-sm border border-base-300">
-                                <a href="{{ url_for('view_recording', project_id=project.id, recording_id=recording.id) }}" 
-                                   class="btn btn-ghost btn-xs join-item tooltip" data-tip="View details">
-                                    <i class="bi bi-eye"></i>
-                                </a>
-                                <a href="{{ url_for('process_recording_ui', project_id=project.id, recording_id=recording.id) }}" 
-                                   class="btn btn-ghost btn-xs join-item tooltip" data-tip="Process recording">
-                                    <i class="bi bi-gear"></i>
-                                </a>
-                                <a href="{{ url_for('view_recording', project_id=project.id, recording_id=recording.id) }}" 
-                                   class="btn btn-ghost btn-xs join-item tooltip" data-tip="View Samples">
-                                    <i class="bi bi-music-note-list"></i>
-                                </a>
-                                <button class="btn btn-ghost btn-xs join-item text-error tooltip" data-tip="Delete">
-                                    <i class="bi bi-trash"></i>
-                                </button>
-                            </div>
-                        </td>
+                        <td><a href="{{ url_for('view_recording', project_id=project.id, recording_id=recording.id) }}" class="font-medium text-primary underline">{{ recording.name }}</a><p class="mt-1 text-xs text-base-content/80">{{ recording.file_format or 'Audio recording' }}</p></td>
+                        <td class="font-mono">{{ (recording.file_size_bytes / 1024 / 1024)|round(2) if recording.file_size_bytes is not none else 'N/A' }} MB</td>
+                        <td class="font-mono">{% if recording.duration_seconds %}{{ "%d:%02d"|format(recording.duration_seconds // 60, recording.duration_seconds % 60) }}{% else %}N/A{% endif %}</td>
+                        <td><span class="badge {{ 'badge-success' if (recording.status.value|default(recording.status)) == 'processed' else 'badge-ghost' }}">{{ (recording.status.value|default(recording.status))|replace('_', ' ')|title }}</span></td>
+                        <td><div class="flex justify-end gap-2">
+                            <a href="{{ url_for('view_recording', project_id=project.id, recording_id=recording.id) }}" class="btn btn-sm btn-ghost" aria-label="View {{ recording.name }}">View</a>
+                            <a href="{{ url_for('process_recording_ui', project_id=project.id, recording_id=recording.id) }}" class="btn btn-sm btn-outline" aria-label="Process {{ recording.name }}">Process</a>
+                        </div></td>
                     </tr>
                     {% endfor %}
                 </tbody>
             </table>
         </div>
-    </div>
+    </section>
     {% else %}
-    <div class="hero bg-base-100 rounded-3xl shadow-xl border border-base-300 py-20">
-        <div class="hero-content text-center">
-            <div class="max-w-md">
-                <div class="mb-6 opacity-20">
-                    <i class="bi bi-music-note-beamed text-9xl"></i>
-                </div>
-                <h2 class="text-3xl font-bold mb-4">No audio files yet</h2>
-                <p class="text-base-content/60 mb-8">
-                    Your project is empty. Import some high-quality audio recordings to begin your orchestration journey.
-                </p>
-                {{ ui.button("Import First Audio File", href=url_for('import_project_audio_ui', project_id=project.id), class="btn-primary btn-lg", icon="bi-upload") }}
-            </div>
-        </div>
-    </div>
+    <section class="empty-state">
+        <i class="bi bi-file-earmark-music text-4xl text-primary" aria-hidden="true"></i>
+        <h2 class="mt-4">No audio files yet</h2>
+        <p>Import a recording to begin processing and organizing your samples.</p>
+        {{ ui.button("Import First Audio File", href=url_for('import_project_audio_ui', project_id=project.id), icon="bi-upload") }}
+    </section>
     {% endif %}
-
-    <div class="flex justify-center mt-4">
-        {{ ui.button("Back to Projects", href=url_for('index'), class="btn-ghost btn-sm", icon="bi-arrow-left") }}
-    </div>
+    {{ ui.button("Back to Projects", href=url_for('index'), class="btn-ghost", icon="bi-arrow-left") }}
 </div>
 {% endblock %}
 

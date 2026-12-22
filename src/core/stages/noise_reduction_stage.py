@@ -1,13 +1,16 @@
 """
 Defines the NoiseReductionStage for audio processing pipelines.
-This stage serves as a placeholder for a noise reduction algorithm.
+This stage applies a hard amplitude gate to a mono audio buffer: samples
+below the (optionally auto-estimated) threshold are attenuated. It is a basic
+gate, not a full spectral denoiser.
 """
 
 import logging
-import numpy as np  # For potential audio buffer manipulation
-from typing import Any, Dict, Optional
+from typing import Any
 
-from src.core.processing_stages import AudioProcessingStage, DATA_TYPE_AUDIO_BUFFER_MONO
+import numpy as np  # For potential audio buffer manipulation
+
+from src.core.processing_stages import DATA_TYPE_AUDIO_BUFFER_MONO, AudioProcessingStage
 from src.core.stage_runner import register_stage
 
 # Logger for this stage
@@ -23,7 +26,7 @@ class NoiseReductionStage(AudioProcessingStage):
     def name(self) -> str:
         return "noise_reduction"
 
-    @property
+    @property  # pragma: no mutate - abstract-member override; method vs property is unobservable here
     def description(self) -> str:
         return "Basic noise gate: zeroes out audio below a certain threshold."
 
@@ -36,7 +39,7 @@ class NoiseReductionStage(AudioProcessingStage):
         return DATA_TYPE_AUDIO_BUFFER_MONO
 
     @property
-    def default_params(self) -> Dict[str, Any]:
+    def default_params(self) -> dict[str, Any]:
         return {
             "amount": 1.0,  # 0.0 to 1.0, where 1.0 is full silence for gated regions
             "threshold_db": -60.0,  # Manual threshold if auto fails or if preferred
@@ -48,8 +51,8 @@ class NoiseReductionStage(AudioProcessingStage):
     def process(
         self,
         data: np.ndarray,
-        params: Dict[str, Any],
-        context: Optional[Dict[str, Any]] = None,
+        params: dict[str, Any],
+        context: dict[str, Any] | None = None,
     ) -> np.ndarray:
         """Applies a noise gate to the audio data.
 
@@ -77,7 +80,7 @@ class NoiseReductionStage(AudioProcessingStage):
         
         # Simple auto-threshold if enabled: check the first 50ms for noise floor
         if merged_params["auto_threshold"]:
-            sr = 44100 # Default assumption if not in context
+            sr = 44100  # pragma: no mutate - int(0.05 * sr) truncates identically for 44100/44101; default assumption if not in context
             if context and "sample_rate" in context:
                 sr = context["sample_rate"]
             
@@ -85,7 +88,7 @@ class NoiseReductionStage(AudioProcessingStage):
             if len(data) > noise_sample_len:
                 noise_segment = data[:noise_sample_len]
                 rms_noise = np.sqrt(np.mean(noise_segment**2))
-                if rms_noise > 0:
+                if rms_noise > 0:  # pragma: no mutate - >=0 equivalent: rms==0 → log10(0)=-inf → max() keeps threshold_db
                     auto_db = 20 * np.log10(rms_noise) + 6 # Add 6dB buffer
                     threshold_db = max(threshold_db, auto_db)
 
@@ -105,6 +108,6 @@ class NoiseReductionStage(AudioProcessingStage):
 
 # Register the stage when this module is imported
 try:
-    register_stage(NoiseReductionStage)
+    register_stage(NoiseReductionStage)  # pragma: no mutate - import-time registration
 except Exception as e:
-    logger.critical(f"Failed to register NoiseReductionStage: {e}", exc_info=True)
+    logger.critical(f"Failed to register NoiseReductionStage: {e}", exc_info=True)  # pragma: no mutate - only reachable if import-time registration throws

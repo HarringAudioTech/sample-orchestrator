@@ -2,20 +2,13 @@
 Tests for database session handling in UI routes.
 Migrated to FastAPI and SQLModel.
 """
-import pytest
-from unittest.mock import patch, MagicMock
-from fastapi.testclient import TestClient
-from sqlmodel import Session
-from sqlalchemy.exc import SQLAlchemyError
-from datetime import datetime
+from unittest.mock import patch
 
-from src.database.models import (
-    ProjectModel, 
-    RecordingModel, 
-    ProjectType, 
-    SamplePackModel,
-    VirtualInstrumentModel
-)
+from fastapi.testclient import TestClient
+from sqlalchemy.exc import SQLAlchemyError
+from sqlmodel import Session
+
+from src.database.models import ProjectModel, ProjectType
 
 # --- UI Route Session Handling Tests ---
 

@@ -3,46 +3,87 @@
 {% block title %}Process Recording - {{ recording.name }} - Orchestrator UI{% endblock %}
 
 {% block content %}
-<h2>Process Recording: {{ recording.name }}</h2>
-<p><strong>Project:</strong> <a href="{{ url_for('dashboard', project_id=project.id) }}">{{ project.name }}</a></p>
+<div class="page-heading"><div><p class="eyebrow">{{ project.name }}</p><h1>Process Recording: {{ recording.name }}</h1><p class="page-description">Choose a workflow to transform this recording into samples.</p></div></div>
 
-<div class="row">
-    <div class="col-md-6">
+<div class="grid gap-6 md:grid-cols-2">
+    <div class="card"><div class="card-body">
         <h3>Using a Workflow</h3>
         <form method="post" action="{{ url_for('process_recording_submit', project_id=project.id, recording_id=recording.id) }}">
-            <div class="form-group">
+            <div class="field mb-5">
                 <label for="workflow_name">Select a Workflow:</label>
-                <select class="form-control" id="workflow_name" name="workflow_name">
+                <select class="w-full" id="workflow_name" name="workflow_name">
                     {% for name, workflow in workflows.items() %}
                         <option value="{{ name }}">{{ workflow.name }} - {{ workflow.description }}</option>
                     {% endfor %}
                 </select>
             </div>
 
-            <div id="decentSamplerParams" style="display: none;">
-                <h4>Decent Sampler Instrument Details</h4>
-                <div class="form-group">
-                    <label for="instrument_name">Instrument Name:</label>
-                    <input type="text" class="form-control" id="instrument_name" name="instrument_name" value="{{ recording.name }} Instrument">
+            {% for workflow_key, config_stages in (workflow_configs or {}).items() %}
+            <div class="workflow-config" data-workflow="{{ workflow_key }}" hidden>
+                <h4>Stage Parameters</h4>
+                {% for stage in config_stages %}
+                <fieldset class="stage-params border border-base-300 rounded-box p-4 mb-4">
+                    <legend class="font-mono text-sm">{{ stage.stage_name }}</legend>
+                    {% if stage.params %}
+                        {% for param in stage.params %}
+                        {% set field_name = 'param_%d_%s'|format(stage.index, param.name) %}
+                        {% set field_id = workflow_key ~ '_' ~ field_name %}
+                        <div class="field mb-3">
+                            {% if param.kind == 'bool' %}
+                            <label class="label cursor-pointer justify-start gap-3" for="{{ field_id }}">
+                                <input type="checkbox" class="checkbox" id="{{ field_id }}" name="{{ field_name }}" {% if param.value %}checked{% endif %}>
+                                <span>{{ param.name }}</span>
+                            </label>
+                            {% elif param.kind == 'int' %}
+                            <label for="{{ field_id }}">{{ param.name }}:</label>
+                            <input type="number" step="1" class="w-full" id="{{ field_id }}" name="{{ field_name }}" value="{{ param.value }}">
+                            {% elif param.kind == 'float' %}
+                            <label for="{{ field_id }}">{{ param.name }}:</label>
+                            <input type="number" step="any" class="w-full" id="{{ field_id }}" name="{{ field_name }}" value="{{ param.value }}">
+                            {% elif param.kind == 'str' %}
+                            <label for="{{ field_id }}">{{ param.name }}:</label>
+                            <input type="text" class="w-full" id="{{ field_id }}" name="{{ field_name }}" value="{{ param.value }}">
+                            {% else %}
+                            <label for="{{ field_id }}">{{ param.name }} (JSON):</label>
+                            <textarea class="w-full font-mono text-xs" id="{{ field_id }}" name="{{ field_name }}" rows="3">{{ param.json }}</textarea>
+                            {% endif %}
+                        </div>
+                        {% endfor %}
+                    {% else %}
+                        <p class="text-base-content/70 text-sm">No configurable parameters.</p>
+                    {% endif %}
+                </fieldset>
+                {% endfor %}
+
+                {% if workflow_key == 'decent_sampler_creation_workflow' %}
+                <div id="decentSamplerParams">
+                    <h4>Decent Sampler Instrument Details</h4>
+                    <div class="field mb-5">
+                        <label for="instrument_name">Instrument Name:</label>
+                        <input type="text" class="w-full" id="instrument_name" name="instrument_name" value="{{ recording.name }} Instrument">
+                    </div>
+                    <div class="field mb-5">
+                        <label for="instrument_author">Author:</label>
+                        <input type="text" class="w-full" id="instrument_author" name="instrument_author" value="Orchestrator User">
+                    </div>
                 </div>
-                <div class="form-group">
-                    <label for="instrument_author">Author:</label>
-                    <input type="text" class="form-control" id="instrument_author" name="instrument_author" value="Orchestrator User">
-                </div>
+                {% endif %}
             </div>
+            {% endfor %}
 
             <button type="submit" class="btn btn-primary">Run Workflow</button>
         </form>
-    </div>
-    <div class="col-md-6">
-        <h3>Ad-hoc Stage Chain</h3>
-        <p><em>(Ad-hoc stage chain functionality to be implemented)</em></p>
-    </div>
+    </div></div>
+    <aside class="card"><div class="card-body">
+        <h2 class="text-xl">About workflows</h2>
+        <p class="text-base-content/80">Stages run as part of registered workflows. Review the workflow and stage reference below before processing.</p>
+    </div></aside>
 </div>
 
 <hr>
 
 <h3>Available Workflows</h3>
+<div class="table-region" role="region" aria-label="Processing reference" tabindex="0">
 <table class="table">
     <thead>
         <tr>
@@ -67,8 +108,10 @@
         {% endfor %}
     </tbody>
 </table>
+</div>
 
 <h3>Available Stages</h3>
+<div class="table-region" role="region" aria-label="Processing reference" tabindex="0">
 <table class="table">
     <thead>
         <tr>
@@ -91,6 +134,7 @@
         {% endfor %}
     </tbody>
 </table>
+</div>
 
 <p><a href="{{ url_for('dashboard', project_id=project.id) }}">Back to Dashboard</a></p>
 {% endblock %}
@@ -99,23 +143,22 @@
 <script>
     document.addEventListener('DOMContentLoaded', function() {
         const workflowSelect = document.getElementById('workflow_name');
-        const decentSamplerParamsDiv = document.getElementById('decentSamplerParams');
-        const instrumentNameInput = document.getElementById('instrument_name');
-        const instrumentAuthorInput = document.getElementById('instrument_author');
+        const sections = document.querySelectorAll('.workflow-config');
 
-        function toggleDecentSamplerParams() {
-            if (workflowSelect.value === 'decent_sampler_creation_workflow') {
-                decentSamplerParamsDiv.style.display = 'block';
-            } else {
-                decentSamplerParamsDiv.style.display = 'none';
-            }
+        function toggleWorkflowConfig() {
+            sections.forEach(function(section) {
+                const active = section.dataset.workflow === workflowSelect.value;
+                section.hidden = !active;
+                // Disabled inputs are not submitted, so only the selected
+                // workflow's parameters are posted.
+                section.querySelectorAll('input, textarea, select').forEach(function(el) {
+                    el.disabled = !active;
+                });
+            });
         }
 
-        // Initial call to set visibility based on default selected option
-        toggleDecentSamplerParams();
-
-        // Add event listener for changes to the workflow select
-        workflowSelect.addEventListener('change', toggleDecentSamplerParams);
+        toggleWorkflowConfig();
+        workflowSelect.addEventListener('change', toggleWorkflowConfig);
     });
 </script>
 {% endblock %}

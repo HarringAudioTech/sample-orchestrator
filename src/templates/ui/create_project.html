@@ -4,60 +4,28 @@
 {% block title %}Create New Project - Sample Orchestrator{% endblock %}
 
 {% block content %}
-<div class="max-w-2xl mx-auto">
-    <div class="mb-8">
-        <h1 class="text-4xl font-extrabold text-base-content tracking-tight mb-2">Create New Project</h1>
-        <p class="text-base-content/60">Define the parameters for your new audio sampling project.</p>
+<div class="mx-auto max-w-2xl">
+    <div class="page-heading">
+        <div>
+            <p class="eyebrow">Workspace</p>
+            <h1>Create New Project</h1>
+            <p class="page-description">Organize recordings into a sample pack, virtual instrument, or construction kit.</p>
+        </div>
     </div>
-
-    {% call ui.card(body_class="p-0 overflow-hidden") %}
-        <form action="{{ url_for('create_project_submit') }}" method="post" class="p-8 space-y-6">
-            {{ ui.text_input(
-                "project_name", 
-                label="Project Name", 
-                placeholder="e.g. Vintage Upright Piano", 
-                value=project_name if project_name else "",
-                required=True,
-                help_text="A unique name to identify your project."
-            ) }}
-
-            <div class="form-control w-full">
-                <label class="label">
-                    <span class="label-text font-semibold">Description</span>
-                </label>
-                <textarea name="project_description" 
-                          placeholder="Describe the instrument, recording environment, or specific goal..." 
-                          class="textarea textarea-bordered h-32 text-base"
-                >{{ project_description if project_description else "" }}</textarea>
-                <label class="label">
-                    <span class="label-text-alt text-base-content/60">Optional: helpful for future reference.</span>
-                </label>
-            </div>
-
-            {{ ui.select_input(
-                "project_type", 
-                options=project_types,
-                label="Project Type",
-                selected_value=selected_type,
-                required=True,
-                help_text="The workflow used to process your recordings."
-            ) }}
-
-            <div class="form-control w-full">
-                <label class="label">
-                    <span class="label-text font-semibold">Configuration File (Optional)</span>
-                </label>
-                <input type="file" name="config_file" class="file-input file-input-bordered w-full" />
-                <label class="label">
-                    <span class="label-text-alt text-base-content/60">Upload a JSON configuration if you have one.</span>
-                </label>
-            </div>
-
-            <div class="pt-6 flex flex-col sm:flex-row gap-3">
-                {{ ui.button("Create Project", type="submit", class="btn-primary flex-1 shadow-lg") }}
-                {{ ui.button("Cancel", href=url_for('index'), class="btn-ghost") }}
-            </div>
-        </form>
+    {% call ui.card() %}
+    <form action="{{ url_for('create_project_submit') }}" method="post" class="space-y-5">
+        {{ ui.text_input("project_name", label="Project Name", placeholder="e.g. Vintage Upright Piano", value=project_name|default(''), required=True, help_text="A name to identify your project.") }}
+        <div class="form-control w-full">
+            <label class="label" for="project_description"><span class="label-text font-medium">Description <span class="font-normal text-base-content/80">(optional)</span></span></label>
+            <textarea id="project_description" name="project_description" placeholder="Describe the instrument, recording environment, or goal." class="textarea textarea-bordered h-32" aria-describedby="description-help">{{ project_description|default('') }}</textarea>
+            <p id="description-help" class="form-help">Notes to help you and your collaborators find the right recordings.</p>
+        </div>
+        {{ ui.select_input("project_type", options=project_types, label="Project Type", selected_value=selected_type, required=True, help_text="Determines the workflow available for your recordings.") }}
+        <div class="form-actions">
+            {{ ui.button("Cancel", href=url_for('index'), class="btn-ghost") }}
+            {{ ui.button("Create Project", type="submit") }}
+        </div>
+    </form>
     {% endcall %}
 </div>
 {% endblock %}

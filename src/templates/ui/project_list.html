@@ -4,58 +4,41 @@
 {% block title %}Projects - Sample Orchestrator{% endblock %}
 
 {% block content %}
-<div class="flex flex-col gap-8">
-    <div class="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+<div class="space-y-8">
+    <div class="page-heading">
         <div>
-            <h1 class="text-4xl font-extrabold text-base-content tracking-tight">My Projects</h1>
-            <p class="text-base-content/60 mt-2">Manage and monitor your audio instrument projects.</p>
+            <p class="eyebrow">Your workspace</p>
+            <h1>My Projects</h1>
+            <p class="page-description">From raw recordings to finished sample collections. Pick up where you left off.</p>
         </div>
-        {{ ui.button("New Project", href=url_for('create_project_form'), icon="bi-plus-circle-fill", class="btn-primary btn-lg shadow-lg hover:scale-105 transition-transform") }}
+        {{ ui.button("New Project", href=url_for('create_project_form'), icon="bi-plus-lg") }}
     </div>
-
     {% if projects %}
-        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-            {% for project in projects %}
-            {% set footer %}
-                <div class="flex justify-between items-center w-full">
-                    <span class="text-xs text-base-content/50 italic">
-                        Created: {{ project.created_at.strftime('%b %d, %Y') }}
-                    </span>
-                    {{ ui.button("Open", href=url_for('dashboard', project_id=project.id), class="btn-sm btn-outline btn-primary group", icon="bi-arrow-right group-hover:translate-x-1 transition-transform") }}
-                </div>
-            {% endset %}
-
-            {% call ui.card(
-                title=project.name, 
-                footer=footer
-            ) %}
-                <div class="flex justify-between items-center mb-2">
-                    {{ ui.badge(
-                        project.project_type | replace('_', ' ') | title, 
-                        class="badge-secondary badge-outline" if project.project_type == 'virtual_instrument' else "badge-accent badge-outline"
-                    ) }}
-                </div>
-                <p class="text-base-content/70 line-clamp-2 min-h-[3rem]">
-                    {{ project.description | default("No description provided.") }}
-                </p>
-            {% endcall %}
-            {% endfor %}
-        </div>
-    {% else %}
-        <div class="hero bg-base-100 rounded-3xl shadow-xl border border-base-300 py-20 mt-10">
-            <div class="hero-content text-center">
-                <div class="max-w-md">
-                    <div class="mb-6 opacity-20">
-                        <i class="bi bi-folder2-open text-9xl"></i>
-                    </div>
-                    <h2 class="text-3xl font-bold mb-4">No projects yet</h2>
-                    <p class="text-base-content/60 mb-8">
-                        Ready to start your next sonic masterpiece? Create a new project to begin recording and processing your samples.
-                    </p>
-                    {{ ui.button("Create First Project", href=url_for('create_project_form'), class="btn-primary btn-lg", icon="bi-plus-circle-fill") }}
-                </div>
+    <div class="flex items-center justify-between border-b border-base-300 pb-3">
+        <h2 class="text-base font-medium">All projects <span class="ml-2 text-base-content/80">{{ projects|length }}</span></h2>
+        <span class="text-sm text-base-content/80">Newest first</span>
+    </div>
+    <div class="grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-3">
+        {% for project in projects %}
+        {% set footer %}
+            <div class="flex w-full flex-wrap items-center justify-between gap-3">
+                <span class="text-xs text-base-content/80">Created {{ project.created_at.strftime('%b %d, %Y') }}</span>
+                <a class="btn btn-sm btn-ghost text-primary" href="{{ url_for('dashboard', project_id=project.id) }}" aria-label="Open {{ project.name }}">Open project <i class="bi bi-arrow-right" aria-hidden="true"></i></a>
             </div>
-        </div>
+        {% endset %}
+        {% call ui.card(title=project.name, footer=footer) %}
+            {{ ui.badge(project.project_type|replace('_', ' ')|title) }}
+            <p class="min-h-[3rem] line-clamp-2 text-base-content/80">{{ project.description or "No description provided." }}</p>
+        {% endcall %}
+        {% endfor %}
+    </div>
+    {% else %}
+    <section class="empty-state">
+        <i class="bi bi-folder2-open text-4xl text-primary" aria-hidden="true"></i>
+        <h2 class="mt-4">No projects yet</h2>
+        <p>Create a project to organize recordings and turn them into samples, instruments, or construction kits.</p>
+        {{ ui.button("Create First Project", href=url_for('create_project_form'), icon="bi-plus-lg") }}
+    </section>
     {% endif %}
 </div>
 {% endblock %}

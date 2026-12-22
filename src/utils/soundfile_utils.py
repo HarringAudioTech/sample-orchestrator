@@ -3,29 +3,36 @@ Utility functions for interacting with standard audio file metadata
 using soundfile's high-level API.
 """
 import logging
-import soundfile # type: ignore # pylint: disable=import-error
+
+import soundfile  # type: ignore # pylint: disable=import-error
 
 logger = logging.getLogger(__name__)
 
+# Standard tags exposed as attributes by soundfile.SoundFile.
+_METADATA_ATTRS = (
+    "title", "artist", "comment", "software", "copyright",
+    "album", "license", "tracknumber", "genre", "date",
+)
+
 def write_standard_metadata(
     file_path: str,
-    title: str = None,
-    artist: str = None,
-    comment: str = None,
-    software: str = None,
-    copyright_str: str = None,
-    album: str = None,
-    license_str: str = None,
-    tracknumber: str = None,
-    genre: str = None,
-    date: str = None, # Added date based on common tags
+    title: str | None = None,
+    artist: str | None = None,
+    comment: str | None = None,
+    software: str | None = None,
+    copyright_str: str | None = None,
+    album: str | None = None,
+    license_str: str | None = None,
+    tracknumber: str | None = None,
+    genre: str | None = None,
+    date: str | None = None, # Added date based on common tags
 ) -> bool:
     """
     Writes standard metadata tags to an audio file using soundfile's high-level API.
     Returns True if successful, False otherwise.
     """
-    success_count = 0
-    total_attempts = 0
+    succeeded = False
+    attempted = False
 
     try:
         with soundfile.SoundFile(file_path, 'r+') as sf_obj:
@@ -44,38 +51,35 @@ def write_standard_metadata(
 
             for attr_name, value in metadata_map.items():
                 if value is not None:
-                    total_attempts += 1
+                    attempted = True
                     try:
                         setattr(sf_obj, attr_name, value)
                         logger.debug("Successfully set metadata tag '%s' in %s", attr_name, file_path)
-                        success_count += 1
+                        succeeded = True
                     except AttributeError:
                         logger.warning(
                             "Failed to set metadata tag '%s' on SoundFile object for %s. "
                             "The attribute might be read-only or not supported by the format.",
                             attr_name, file_path
                         )
-                    except Exception as e:
+                    except (OSError, RuntimeError, TypeError) as e:
                         logger.error(
                             "Error setting metadata tag '%s' in %s: %s",
                             attr_name, file_path, e
                         )
 
-            if total_attempts > 0 : # Only flush if we attempted to write something
+            if attempted: # Only flush if we attempted to write something
                 sf_obj.flush()
                 logger.info("Metadata flush called for %s", file_path)
 
-        # Consider successful if at least one attribute was attempted and set,
+        # Successful if at least one attribute was attempted and set,
         # or if no attributes were attempted (vacuously true).
-        # A more stringent check might be `success_count == total_attempts` if all must succeed.
-        if total_attempts == 0:
-            return True # No metadata to write, so technically successful.
-        return success_count > 0 # Or success_count == total_attempts for stricter success
+        return succeeded or not attempted
 
     except soundfile.LibsndfileError as e:
         logger.error("LibsndfileError in write_standard_metadata for %s: %s", file_path, e)
         return False
-    except Exception as e:
+    except (OSError, RuntimeError) as e:
         logger.error("Generic exception in write_standard_metadata for %s: %s", file_path, e)
         return False
 
@@ -108,74 +112,18 @@ def read_standard_metadata(file_path: str) -> dict:
             # Manually read known standard tags if copy_metadata wasn't suitable/available
             # These are common attributes exposed by SoundFile objects
             logger.debug("Manually reading metadata tags for %s", file_path)
-            for attr_name in [
-                "title", "artist", "comment", "software", "copyright",
-                "album", "license", "tracknumber", "genre", "date"
-            ]:
+            for attr_name in _METADATA_ATTRS:
                 try:
                     value = getattr(sf_obj, attr_name, None)
                     if value is not None:
                         metadata[attr_name] = value
-                except Exception as e:
+                except (AttributeError, RuntimeError) as e:
                     logger.debug(
                         "Could not read metadata tag '%s' from %s: %s",
                         attr_name, file_path, e
                     )
     except soundfile.LibsndfileError as e:
         logger.error("LibsndfileError in read_standard_metadata for %s: %s", file_path, e)
-    except Exception as e:
+    except (OSError, RuntimeError) as e:
         logger.error("Generic exception in read_standard_metadata for %s: %s", file_path, e)
     return metadata
-
-if __name__ == '__main__':
-    # Example Usage
-    logging.basicConfig(level=logging.DEBUG)
-    DUMMY_FILE = "dummy_metadata_test.wav"
-
-    # Create a dummy WAV file
-    try:
-        import numpy as np
-        samplerate = 44100
-        data = np.random.uniform(-0.5, 0.5, samplerate) # 1 second of audio
-        soundfile.write(DUMMY_FILE, data, samplerate)
-        logger.info("Created dummy file: %s", DUMMY_FILE)
-    except Exception as e:
-        logger.error("Could not create dummy WAV file for example: %s", e)
-        # exit() # Or handle more gracefully
-
-    if soundfile.check_format(DUMMY_FILE): # Check if file was created successfully
-        # Write metadata
-        logger.info("Attempting to write metadata to %s", DUMMY_FILE)
-        write_success = write_standard_metadata(
-            DUMMY_FILE,
-            title="Test Title",
-            artist="Test Artist",
-            comment="This is a test comment with various details.",
-            software="Metadata Test Script",
-            date="2024-07-15",
-            genre="Electronic"
-        )
-        if write_success:
-            logger.info("Metadata written successfully (or partially).")
-        else:
-            logger.error("Failed to write metadata.")
-
-        # Read metadata
-        logger.info("Attempting to read metadata from %s", DUMMY_FILE)
-        read_meta = read_standard_metadata(DUMMY_FILE)
-        if read_meta:
-            logger.info("Metadata read:")
-            for key, value in read_meta.items():
-                logger.info("  %s: %s", key, value)
-        else:
-            logger.warning("No metadata read or file empty/corrupt.")
-
-        # Clean up dummy file
-        try:
-            import os
-            os.remove(DUMMY_FILE)
-            logger.info("Cleaned up dummy file: %s", DUMMY_FILE)
-        except Exception as e:
-            logger.error("Could not clean up dummy file %s: %s", DUMMY_FILE, e)
-    else:
-        logger.error("Dummy file %s not found or is not a valid sound file.", DUMMY_FILE)

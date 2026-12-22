@@ -2,13 +2,13 @@
 Integration tests for file upload operations in the Sample Orchestrator API.
 Migrated to FastAPI and SQLModel.
 """
-import os
-from unittest.mock import patch, MagicMock
-import pytest
+from unittest.mock import MagicMock, patch
+
 from fastapi.testclient import TestClient
 from sqlmodel import Session
 
 from src.database.models import ProjectModel, ProjectType
+
 
 def test_upload_audio_file_success(client: TestClient, session: Session):
     """Test that an audio file can be uploaded successfully."""

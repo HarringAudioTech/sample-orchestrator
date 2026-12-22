@@ -1,13 +1,12 @@
-import pytest
-import logging
-from typing import Optional
 
-from src.core.stage_runner import STAGE_REGISTRY, register_stage, execute_stage_chain
+import pytest
+
 from src.core.processing_stages import (
-    AudioProcessingStage,
-    DATA_TYPE_FILE_PATH,
     DATA_TYPE_AUDIO_BUFFER_MONO,
+    DATA_TYPE_FILE_PATH,
+    AudioProcessingStage,
 )
+from src.core.stage_runner import STAGE_REGISTRY, execute_stage_chain, register_stage
 
 # New dummy data types for testing
 DATA_TYPE_DUMMY = "DATA_TYPE_DUMMY"
@@ -17,10 +16,14 @@ DATA_TYPE_DUMMY_OUTPUT = "dummy_output"
 
 @pytest.fixture
 def clear_stage_registry():
-    """Clears the STAGE_REGISTRY before each test."""
+    """Clears the STAGE_REGISTRY before each test, restoring it afterwards so
+    other tests still see the full stage set."""
     STAGE_REGISTRY.clear()
     yield
     STAGE_REGISTRY.clear()
+    from src.core.stages import ensure_all_stages_registered
+
+    ensure_all_stages_registered()
 
 
 # --- Mock Stage Implementations ---
@@ -41,7 +44,7 @@ class MockSuccessStage(AudioProcessingStage):
     def output_type(self) -> str:
         return DATA_TYPE_FILE_PATH
 
-    def process(self, data, params: dict, context: Optional[dict] = None):
+    def process(self, data, params: dict, context: dict | None = None):
         return f"processed_{data}"
 
 
@@ -62,7 +65,7 @@ class MockTypeAtoBStage(AudioProcessingStage):
     def output_type(self) -> str:
         return DATA_TYPE_AUDIO_BUFFER_MONO
 
-    def process(self, data, params: dict, context: Optional[dict] = None):
+    def process(self, data, params: dict, context: dict | None = None):
         return {"audio_data": [0.1, 0.2]}
 
 

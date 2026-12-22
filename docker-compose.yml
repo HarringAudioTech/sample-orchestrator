@@ -16,6 +16,7 @@ services:
       - DATABASE_URL=sqlite:////app/data/orchestrator.db
       - PYTHONPATH=/app
       - PYTHONUNBUFFERED=1
+      - PULSE_SERVER=tcp:docker.for.mac.localhost:4713
     
     # Command to start the application (init_db is handled by app lifespan)
     command: uvicorn src.app:app --host 0.0.0.0 --port 5001 --reload

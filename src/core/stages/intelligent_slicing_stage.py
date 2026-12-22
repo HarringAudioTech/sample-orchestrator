@@ -8,15 +8,15 @@ that can be used standalone or as part of a workflow.
 """
 
 import logging
-from typing import Dict, Any, List, Optional
+from typing import Any
 
 from src.core.processing_stages import AudioProcessingStage
 from src.core.stage_runner import register_stage
 from src.core.stages.onset_detection_stage import OnsetDetectionStage
-from src.core.stages.slice_planning_stage import SlicePlanningStage
-from src.core.stages.segment_classification_stage import SegmentClassificationStage
-from src.core.stages.slicing_stage import SlicingStage
 from src.core.stages.quality_control_stage import QualityControlStage
+from src.core.stages.segment_classification_stage import SegmentClassificationStage
+from src.core.stages.slice_planning_stage import SlicePlanningStage
+from src.core.stages.slicing_stage import SlicingStage
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +56,7 @@ class IntelligentSlicingStage(AudioProcessingStage):
         return "list_of_sample_data"
 
     @property
-    def default_params(self) -> Dict[str, Any]:
+    def default_params(self) -> dict[str, Any]:
         return {
             "onset_detection": {},
             "slice_planning": {},
@@ -69,9 +69,9 @@ class IntelligentSlicingStage(AudioProcessingStage):
     def process(
         self,
         data: str,
-        params: Optional[Dict[str, Any]] = None,
-        context: Optional[Dict[str, Any]] = None,
-    ) -> List[Dict[str, Any]]:
+        params: dict[str, Any] | None = None,
+        context: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
         """
         Process an audio file through the full intelligent slicing pipeline.
 
@@ -94,6 +94,11 @@ class IntelligentSlicingStage(AudioProcessingStage):
         merged_params.update(params)
 
         file_path = data
+
+        # Make the source file visible to sub-stages that need to reload audio
+        # (loop detection in slice planning, spectral features in classification).
+        if context is not None:
+            context.setdefault("file_path", file_path)
 
         # Stage 1: Detect onsets
         logger.info("IntelligentSlicing: detecting onsets")
@@ -138,7 +143,7 @@ class IntelligentSlicingStage(AudioProcessingStage):
         logger.info(f"IntelligentSlicing: created {len(samples)} samples")
 
         # Stage 5: Quality control (optional)
-        if merged_params.get("enable_quality_control", True):
+        if merged_params["enable_quality_control"]:
             logger.info("IntelligentSlicing: running quality control")
             qc_stage = QualityControlStage()
             samples = qc_stage.process(
@@ -152,9 +157,9 @@ class IntelligentSlicingStage(AudioProcessingStage):
 
 
 # Register the stage when this module is imported
-try:
-    register_stage(IntelligentSlicingStage)
-except Exception as e:
-    logger.critical(
-        f"Failed to register IntelligentSlicingStage: {e}", exc_info=True
-    )
+try:  # pragma: no mutate
+    register_stage(IntelligentSlicingStage)  # pragma: no mutate
+except Exception as e:  # pragma: no mutate
+    logger.critical(  # pragma: no mutate
+        f"Failed to register IntelligentSlicingStage: {e}", exc_info=True  # pragma: no mutate
+    )  # pragma: no mutate

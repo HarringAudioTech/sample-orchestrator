@@ -3,48 +3,53 @@
 import json
 import logging
 import os
-from datetime import datetime
-from typing import Optional, List, Dict, Any
+from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Form, Request, status
-from fastapi.responses import HTMLResponse, RedirectResponse, FileResponse
+from fastapi import APIRouter, Depends, Form, HTTPException, Request, status
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from sqlmodel import Session, select
 
-from src.database.utils import get_db
-from src.database.models import (
-    ProjectModel, 
-    ConstructionKitProjectModel, 
-    ManifestModel, 
-    ManifestRuleModel,
-    LoopRenderingConfigModel,
-    ProjectType
-)
-from src.core.manifest_evaluator import ManifestEvaluator
-from src.core.loop_orchestrator import LoopOrchestrator
 from src.core.construction_kit_exporter import ConstructionKitExporter
+from src.core.loop_orchestrator import LoopOrchestrator
+from src.core.manifest_evaluator import ManifestEvaluator
+from src.database.models import (
+    LoopRenderingConfigModel,
+    ManifestModel,
+    ManifestRuleModel,
+    ProjectModel,
+    ProjectType,
+)
+from src.database.utils import get_db
 
 logger = logging.getLogger(__name__)
 templates = Jinja2Templates(directory="src/templates")
 
 manifest_router = APIRouter(prefix="/projects/{project_id}/manifest", tags=["Manifest"])
 
+
+def _project_or_404(db: Session, project_id: int) -> ProjectModel:
+    """Fetch a construction-kit project, redirecting non-kit projects away."""
+    project = db.get(ProjectModel, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    if project.project_type != ProjectType.CONSTRUCTION_KIT:
+        raise HTTPException(
+            status_code=303,
+            headers={"Location": f"/projects/{project_id}"},
+        )
+    return project
+
 def _sanitize_path(name: str) -> str:
     """Sanitizes a string for filesystem use."""
     if not name:
         return "unknown"
-    return "".join(c if c.isalnum() or c in (' ', '_', '-') else '_' for c in name).strip()
+    return "".join(c if c.isalnum() or c in (' ', '-') else '_' for c in name).strip()
 
 @manifest_router.get("/builder", response_class=HTMLResponse)
 async def manifest_builder(project_id: int, request: Request, db: Session = Depends(get_db)):
     """Renders the manifest builder UI."""
-    project = db.get(ProjectModel, project_id)
-    if not project:
-        raise HTTPException(status_code=404, detail="Project not found")
-    
-    # Ensure it's a construction kit project
-    if project.project_type != ProjectType.CONSTRUCTION_KIT:
-        return RedirectResponse(url=f"/projects/{project_id}", status_code=status.HTTP_303_SEE_OTHER)
+    project = _project_or_404(db, project_id)
 
     # Get or create manifest
     statement = select(ManifestModel).where(ManifestModel.project_id == project_id)
@@ -58,7 +63,7 @@ async def manifest_builder(project_id: int, request: Request, db: Session = Depe
     return templates.TemplateResponse(
         request=request,
         name="ui/manifest_builder.html",
-        context={"project": project, "manifest": manifest, "now": datetime.utcnow()}
+        context={"project": project, "manifest": manifest, "now": datetime.now(UTC)}
     )
 
 @manifest_router.post("/builder")
@@ -69,9 +74,7 @@ async def manifest_builder_submit(
     db: Session = Depends(get_db)
 ):
     """Handles saving rules from the dynamic builder."""
-    project = db.get(ProjectModel, project_id)
-    if not project:
-        raise HTTPException(status_code=404, detail="Project not found")
+    _project_or_404(db, project_id)
 
     statement = select(ManifestModel).where(ManifestModel.project_id == project_id)
     manifest = db.exec(statement).first()
@@ -104,8 +107,8 @@ async def manifest_builder_submit(
         db.commit()
     except Exception as e:
         db.rollback()
-        logger.error(f"Error saving manifest rules: {e}", exc_info=True)
-        raise HTTPException(status_code=400, detail=f"Error saving manifest: {str(e)}")
+        logger.exception("Error saving manifest rules")
+        raise HTTPException(status_code=400, detail=f"Error saving manifest: {e!s}")
 
     return RedirectResponse(
         url=f"/projects/{project_id}/manifest/builder", 
@@ -115,9 +118,7 @@ async def manifest_builder_submit(
 @manifest_router.get("/status", response_class=HTMLResponse)
 async def manifest_status(project_id: int, request: Request, db: Session = Depends(get_db)):
     """Renders the manifest fulfillment status dashboard."""
-    project = db.get(ProjectModel, project_id)
-    if not project:
-        raise HTTPException(status_code=404, detail="Project not found")
+    project = _project_or_404(db, project_id)
         
     render_configs = db.exec(select(LoopRenderingConfigModel)).all()
     
@@ -131,7 +132,7 @@ async def manifest_status(project_id: int, request: Request, db: Session = Depen
             "project": project,
             "results": results,
             "render_configs": render_configs,
-            "now": datetime.utcnow()
+            "now": datetime.now(UTC)
         }
     )
 
@@ -143,6 +144,7 @@ async def fulfill_rule(
     db: Session = Depends(get_db)
 ):
     """Triggers the LoopOrchestrator to generate assets for a specific rule."""
+    _project_or_404(db, project_id)
     try:
         orchestrator = LoopOrchestrator(db)
         orchestrator.fulfill_manifest_rule(
@@ -150,8 +152,10 @@ async def fulfill_rule(
             rule_id=rule_id,
             render_config_id=render_config_id
         )
-    except Exception as e:
-        logger.error(f"Error fulfilling manifest rule: {e}", exc_info=True)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    except (OSError, RuntimeError) as e:
+        logger.exception("Error fulfilling manifest rule")
         raise HTTPException(status_code=500, detail=str(e))
 
     return RedirectResponse(
@@ -162,9 +166,7 @@ async def fulfill_rule(
 @manifest_router.post("/export")
 async def export_kit(project_id: int, db: Session = Depends(get_db)):
     """Triggers the ConstructionKitExporter to package the kit."""
-    project = db.get(ProjectModel, project_id)
-    if not project:
-        raise HTTPException(status_code=404, detail="Project not found")
+    project = _project_or_404(db, project_id)
 
     output_dir = f"data/projects/{project_id}/exports"
     os.makedirs(output_dir, exist_ok=True)
@@ -174,6 +176,8 @@ async def export_kit(project_id: int, db: Session = Depends(get_db)):
         exporter = ConstructionKitExporter(db)
         zip_path = exporter.export_kit(project_id, output_path)
         return FileResponse(zip_path, filename=os.path.basename(zip_path))
-    except Exception as e:
-        logger.error(f"Error exporting kit: {e}", exc_info=True)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except (OSError, RuntimeError) as e:
+        logger.exception("Error exporting kit")
         raise HTTPException(status_code=500, detail=str(e))

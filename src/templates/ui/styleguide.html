@@ -4,97 +4,55 @@
 {% block title %}Design System Styleguide - Sample Orchestrator{% endblock %}
 
 {% block content %}
-<div class="flex flex-col gap-12">
-    <div>
-        <h1 class="text-5xl font-black text-base-content mb-4 tracking-tighter">Design System Styleguide</h1>
-        <p class="text-xl text-base-content/60">A cohesive visual vocabulary for the Sample Orchestrator UI.</p>
-        <div class="divider"></div>
-    </div>
-
+<div class="space-y-10">
+    <div class="page-heading"><div><p class="eyebrow">Interface reference</p><h1>Design System Styleguide</h1><p class="page-description">One quiet palette, clear hierarchy, and familiar controls. Built with the existing Tailwind CSS and DaisyUI stack.</p></div></div>
     <!-- Typography -->
-    <section>
-        <h2 class="text-2xl font-bold mb-6 flex items-center gap-2">
-            <i class="bi bi-type"></i> Typography
-        </h2>
-        <div class="grid gap-4 bg-base-100 p-8 rounded-2xl border border-base-300 shadow-sm">
-            <h1 class="text-5xl font-black">Heading 1 (Black, 5xl)</h1>
-            <h2 class="text-4xl font-extrabold">Heading 2 (Extrabold, 4xl)</h2>
-            <h3 class="text-3xl font-bold">Heading 3 (Bold, 3xl)</h3>
-            <h4 class="text-2xl font-semibold">Heading 4 (Semibold, 2xl)</h4>
-            <p class="text-xl">Body Large (xl)</p>
-            <p class="text-base">Body Base (base)</p>
-            <p class="text-sm text-base-content/70">Body Small / Muted (sm)</p>
-            <p class="font-mono text-xs">Monospace Small (mono, xs)</p>
-        </div>
+    <section class="space-y-4" aria-labelledby="typography-heading">
+        <h2 id="typography-heading">Typography</h2>
+        <div class="card"><div class="card-body">
+            <p class="text-3xl font-semibold tracking-tight">Page heading</p>
+            <p class="text-2xl font-semibold tracking-tight">Section heading</p>
+            <p class="text-lg font-semibold">Panel heading</p>
+            <p class="text-base">Body text for instructions and descriptions.</p>
+            <p class="text-sm text-base-content/80">Supporting text for metadata and hints.</p>
+            <p class="font-mono text-sm">120 BPM · C minor · 48 kHz</p>
+        </div></div>
     </section>
-
     <!-- Buttons -->
-    <section>
-        <h2 class="text-2xl font-bold mb-6 flex items-center gap-2">
-            <i class="bi bi-hand-index"></i> Buttons
-        </h2>
-        <div class="flex flex-wrap gap-4 bg-base-100 p-8 rounded-2xl border border-base-300 shadow-sm">
-            {{ ui.button("Primary", class="btn-primary") }}
-            {{ ui.button("Secondary", class="btn-secondary") }}
-            {{ ui.button("Accent", class="btn-accent") }}
-            {{ ui.button("Info", class="btn-info") }}
-            {{ ui.button("Success", class="btn-success") }}
-            {{ ui.button("Warning", class="btn-warning") }}
-            {{ ui.button("Error", class="btn-error") }}
-            {{ ui.button("Ghost", class="btn-ghost") }}
-            {{ ui.button("Outline", class="btn-outline btn-primary") }}
-        </div>
+    <section class="space-y-4" aria-labelledby="actions-heading">
+        <h2 id="actions-heading">Actions</h2>
+        <div class="card"><div class="card-body"><p>Use a filled primary button for the main action, an outline for secondary actions, and a text button to cancel or return.</p><div class="flex flex-wrap gap-3">
+            {{ ui.button("Primary action") }}
+            {{ ui.button("Secondary action", class="btn-outline") }}
+            {{ ui.button("Cancel", class="btn-ghost") }}
+            {{ ui.button("Destructive action", class="btn-outline btn-error text-error-content") }}
+            <button type="button" class="btn" disabled>Unavailable</button>
+        </div></div></div>
     </section>
-
     <!-- Cards -->
-    <section>
-        <h2 class="text-2xl font-bold mb-6 flex items-center gap-2">
-            <i class="bi bi-card-heading"></i> Cards & Stats
-        </h2>
-        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-            {% call ui.card(title="Project Template", subtitle="A standard project card example.") %}
-                <p>This is the body of the card. It uses the standard DaisyUI card component with some custom border styling.</p>
-                {% set footer %}
-                    {{ ui.button("Action", class="btn-primary btn-sm") }}
-                    {{ ui.button("Cancel", class="btn-ghost btn-sm") }}
-                {% endset %}
-            {% endcall %}
-
-            {{ ui.stat_card("Active Projects", "12", icon="bi-folder-check", description="Across all categories") }}
-            {{ ui.stat_card("Processing", "85%", icon="bi-cpu", color_class="text-secondary", description="System load") }}
+    <section class="space-y-4" aria-labelledby="cards-heading">
+        <h2 id="cards-heading">Cards &amp; Stats</h2>
+        <div class="grid gap-5 md:grid-cols-2">
+            {% call ui.card(title="Project Template", subtitle="Reusable content panels with a consistent border and spacing.") %}<p>Reserve color for primary actions and meaningful status.</p>{% endcall %}
+            {{ ui.stat_card("Recordings", "12", icon="bi-file-earmark-music", description="Imported audio files") }}
         </div>
     </section>
-
     <!-- Forms -->
-    <section>
-        <h2 class="text-2xl font-bold mb-6 flex items-center gap-2">
-            <i class="bi bi-input-cursor-text"></i> Form Components
-        </h2>
-        <div class="max-w-xl space-y-4 bg-base-100 p-8 rounded-2xl border border-base-300 shadow-sm">
-            {{ ui.text_input("name", label="Project Name", placeholder="e.g. My Awesome Piano", required=True) }}
-            {{ ui.select_input("type", [("vi", "Virtual Instrument"), ("ck", "Construction Kit")], label="Project Type", selected_value="vi") }}
-            {{ ui.text_input("desc", label="Description", placeholder="Enter notes...", help_text="Optional: describe the source of your samples.") }}
-        </div>
+    <section class="space-y-4" aria-labelledby="forms-heading">
+        <h2 id="forms-heading">Form Components</h2>
+        <div class="card max-w-2xl"><div class="card-body">
+            {{ ui.text_input("example_name", label="Project Name", placeholder="e.g. Upright Piano", required=True, help_text="Labels stay visible while typing. Required fields are marked with an asterisk.") }}
+            {{ ui.select_input("example_type", [("sample_pack", "Sample Pack"), ("virtual_instrument", "Virtual Instrument"), ("construction_kit", "Construction Kit")], label="Project Type", selected_value="sample_pack") }}
+        </div></div>
     </section>
-
     <!-- Alerts -->
-    <section>
-        <h2 class="text-2xl font-bold mb-6 flex items-center gap-2">
-            <i class="bi bi-exclamation-triangle"></i> Feedback (Alerts)
-        </h2>
-        <div class="space-y-4">
-            <div class="alert alert-info shadow-lg">
-                <i class="bi bi-info-circle"></i>
-                <span>New software update available.</span>
-            </div>
-            <div class="alert alert-success shadow-lg">
-                <i class="bi bi-check-circle"></i>
-                <span>Project saved successfully!</span>
-            </div>
-            <div class="alert alert-error shadow-lg">
-                <i class="bi bi-exclamation-octagon"></i>
-                <span>Error: Failed to process audio file.</span>
-            </div>
+    <section class="space-y-4" aria-labelledby="feedback-heading">
+        <h2 id="feedback-heading">Feedback (Alerts)</h2>
+        <div class="space-y-3">
+            <div class="alert alert-info" role="status">Create both configurations before running a batch.</div>
+            <div class="alert alert-success" role="status">Project saved successfully.</div>
+            <div class="alert alert-warning" role="status">Some assets do not match any manifest rules.</div>
+            <div class="alert alert-error" role="alert">Audio processing failed. Check the file and try again.</div>
         </div>
     </section>
 </div>

@@ -1,25 +1,26 @@
 """Unit tests for src.core.stages.vocal_chop_perfection_stage."""
+import logging  # Import logging
 import os
-import logging # Import logging
-from typing import Tuple, Any # List removed
-import pytest
+from typing import Any  # List removed
+
 import numpy as np  # type: ignore # pylint: disable=import-error
+import pytest
 import soundfile  # type: ignore # pylint: disable=import-error
 
 # Adjust import paths as necessary
 # pylint: disable=import-error
 try:
     from src.core.stages.vocal_chop_perfection_stage import (
-        VocalChopPerfectionWorkflow,
-        DenoisingStage,
         ClickPopRemovalStage,
-        SilenceAndStabAdjustmentStage,
+        DenoisingStage,
         MetadataUpdateStage,
         # ProcessingStage, # Not directly used in tests
+        SilenceAndStabAdjustmentStage,
+        VocalChopPerfectionWorkflow,
     )
     from src.core.vocal_chop_evaluator import (
-        VocalChopEvaluationResult,
         AnalyzedVocalStab,
+        VocalChopEvaluationResult,
         VocalChopIdealCharacteristics,
     )
     from src.utils import soundfile_utils
@@ -27,20 +28,20 @@ try:
     # from src.utils.soundfile_utils import SFCuePoint
 except ImportError:
     # Fallback for different execution contexts
-    from core.stages.vocal_chop_perfection_stage import ( # type: ignore
-        VocalChopPerfectionWorkflow,
-        DenoisingStage,
+    from core.stages.vocal_chop_perfection_stage import (  # type: ignore
         ClickPopRemovalStage,
-        SilenceAndStabAdjustmentStage,
+        DenoisingStage,
         MetadataUpdateStage,
         # ProcessingStage,
+        SilenceAndStabAdjustmentStage,
+        VocalChopPerfectionWorkflow,
     )
-    from core.vocal_chop_evaluator import ( # type: ignore
-        VocalChopEvaluationResult,
+    from core.vocal_chop_evaluator import (  # type: ignore
         AnalyzedVocalStab,
+        VocalChopEvaluationResult,
         VocalChopIdealCharacteristics,
     )
-    from utils import soundfile_utils # type: ignore
+    from utils import soundfile_utils  # type: ignore
     # from utils.soundfile_utils import SFCuePoint # type: ignore
 # pylint: enable=import-error
 
@@ -103,13 +104,10 @@ def test_denoising_stage_passthrough(
     caplog.clear()
     base_evaluation_result.denoising_recommended = True
     output_path = stage.process(sample_wav_file, base_evaluation_result)
-    expected_output_name = os.path.basename(sample_wav_file).replace(
-        ".wav", "_denoised_stub.wav"
-    )
-    assert os.path.basename(output_path) == expected_output_name
-    assert os.path.exists(output_path)
+    # No VST3 plugin configured: file is left unchanged, no fake output produced
+    assert output_path == sample_wav_file
     assert "Denoising recommended" in caplog.text
-    assert "Native denoising not yet implemented" in caplog.text
+    assert "no VST3 plugin configured" in caplog.text
 
 # pylint: disable=redefined-outer-name
 def test_clickpop_removal_stage_passthrough(
@@ -130,19 +128,15 @@ def test_clickpop_removal_stage_passthrough(
     caplog.clear()
     base_evaluation_result.click_pop_detected = True
     output_path = stage.process(sample_wav_file, base_evaluation_result)
-    expected_output_name = os.path.basename(sample_wav_file).replace(
-        ".wav", "_clickremoved_stub.wav"
-    )
-    assert os.path.basename(output_path) == expected_output_name
-    assert os.path.exists(output_path)
+    assert output_path == sample_wav_file
     assert "Click/pop removal recommended" in caplog.text
-    assert "Native click/pop removal not yet implemented" in caplog.text
+    assert "no VST3 plugin configured" in caplog.text
 
 
 # --- Tests for SilenceAndStabAdjustmentStage ---
 
 @pytest.fixture
-def two_burst_wav_file(tmp_path) -> Tuple[str, int, int, int]:
+def two_burst_wav_file(tmp_path) -> tuple[str, int, int, int]:
     """Creates a WAV with two short bursts separated by short silence."""
     sr = 44100
     burst_duration_samples = int(0.1 * sr)
@@ -165,7 +159,7 @@ def two_burst_wav_file(tmp_path) -> Tuple[str, int, int, int]:
 
 # pylint: disable=redefined-outer-name,too-many-locals
 def test_silence_adjustment_stage_silence_insertion(
-    two_burst_wav_file: Tuple[str, int, int, int],
+    two_burst_wav_file: tuple[str, int, int, int],
     tmp_dirs: dict,
     ideal_characteristics: VocalChopIdealCharacteristics,
     base_evaluation_result: VocalChopEvaluationResult,
@@ -186,7 +180,7 @@ def test_silence_adjustment_stage_silence_insertion(
             label="Stab2",
         ),
     ]
-    setattr(base_evaluation_result, "ideal_characteristics", ideal_characteristics)
+    base_evaluation_result.ideal_characteristics = ideal_characteristics
 
     stage = SilenceAndStabAdjustmentStage(working_dir=tmp_dirs["output_dir"])
     output_path = stage.process(file_path, base_evaluation_result)
@@ -335,7 +329,7 @@ def test_workflow_execution_order(
     # So, let's have the final mock return a path that *does* exist.
     # The input to MetadataUpdateStage is sample_wav_file + "_adjusted".
     # Let's create a dummy file for this path.
-    adjusted_file_path_for_mock = os.path.join(output_dir, os.path.basename(sample_wav_file + "_adjusted"))
+    os.path.join(output_dir, os.path.basename(sample_wav_file + "_adjusted"))
 
     # Touch the file that mock_metadata_process is supposed to receive and then "process"
     # The previous mock (mock_adjust_process) returns sample_wav_file + "_adjusted"
@@ -345,7 +339,7 @@ def test_workflow_execution_order(
     # The workflow's shutil.copy needs its source to exist.
 
     # The input to MetadataUpdateStage is what mock_adjust_process returns.
-    metadata_stage_input_path = sample_wav_file + "_adjusted"
+    sample_wav_file + "_adjusted"
     # Let's ensure this input path is within the output_dir for clarity,
     # as stages are expected to work with files there.
     # However, mocks simply pass strings. The workflow itself uses these strings.
@@ -395,21 +389,18 @@ def test_workflow_file_management(
     assert os.path.isdir(intermediates_dir)
 
     original_base = os.path.splitext(os.path.basename(sample_wav_file))[0]
-    assert os.path.exists(
+    # With no VST3 plugin configured, denoise/click-removal pass the file
+    # through unchanged — no fake intermediate files are produced.
+    assert not os.path.exists(
         os.path.join(intermediates_dir, f"{original_base}_denoised_stub.wav")
     )
-    # Corrected expected chained filenames
-    clickremoved_name = f"{original_base}_denoised_stub_clickremoved_stub.wav"
-    assert os.path.exists(os.path.join(intermediates_dir, clickremoved_name))
 
     # SilenceAndStabAdjustmentStage will use "_adjusted_no_stabs" if stabs list is empty
-    adjusted_name = f"{original_base}_denoised_stub_clickremoved_stub_adjusted_no_stabs.wav"
+    adjusted_name = f"{original_base}_adjusted_no_stabs.wav"
     assert os.path.exists(os.path.join(intermediates_dir, adjusted_name))
 
-    # MetadataUpdateStage input: sample_denoised_stub_clickremoved_stub_adjusted_no_stabs.wav
-    # _copy_with_suffix will see base as "..._adjusted_no_stabs".
-    # This does not end with any common_suffix. So, it appends "_meta_updated".
-    meta_updated_name = f"{original_base}_denoised_stub_clickremoved_stub_adjusted_no_stabs_meta_updated.wav"
+    # MetadataUpdateStage appends "_meta_updated" to the adjusted file's base
+    meta_updated_name = f"{original_base}_adjusted_no_stabs_meta_updated.wav"
     assert os.path.exists(os.path.join(intermediates_dir, meta_updated_name))
 
     assert os.path.exists(final_file)

@@ -1,8 +1,9 @@
 """Tests for the SampleQualityAnalyzer and SampleQualityReport."""
 
 import os
-import pytest
+
 import numpy as np
+import pytest
 import soundfile as sf
 
 from src.core.sample_quality import SampleQualityAnalyzer, SampleQualityReport
@@ -223,3 +224,30 @@ class TestSampleQualityAnalyzerFileAnalysis:
         report = analyzer.analyze_file("/nonexistent/file.wav")
         assert report.quality_score == 0.0
         assert len(report.issues) > 0
+
+
+class TestRealFixtures:
+    """Analysis against real fixture recordings."""
+
+    FIXTURES = os.path.join(os.path.dirname(__file__), "..", "..", "fixtures")
+    SNARE = os.path.join(FIXTURES, "oneshots", "WAEDMM Snare1.wav")
+    LOUD_HIHAT = os.path.join(FIXTURES, "oneshots", "WAEDMM Hihat14.wav")
+    DRUM_LOOP = os.path.join(
+        FIXTURES, "drum_loops", "WA_GP_Percussion_15_Wet_115BPM.wav"
+    )
+
+    def test_analyze_real_one_shot(self, analyzer):
+        report = analyzer.analyze_file(self.SNARE)
+        assert report.quality_score > 0
+        assert not report.is_silent
+        assert report.peak_level_db > -20.0
+
+    def test_analyze_over_full_scale_fixture(self, analyzer):
+        """WAEDMM Hihat14 has samples above full scale in both channels."""
+        report = analyzer.analyze_file(self.LOUD_HIHAT)
+        assert report.clipping_detected is True
+
+    def test_analyze_real_loop(self, analyzer):
+        report = analyzer.analyze_file(self.DRUM_LOOP)
+        assert not report.is_silent
+        assert report.quality_score > 0

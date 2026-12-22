@@ -4,9 +4,9 @@ This stage takes detected onsets and applies rules to determine optimal slice po
 for one-shots, loops, or other segment types based on project requirements.
 """
 
+import dataclasses
 import logging
-from typing import Dict, Any, List, Optional
-import numpy as np
+from typing import Any
 
 from src.core.processing_stages import AudioProcessingStage
 from src.core.stage_runner import register_stage
@@ -41,33 +41,31 @@ class SlicePlanningStage(AudioProcessingStage):
         return "audio_segments"
 
     @property
-    def default_params(self) -> Dict[str, Any]:
+    def default_params(self) -> dict[str, Any]:
         return {
             "project_type": "sample_pack",
             "min_slice_duration": 0.05,
             "max_slice_duration": 10.0,
-            "min_silence_duration": 0.1,
             "loop_detection": {
                 "enabled": True,
                 "min_loop_length": 1.0,
                 "max_loop_length": 32.0,
-                "tempo_hint": 120.0,
-            },
-            "one_shot_detection": {
-                "enabled": True,
-                "max_duration": 5.0,
-                "min_silence_after": 0.05,
+                "max_candidates": 5,
+                "min_score": 0.3,
+                "max_raw_candidates": 200,
+                "recurrence_similarity": 0.97,
             },
         }
 
     def _plan_one_shot_slices(
         self,
-        onset_times: List[float],
-        params: Dict[str, Any],
-    ) -> List[Dict[str, Any]]:
+        onset_times: list[float],
+        params: dict[str, Any],
+    ) -> list[dict[str, Any]]:
         """Plan slices for one-shot samples (drum hits, stabs, etc.)."""
-        min_duration = params.get("min_slice_duration", 0.05)
-        max_duration = params.get("max_slice_duration", 5.0)
+        # params is merged_params: every key below is guaranteed present.
+        min_duration = params["min_slice_duration"]
+        max_duration = params["max_slice_duration"]
 
         slices = []
         onset_times = sorted(onset_times)
@@ -80,7 +78,9 @@ class SlicePlanningStage(AudioProcessingStage):
             else:
                 end_time = start_time + max_duration
 
-            if end_time - start_time < min_duration:
+            # <= is equivalent: at duration == min_duration the extension
+            # would assign the same end_time anyway.
+            if end_time - start_time < min_duration:  # pragma: no mutate
                 end_time = start_time + min_duration
 
             slices.append(
@@ -96,13 +96,13 @@ class SlicePlanningStage(AudioProcessingStage):
             )
 
         return slices
-    
+
     def _plan_melodic_loops(
         self,
-        onset_times: List[float],
-        params: Dict[str, Any],
-        context: Optional[Dict[str, Any]] = None,
-    ) -> List[Dict[str, Any]]:
+        onset_times: list[float],
+        params: dict[str, Any],
+        context: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
         """Plan slices for melodic loops using heuristic-scored loop detection.
 
         When the audio file path is available via *context*, the
@@ -110,26 +110,37 @@ class SlicePlanningStage(AudioProcessingStage):
         score, and select the best loop candidates.  Falls back to returning
         the full audio as a single loop when no file path is available.
         """
-        loop_params = params.get("loop_detection", {})
-        max_loop = loop_params.get("max_loop_length", 32.0)
+        # Merge a user-supplied loop_detection dict over the defaults so any
+        # subset of keys works, then index directly.
+        loop_params = {
+            **self.default_params["loop_detection"],
+            **params.get("loop_detection", {}),
+        }
+        min_loop = loop_params["min_loop_length"]
+        max_loop = loop_params["max_loop_length"]
 
-        # Try heuristic loop detection when we have a file path
-        file_path = None
+        # Try heuristic loop detection when we have a file path. `None` vs ""
+        # is equivalent: both are falsy for the `if file_path` check below.
+        file_path: str | None = None  # pragma: no mutate
         if context:
             file_path = context.get("file_path") or context.get("audio_file")
 
-        if file_path:
+        if file_path and loop_params["enabled"]:
             try:
                 from src.core.loop_evaluator import LoopEvaluator
 
-                max_candidates = loop_params.get("max_candidates", 5)
-                min_score = loop_params.get("min_score", 0.3)
+                max_candidates = loop_params["max_candidates"]
+                min_score = loop_params["min_score"]
                 evaluator = LoopEvaluator(
                     min_loop_duration=min_loop,
                     max_loop_duration=max_loop,
+                    max_raw_candidates=loop_params["max_raw_candidates"],
+                    recurrence_similarity=loop_params["recurrence_similarity"],
                 )
                 result = evaluator.evaluate(
-                    file_path, n=max_candidates, min_score=min_score,
+                    file_path,
+                    n=max_candidates,
+                    min_score=min_score,
                 )
                 if result.selected_candidates:
                     if context is not None:
@@ -145,33 +156,37 @@ class SlicePlanningStage(AudioProcessingStage):
                                 "rank": sc.rank,
                                 "duration_bars": sc.candidate.duration_bars,
                                 "bpm": sc.candidate.bpm,
+                                "loop_scores": dataclasses.asdict(sc.scores),
+                                "issues": list(sc.issues),
+                                "loop_relationships": result.relationship_metadata(
+                                    sc.candidate
+                                ),
                             },
                         }
                         for sc in result.selected_candidates
                     ]
-            except Exception as exc:
+            except (OSError, RuntimeError, ValueError) as exc:
                 logger.warning("Heuristic loop detection failed, falling back: %s", exc)
 
         # Fallback: return the entire audio as one loop
         if not onset_times:
             return []
 
-        return [{
-            "start_time": 0.0,
-            "end_time": max(onset_times) + 1.0,
-            "type": "loop",
-            "metadata": {
-                "confidence": 0.5,
-                "source": "full_audio_fallback"
+        return [
+            {
+                "start_time": 0.0,
+                "end_time": max(onset_times) + 1.0,
+                "type": "loop",
+                "metadata": {"confidence": 0.5, "source": "full_audio_fallback"},
             }
-        }]
+        ]
 
     def process(
         self,
-        data: List[float],
-        params: Optional[Dict[str, Any]] = None,
-        context: Optional[Dict[str, Any]] = None,
-    ) -> List[Dict[str, Any]]:
+        data: list[float],
+        params: dict[str, Any] | None = None,
+        context: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
         """
         Plan slice points based on detected onsets and project rules.
 
@@ -189,19 +204,20 @@ class SlicePlanningStage(AudioProcessingStage):
         merged_params = self.default_params.copy()
         merged_params.update(params)
 
-        project_type = merged_params.get("project_type", "sample_pack")
+        project_type = merged_params["project_type"]
         if context and "project_type" in context:
             project_type = context["project_type"]
 
-        # Normalize project_type to string for comparison
-        if hasattr(project_type, "value"):
-            project_type = project_type.value
+        # ProjectType is a str-Enum, so it compares equal to its value
+        # directly — no normalization needed.
 
-        if hasattr(data, "tolist"):
+        # np.float64 already passes isinstance(t, float) below, so mutating
+        # the attribute name produces identical results for every input.
+        if hasattr(data, "tolist"):  # pragma: no mutate
             data = data.tolist()
 
         onset_times = [t for t in data if isinstance(t, (int, float))]
-        
+
         # Plan slices based on project type
         if project_type == ProjectType.VIRTUAL_INSTRUMENT.value:
             # Note: ProjectType.VIRTUAL_INSTRUMENT maps to melodic loops slice planning for now,

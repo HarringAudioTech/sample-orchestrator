@@ -2,29 +2,63 @@
 UI routes for the Sample Orchestrator using FastAPI and SQLModel.
 """
 
-from typing import Optional
-from datetime import datetime
+import json
+import logging
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
 
-from fastapi import APIRouter, Request, Depends, HTTPException, Form, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    Form,
+    HTTPException,
+    Request,
+    UploadFile,
+    status,
+)
+from fastapi import File as FastAPIFile
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from sqlmodel import Session, select
 
-from src.database.utils import get_db
+from src.core.loop_orchestrator import LoopOrchestrator
+from src.core.project_manager import ProjectManager
+from src.core.stage_runner import STAGE_REGISTRY
+from src.core.workflows import WORKFLOW_REGISTRY
 from src.database.models import (
-    ProjectModel, RecordingModel, ProjectType
+    LoopGenerationConfigModel,
+    LoopRenderingConfigModel,
+    ProjectModel,
+    ProjectType,
+    RecordingModel,
+    SampleMappingItemModel,
+    SampleModel,
+    VelocityGroupModel,
 )
+from src.database.utils import get_db
 
 # pylint: disable=no-member
+
+logger = logging.getLogger(__name__)
+
+
+def _parse_int(raw: str, field: str) -> int:
+    """Parse a required integer form/query value, raising 422 on bad input."""
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422, detail=f"Invalid '{field}'")
+
 
 # Initialize templates
 templates = Jinja2Templates(directory="src/templates")
 
 # Custom filters for Jinja2 (matching Flask's behavior if needed)
 templates.env.filters["replace"] = lambda s, old, new: s.replace(old, new)
-templates.env.filters["title"] = lambda s: s.title()
 
 ui_router = APIRouter(tags=["UI"])
+
 
 @ui_router.get("/", response_class=HTMLResponse)
 async def index(request: Request, db: Session = Depends(get_db)):
@@ -33,50 +67,57 @@ async def index(request: Request, db: Session = Depends(get_db)):
     projects = db.exec(statement).all()
     return templates.TemplateResponse(
         request=request,
-        name="ui/project_list.html", 
-        context={"title": "My Projects", "projects": projects, "now": datetime.utcnow()}
+        name="ui/project_list.html",
+        context={"projects": projects, "now": datetime.now(UTC)},
     )
+
 
 @ui_router.get("/projects/new", response_class=HTMLResponse)
 async def create_project_form(request: Request):
     """Renders the HTML form for creating a new project."""
     # Pre-format project types for the template
     project_types_formatted = [
-        (t.value, t.value.replace('_', ' ').title()) for t in ProjectType
+        (t.value, t.value.replace("_", " ").title()) for t in ProjectType
     ]
     return templates.TemplateResponse(
         request=request,
-        name="ui/create_project.html", 
+        name="ui/create_project.html",
         context={
             "title": "Create Project",
-            "now": datetime.utcnow(),
+            "now": datetime.now(UTC),
             "project_types": project_types_formatted,
-            "selected_type": ProjectType.SAMPLE_PACK.value
-        }
+            "selected_type": ProjectType.SAMPLE_PACK.value,
+        },
     )
+
 
 @ui_router.post("/projects/create")
 async def create_project_submit(
     project_name: str = Form(...),
-    project_description: Optional[str] = Form(None),
+    project_description: str | None = Form(None),
     project_type: str = Form(ProjectType.SAMPLE_PACK.value),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
     """Handles the submission of the new project creation form."""
+    if project_type not in {t.value for t in ProjectType}:
+        raise HTTPException(status_code=422, detail="Invalid project type")
     new_project = ProjectModel(
-        name=project_name,
-        description=project_description,
-        project_type=project_type
+        name=project_name, description=project_description, project_type=project_type
     )
     db.add(new_project)
     db.commit()
     db.refresh(new_project)
-    
+    ProjectManager.create_project_directory(
+        project_id=new_project.id,
+        project_type=new_project.project_type,
+        app_config={},
+    )
+
     # Redirect to dashboard
     return RedirectResponse(
-        url=f"/projects/{new_project.id}", 
-        status_code=status.HTTP_303_SEE_OTHER
+        url=f"/projects/{new_project.id}", status_code=status.HTTP_303_SEE_OTHER
     )
+
 
 @ui_router.get("/projects/{project_id}", response_class=HTMLResponse)
 async def dashboard(project_id: int, request: Request, db: Session = Depends(get_db)):
@@ -84,97 +125,536 @@ async def dashboard(project_id: int, request: Request, db: Session = Depends(get
     project = db.get(ProjectModel, project_id)
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
-    
+
     # Explicitly query for recordings to ensure we get a list
     statement = select(RecordingModel).where(RecordingModel.project_id == project_id)
     recordings = db.exec(statement).all()
-    
+
     return templates.TemplateResponse(
         request=request,
-        name="ui/dashboard.html", 
+        name="ui/dashboard.html",
         context={
-            "project": project, 
+            "project": project,
             "recordings": recordings,
-            "now": datetime.utcnow()
-        }
+            "now": datetime.now(UTC),
+        },
     )
+
 
 @ui_router.get("/styleguide", response_class=HTMLResponse)
 async def styleguide(request: Request):
     """Renders the design system styleguide."""
     return templates.TemplateResponse(
-        request=request,
-        name="ui/styleguide.html",
-        context={"title": "Design System Styleguide", "now": datetime.utcnow()}
+        request=request, name="ui/styleguide.html", context={"now": datetime.now(UTC)}
     )
 
+
 @ui_router.get("/projects/{project_id}/import_audio", response_class=HTMLResponse)
-async def import_project_audio_ui(project_id: int, request: Request, db: Session = Depends(get_db)):
+async def import_project_audio_ui(
+    project_id: int, request: Request, db: Session = Depends(get_db)
+):
     """Renders the audio import page."""
     project = db.get(ProjectModel, project_id)
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
-        
+
     return templates.TemplateResponse(
         request=request,
         name="ui/import_audio.html",
         context={
             "project_id": project.id,
             "project_name": project.name,
-            "now": datetime.utcnow()
-        }
+            "now": datetime.now(UTC),
+        },
     )
 
+
 @ui_router.get("/projects/{project_id}/loop_generation", response_class=HTMLResponse)
-async def loop_generation_ui(project_id: int, request: Request, db: Session = Depends(get_db)):
-    """Stub for loop generation UI."""
+async def loop_generation_ui(
+    project_id: int, request: Request, db: Session = Depends(get_db)
+):
+    """Renders the loop generation batch page."""
     project = db.get(ProjectModel, project_id)
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
+    gen_configs = db.exec(select(LoopGenerationConfigModel)).all()
+    render_configs = db.exec(select(LoopRenderingConfigModel)).all()
     return templates.TemplateResponse(
         request=request,
-        name="ui/loop_generation.html", 
-        context={"project": project, "now": datetime.utcnow()}
+        name="ui/loop_generation.html",
+        context={
+            "project": project,
+            "gen_configs": gen_configs,
+            "render_configs": render_configs,
+            "now": datetime.now(UTC),
+        },
     )
 
+
+@ui_router.post("/projects/{project_id}/loop_generation")
+async def run_loop_generation(
+    project_id: int,
+    batch_label: str = Form(...),
+    gen_config_id: int = Form(...),
+    render_config_id: int = Form(...),
+    count: int = Form(4),
+    db: Session = Depends(get_db),
+):
+    """Generates and captures a batch of loops via the LoopOrchestrator."""
+    project = db.get(ProjectModel, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    orchestrator = LoopOrchestrator(db)
+    try:
+        orchestrator.capture_loop_batch_with_config(
+            project_id=project_id,
+            batch_label=batch_label,
+            count=count,
+            gen_config_id=gen_config_id,
+            render_config_id=render_config_id,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except (OSError, RuntimeError) as e:
+        logger.exception("Loop generation batch failed")
+        raise HTTPException(status_code=500, detail=f"Batch generation failed: {e!s}")
+
+    return RedirectResponse(
+        url=f"/projects/{project_id}/loop_generation",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@ui_router.get("/configs/generation", response_class=HTMLResponse)
+async def edit_gen_config(
+    request: Request,
+    config_id: int | None = None,
+    db: Session = Depends(get_db),
+):
+    """Create or edit a MIDI generation configuration."""
+    config = db.get(LoopGenerationConfigModel, config_id) if config_id else None
+    return templates.TemplateResponse(
+        request=request,
+        name="ui/edit_gen_config.html",
+        context={"config": config, "now": datetime.now(UTC)},
+    )
+
+
+@ui_router.post("/configs/generation")
+async def edit_gen_config_submit(
+    request: Request,
+    name: str = Form(...),
+    engine_id: str = Form("bass"),
+    tempo: float = Form(120.0),
+    key: str = Form("C"),
+    meter: str = Form("4/4"),
+    bars: int = Form(4),
+    seed: int = Form(42),
+    engine_options_json: str = Form("{}"),
+    db: Session = Depends(get_db),
+):
+    """Create or update a MIDI generation configuration."""
+    try:
+        json.loads(engine_options_json)
+    except json.JSONDecodeError:
+        raise HTTPException(status_code=422, detail="engine_options must be valid JSON")
+
+    config_id = request.query_params.get("config_id")
+    if config_id:
+        config = db.get(LoopGenerationConfigModel, _parse_int(config_id, "config_id"))
+        if config is None:
+            raise HTTPException(status_code=404, detail="Config not found")
+    else:
+        config = LoopGenerationConfigModel(name=name)
+        db.add(config)
+    config.name = name
+    config.engine_id = engine_id
+    config.tempo = tempo
+    config.key = key
+    config.meter = meter
+    config.bars = bars
+    config.seed = seed
+    config.engine_options_json = engine_options_json
+    db.commit()
+    return RedirectResponse(
+        url=request.query_params.get("next") or "/",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@ui_router.get("/configs/rendering", response_class=HTMLResponse)
+async def edit_render_config(
+    request: Request,
+    config_id: int | None = None,
+    db: Session = Depends(get_db),
+):
+    """Create or edit an audio rendering configuration."""
+    config = db.get(LoopRenderingConfigModel, config_id) if config_id else None
+    return templates.TemplateResponse(
+        request=request,
+        name="ui/edit_render_config.html",
+        context={"config": config, "now": datetime.now(UTC)},
+    )
+
+
+@ui_router.post("/configs/rendering")
+async def edit_render_config_submit(
+    request: Request,
+    name: str = Form(...),
+    midi_port: str = Form(...),
+    audio_device_index: int | None = Form(None),
+    capture_tail_seconds: float = Form(2.0),
+    patch_data_json: str = Form("{}"),
+    db: Session = Depends(get_db),
+):
+    """Create or update an audio rendering configuration."""
+    try:
+        json.loads(patch_data_json)
+    except json.JSONDecodeError:
+        raise HTTPException(status_code=422, detail="patch_data must be valid JSON")
+
+    config_id = request.query_params.get("config_id")
+    if config_id:
+        config = db.get(LoopRenderingConfigModel, _parse_int(config_id, "config_id"))
+        if config is None:
+            raise HTTPException(status_code=404, detail="Config not found")
+    else:
+        config = LoopRenderingConfigModel(name=name, midi_port=midi_port)
+        db.add(config)
+    config.name = name
+    config.midi_port = midi_port
+    config.audio_device_index = audio_device_index
+    config.capture_tail_seconds = capture_tail_seconds
+    config.patch_data_json = patch_data_json
+    db.commit()
+    return RedirectResponse(
+        url=request.query_params.get("next") or "/",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
 @ui_router.get("/projects/{project_id}/dspreset_settings", response_class=HTMLResponse)
-async def dspreset_settings_form(project_id: int, request: Request, db: Session = Depends(get_db)):
+async def dspreset_settings_form(
+    project_id: int, request: Request, db: Session = Depends(get_db)
+):
     """Stub for DSPreset settings form."""
     project = db.get(ProjectModel, project_id)
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
-    
+
     if project.project_type != ProjectType.VIRTUAL_INSTRUMENT:
-        raise HTTPException(status_code=403, detail="DSPreset settings only available for virtual instruments")
+        raise HTTPException(
+            status_code=403,
+            detail="DSPreset settings only available for virtual instruments",
+        )
 
     return templates.TemplateResponse(
         request=request,
-        name="ui/dspreset_settings.html", 
-        context={"project": project, "now": datetime.utcnow()}
+        name="ui/dspreset_settings.html",
+        context={"project": project, "now": datetime.now(UTC)},
     )
+
 
 @ui_router.post("/projects/{project_id}/dspreset_settings")
 async def dspreset_settings_submit(
-    project_id: int, 
+    project_id: int,
+    request: Request,
     project_name: str = Form(...),
-    db: Session = Depends(get_db)
+    author: str | None = Form(None),
+    base_note: int | None = Form(None),
+    round_robins: int | None = Form(None),
+    artwork: UploadFile | None = FastAPIFile(None),
+    db: Session = Depends(get_db),
 ):
-    """Stub for DSPreset settings submission."""
+    """Persists the DSPreset settings form: project fields, velocity groups,
+    artwork, and per-sample mapping items."""
     project = db.get(ProjectModel, project_id)
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
-    
-    project.name = project_name
-    db.add(project)
-    db.commit()
-    
-    return RedirectResponse(url=f"/projects/{project_id}", status_code=status.HTTP_303_SEE_OTHER)
+    if project.project_type != ProjectType.VIRTUAL_INSTRUMENT:
+        raise HTTPException(
+            status_code=403,
+            detail="DSPreset settings only available for virtual instruments",
+        )
 
-@ui_router.get("/projects/{project_id}/recordings/{recording_id}/process", response_class=HTMLResponse)
-async def process_recording_ui(project_id: int, recording_id: int, request: Request):
-    """Stub for recording processing UI."""
+    form = await request.form()
+
+    def _int_field(key: str, default: int | None = None) -> int | None:
+        raw = form.get(key)
+        if raw is None or raw == "":
+            return default
+        try:
+            return int(str(raw))
+        except ValueError:
+            raise HTTPException(
+                status_code=422, detail=f"Invalid integer value for '{key}'"
+            )
+
+    project.name = project_name
+    project.base_note = base_note
+    project.round_robins = round_robins
+
+    meta = project.meta_data
+    if author is not None:
+        meta["author"] = author
+    if artwork is not None and artwork.filename:
+        artwork_dir = Path(f"data/projects/{project_id}/artwork")
+        artwork_dir.mkdir(parents=True, exist_ok=True)
+        artwork_path = artwork_dir / Path(artwork.filename).name
+        artwork_path.write_bytes(await artwork.read())
+        meta["artwork_path"] = str(artwork_path)
+    project.metadata_json = json.dumps(meta)
+    db.add(project)
+
+    # Velocity groups: update existing, create "new_*", delete marked ones
+    deleted = set(form.getlist("deleted_layers"))
+    for raw_id in form.getlist("layer_id"):
+        if raw_id in deleted:
+            if not raw_id.startswith("new_"):
+                group = db.get(VelocityGroupModel, _parse_int(raw_id, "layer_id"))
+                if group and group.project_id == project_id:
+                    for item in db.exec(
+                        select(SampleMappingItemModel).where(
+                            SampleMappingItemModel.velocity_group_id == group.id
+                        )
+                    ).all():
+                        item.velocity_group_id = None
+                    db.delete(group)
+            continue
+        name = str(form.get(f"layer_name_{raw_id}") or "default")
+        low = _int_field(f"layer_low_vel_{raw_id}", 0)
+        high = _int_field(f"layer_high_vel_{raw_id}", 127)
+        if raw_id.startswith("new_"):
+            db.add(
+                VelocityGroupModel(
+                    project_id=project_id, name=name, low_vel=low, high_vel=high
+                )
+            )
+        else:
+            group = db.get(VelocityGroupModel, _parse_int(raw_id, "layer_id"))
+            if group and group.project_id == project_id:
+                group.name = name
+                group.low_vel = low
+                group.high_vel = high
+    db.flush()
+
+    # Sample mappings: upsert one SampleMappingItemModel per selected sample
+    selected = {int(s) for s in form.getlist("selected_samples")}
+    samples = db.exec(
+        select(SampleModel)
+        .join(RecordingModel)
+        .where(RecordingModel.project_id == project_id)
+    ).all()
+    for sample in samples:
+        mapping = (
+            sample.sample_mapping_items[0] if sample.sample_mapping_items else None
+        )
+        if sample.id in selected:
+            if mapping is None:
+                mapping = SampleMappingItemModel(sample_id=sample.id)
+                db.add(mapping)
+            mapping.root_note = _int_field(f"sample_root_note_{sample.id}")
+            mapping.key_range_start = _int_field(f"sample_lo_key_{sample.id}")
+            mapping.key_range_end = _int_field(f"sample_hi_key_{sample.id}")
+            vg_id = _int_field(f"sample_velocity_group_{sample.id}")
+            if vg_id is not None:
+                group = db.get(VelocityGroupModel, vg_id)
+                if group is None or group.project_id != project_id:
+                    vg_id = None
+            mapping.velocity_group_id = vg_id
+        elif mapping is not None:
+            db.delete(mapping)
+    db.commit()
+
+    return RedirectResponse(
+        url=f"/projects/{project_id}/dspreset_settings",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+def _param_kind(value: Any) -> str:
+    """Map a default param value to the form widget kind used to edit it."""
+    if isinstance(value, bool):
+        return "bool"
+    if isinstance(value, int):
+        return "int"
+    if isinstance(value, float):
+        return "float"
+    if isinstance(value, str):
+        return "str"
+    return "json"
+
+
+def _effective_stage_params(stage_info: dict) -> dict:
+    """Stage defaults merged with the workflow's configured params."""
+    stage_cls = STAGE_REGISTRY.get(stage_info["stage_name"])
+    effective: dict = {}
+    if stage_cls is not None:
+        try:
+            effective = dict(stage_cls().default_params)
+        except Exception:  # noqa: BLE001 - a bad stage shouldn't break the page
+            logger.warning(
+                "Could not read default params for stage '%s'",
+                stage_info["stage_name"],
+            )
+    effective.update(stage_info.get("params") or {})
+    return effective
+
+
+def _workflow_config(workflow) -> list[dict]:
+    """Per-stage parameter specs used to render workflow configuration forms."""
+    stages = []
+    for idx, stage_info in enumerate(workflow.stages_definition):
+        params = [
+            {
+                "name": pname,
+                "kind": _param_kind(pvalue),
+                "value": pvalue,
+                "json": json.dumps(pvalue, default=str),
+            }
+            for pname, pvalue in _effective_stage_params(stage_info).items()
+        ]
+        stages.append(
+            {"index": idx, "stage_name": stage_info["stage_name"], "params": params}
+        )
+    return stages
+
+
+def _parse_param_overrides(form, workflow) -> dict[str, dict]:
+    """Coerce posted workflow param fields into stage_param_overrides.
+
+    Field names are ``param_{stage_index}_{param_name}``; values are coerced
+    to the type of the effective default (checkbox absent means False).
+    """
+    overrides: dict[str, dict] = {}
+    stages_definition = getattr(workflow, "stages_definition", None) or []
+    for idx, stage_info in enumerate(stages_definition):
+        stage_params: dict = {}
+        for pname, default in _effective_stage_params(stage_info).items():
+            field = f"param_{idx}_{pname}"
+            kind = _param_kind(default)
+            if kind == "bool":
+                stage_params[pname] = form.get(field) is not None
+                continue
+            raw = form.get(field)
+            if raw is None or raw == "":
+                continue
+            try:
+                if kind == "int":
+                    stage_params[pname] = int(raw)
+                elif kind == "float":
+                    stage_params[pname] = float(raw)
+                elif kind == "str":
+                    stage_params[pname] = str(raw)
+                else:
+                    stage_params[pname] = json.loads(raw)
+            except (TypeError, ValueError):
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"Invalid value for '{pname}' "
+                        f"(stage '{stage_info['stage_name']}')"
+                    ),
+                )
+        if stage_params:
+            overrides[str(idx)] = stage_params
+    return overrides
+
+
+@ui_router.get(
+    "/projects/{project_id}/recordings/{recording_id}/process",
+    response_class=HTMLResponse,
+)
+async def process_recording_ui(
+    project_id: int,
+    recording_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """Renders the recording processing page with available workflows."""
+    project = db.get(ProjectModel, project_id)
+    recording = db.get(RecordingModel, recording_id)
+    if not project or not recording or recording.project_id != project_id:
+        raise HTTPException(status_code=404, detail="Recording not found")
+
+    workflows = {
+        key: cls(db) if _takes_session(cls) else cls()
+        for key, cls in WORKFLOW_REGISTRY.items()
+    }
+    stages = {name: cls() for name, cls in STAGE_REGISTRY.items()}
     return templates.TemplateResponse(
         request=request,
-        name="ui/process_recording.html", 
-        context={"project_id": project_id, "recording_id": recording_id, "now": datetime.utcnow()}
+        name="ui/process_recording.html",
+        context={
+            "project": project,
+            "recording": recording,
+            "workflows": workflows,
+            "workflow_configs": {
+                key: _workflow_config(w) for key, w in workflows.items()
+            },
+            "stages": stages,
+            "now": datetime.now(UTC),
+        },
+    )
+
+
+def _takes_session(workflow_cls) -> bool:
+    """Whether a workflow class accepts a db_session constructor argument."""
+    import inspect
+
+    init = workflow_cls.__init__
+    return (
+        init is not object.__init__
+        and "db_session" in inspect.signature(init).parameters
+    )
+
+
+@ui_router.post("/projects/{project_id}/recordings/{recording_id}/process")
+async def process_recording_submit(
+    project_id: int,
+    recording_id: int,
+    request: Request,
+    workflow_name: str = Form(...),
+    instrument_name: str | None = Form(None),
+    instrument_author: str | None = Form(None),
+    db: Session = Depends(get_db),
+):
+    """Runs the selected workflow on the recording."""
+    project = db.get(ProjectModel, project_id)
+    recording = db.get(RecordingModel, recording_id)
+    if not project or not recording or recording.project_id != project_id:
+        raise HTTPException(status_code=404, detail="Recording not found")
+
+    workflow_cls = WORKFLOW_REGISTRY.get(workflow_name)
+    if workflow_cls is None:
+        raise HTTPException(
+            status_code=400, detail=f"Unknown workflow '{workflow_name}'"
+        )
+    workflow = workflow_cls(db) if _takes_session(workflow_cls) else workflow_cls()
+
+    form = await request.form()
+    param_overrides = _parse_param_overrides(form, workflow)
+
+    output_dir = f"data/samples/project_{project_id}/recording_{recording_id}"
+    context = {
+        "db_session": db,
+        "recording_id": recording_id,
+        "project_id": project_id,
+        "output_sample_dir": output_dir,
+        "file_path": recording.file_path,
+        "project_type": project.project_type,
+        "instrument_name": instrument_name,
+        "instrument_author": instrument_author,
+        "stage_param_overrides": param_overrides,
+    }
+    workflow.run(recording.file_path, "file_path", context)
+
+    return RedirectResponse(
+        url=str(
+            request.url_for(
+                "view_recording", project_id=project_id, recording_id=recording_id
+            )
+        ),
+        status_code=status.HTTP_303_SEE_OTHER,
     )

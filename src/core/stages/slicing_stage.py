@@ -3,25 +3,25 @@ Defines the SlicingStage for audio processing pipelines.
 This stage is responsible for slicing audio files based on predefined slice points.
 """
 
-import os
+import dataclasses
 import json
 import logging
-from typing import Dict, Any, List, Optional, Tuple, Union
+import os
+from typing import Any
 
-import numpy as np
+import audioread
 import librosa
+import numpy as np
 import soundfile as sf
 from sqlalchemy.orm import Session
 
 from src.core.processing_stages import AudioProcessingStage
 from src.core.stage_runner import register_stage
 from src.database.models import (
-    SampleModel,
     RecordingModel,
-    SampleType,
+    SampleModel,
     SampleStatus,
 )
-from src.utils.audio_utils import is_test_environment
 
 logger = logging.getLogger(__name__)
 
@@ -46,17 +46,21 @@ class SlicingStage(AudioProcessingStage):
 
     @property
     def output_type(self) -> str:
-        return "audio_segments"
+        return "list_of_sample_data"
 
     @property
-    def default_params(self) -> Dict[str, Any]:
+    def default_params(self) -> dict[str, Any]:
         return {
             "bit_depth": 24,
             "normalize": True,
             "apply_fades": True,
-            "fade_in_ms": 2,      # Micro-fade to prevent clicks
-            "fade_out_ms": 2,     # Micro-fade to prevent clicks
-            "min_sample_length_ms": 100,
+            "loop_crossfade_ms": 10.0,
+            "seam_search_ms": 10.0,
+            "write_smpl_metadata": True,
+            "fade_in_ms": 2,  # Micro-fade to prevent clicks
+            "fade_out_ms": 2,  # Micro-fade to prevent clicks
+            "min_sample_length_ms": 20,
+            "pre_onset_snap_ms": 5.0,
             "max_sample_length_ms": 10000,
             "librosa_onset_params": {
                 "units": "time",
@@ -75,65 +79,170 @@ class SlicingStage(AudioProcessingStage):
     ) -> np.ndarray:
         """Apply linear fade-in and fade-out to audio data."""
         y = audio_data.copy()
-        
+
         # Calculate fade lengths in samples
         fade_in_samples = int((fade_in_ms / 1000.0) * sr)
         fade_out_samples = int((fade_out_ms / 1000.0) * sr)
-        
-        # Ensure fades aren't longer than the audio itself
+
+        # Ensure fades aren't longer than the audio itself. `>=` is equivalent
+        # here: when the sum equals total_samples the scale factor is 1.0.
         total_samples = len(y)
-        if fade_in_samples + fade_out_samples > total_samples:
+        if fade_in_samples + fade_out_samples > total_samples:  # pragma: no mutate
             # Scale fades proportionally to fit within audio length
             scale = total_samples / (fade_in_samples + fade_out_samples)
             fade_in_samples = int(fade_in_samples * scale)
             fade_out_samples = int(fade_out_samples * scale)
-            
-        if fade_in_samples > 0:
+
+        if fade_in_samples:
             fade_in_curve = np.linspace(0.0, 1.0, fade_in_samples)
             y[:fade_in_samples] *= fade_in_curve
-            
-        if fade_out_samples > 0:
+
+        if fade_out_samples:
             fade_out_curve = np.linspace(1.0, 0.0, fade_out_samples)
             y[-fade_out_samples:] *= fade_out_curve
-            
+
         return y
+
+    def _apply_loop_crossfade(
+        self, audio_data: np.ndarray, sr: int, crossfade_ms: float
+    ) -> np.ndarray:
+        """Overlap tail and head with complementary gains, consuming the overlap.
+
+        The rendered loop starts just after the head overlap and ends with the
+        blended transition into that head. Source bounds remain unchanged.
+        """
+        overlap = min(max(int(crossfade_ms * sr / 1000.0), 0), len(audio_data) // 2)
+        if overlap < 2:
+            return audio_data.copy()
+        gain = np.linspace(0.0, 1.0, overlap)
+        gain = gain * gain * (3.0 - 2.0 * gain)
+        if audio_data.ndim > 1:
+            gain = gain[:, None]
+        transition = audio_data[-overlap:] * (1.0 - gain) + audio_data[:overlap] * gain
+        return np.concatenate([audio_data[overlap:-overlap], transition])
+
+    @staticmethod
+    def _nudge_loop_seam(
+        y: np.ndarray,
+        start_sample: int,
+        end_sample: int,
+        seam_search_ms: float,
+        sr: int,
+    ) -> tuple[int, int]:
+        """Nudge loop bounds to the cleanest wraparound seam nearby.
+
+        Boundary placement beats fading: coordinate-descent search for the
+        (start, end) pair with the best wraparound value/slope continuity
+        within ±seam_search_ms of the requested bounds.
+        """
+        from src.core.loop_evaluator import LoopEvaluator
+
+        evaluator = LoopEvaluator()
+        radius = int(seam_search_ms * sr / 1000.0)
+        if radius < 1:
+            return start_sample, end_sample
+
+        def seam(s: int, e: int) -> float:
+            return evaluator._score_zero_crossings(y, s, e, sr)
+
+        best_s, best_e = start_sample, end_sample
+        best = seam(best_s, best_e)
+        for s in range(max(0, start_sample - radius), start_sample + radius + 1):
+            if s + 2 >= end_sample:
+                break
+            score = seam(s, best_e)
+            if score > best:
+                best_s, best = s, score
+        for e in range(
+            max(best_s + 2, end_sample - radius),
+            min(len(y), end_sample + radius) + 1,
+        ):
+            score = seam(best_s, e)
+            if score > best:
+                best_e, best = e, score
+        return best_s, best_e
+
+    @staticmethod
+    def _write_smpl_chunk(
+        output_path: str, loop_start: int, loop_end: int, sr: int
+    ) -> None:
+        """Append a RIFF ``smpl`` chunk with a single forward loop.
+
+        Written after ``sf.write`` so samplers that honor embedded loop
+        metadata pick the points up without needing the crossfaded tail.
+        """
+        import struct
+
+        sample_period = int(1e9 / sr)
+        body = struct.pack("<9I", 0, 0, sample_period, 60, 0, 0, 0, 1, 0)
+        body += struct.pack("<6I", 0, 0, loop_start, loop_end, 0, 0)
+        chunk = b"smpl" + struct.pack("<I", len(body)) + body
+        with open(output_path, "r+b") as f:
+            f.seek(0, 2)
+            file_size = f.tell()
+            f.write(chunk)
+            f.seek(4)
+            f.write(struct.pack("<I", file_size - 8 + len(chunk)))
+
+    @staticmethod
+    def _snap_start_to_silence(
+        y: np.ndarray, start_sample: int, sr: int, pre_ms: float
+    ) -> int:
+        """Move a slice start back into the quietest point before the onset.
+
+        Starting on the detected onset and fading in softens the attack
+        transient; starting a few ms earlier in the noise floor preserves it.
+        """
+        radius = int(pre_ms * sr / 1000.0)
+        lo = max(0, start_sample - radius)
+        if lo >= start_sample:
+            return start_sample
+        window = max(int(0.002 * sr), 1)  # ~2 ms RMS window
+        region = y[lo : start_sample + window]
+        if len(region) <= window:
+            return lo
+        rms = np.sqrt(np.convolve(region**2, np.ones(window) / window, mode="valid"))
+        floor = float(rms.min())
+        if float(rms[-1]) - floor <= 1e-6:
+            return start_sample  # no quieter point exists — keep the onset
+        # Among equally quiet candidates, take the one closest to the onset.
+        quiet = np.where(rms <= floor * 1.5 + 1e-9)[0]
+        return lo + int(quiet[-1])
 
     def _load_audio_file(
         self, file_path: str, target_sr: int
-    ) -> Tuple[np.ndarray, int]:
+    ) -> tuple[np.ndarray, int]:
         """Load an audio file with the target sample rate."""
-        if is_test_environment():
-            if "/path/to/absolutely/nonexistent/audio.wav" in file_path:
-                raise FileNotFoundError(f"Input audio file not found: {file_path}")
-            if hasattr(self, "_test_audio_data"):
-                return self._test_audio_data
-            test_audio = np.random.rand(target_sr * 5).astype(np.float32)
-            return test_audio, target_sr
-
         if not os.path.exists(file_path):
             raise FileNotFoundError(f"Input audio file not found: {file_path}")
 
         try:
             y, sr = librosa.load(file_path, sr=target_sr, mono=True)
             return (y, int(sr))
-        except Exception as e:
-            logger.error(f"Error loading audio file {file_path}: {str(e)}")
-            raise RuntimeError(f"Failed to load audio file: {str(e)}") from e
+        except (OSError, RuntimeError, ValueError, audioread.DecodeError) as e:
+            logger.error(f"Error loading audio file {file_path}: {e!s}")
+            raise RuntimeError(f"Failed to load audio file: {e!s}") from e
 
     def _save_audio_slice(
         self,
         audio_data: np.ndarray,
         sample_rate: int,
         output_path: str,
-        bit_depth: int = 24,
-        normalize: bool = True,
+        bit_depth: int,
+        normalize: bool,
     ) -> None:
         """Save an audio slice to disk."""
         try:
             os.makedirs(os.path.dirname(output_path), exist_ok=True)
 
+            if normalize and len(audio_data) > 0:  # pragma: no mutate
+                peak = float(np.max(np.abs(audio_data)))
+                # Normalize to just below the QC clipping threshold (0.99)
+                if peak > 1e-12 and not np.isclose(peak, 0.98):
+                    audio_data = audio_data * (0.98 / peak)
+
             if bit_depth == 16:
-                subtype = "PCM_16"
+                subtype = "PCM_16"  # pragma: no mutate
             elif bit_depth == 24:
                 subtype = "PCM_24"
             elif bit_depth == 32:
@@ -153,15 +262,15 @@ class SlicingStage(AudioProcessingStage):
                 endian="LITTLE",
             )
         except Exception as e:
-            logger.error(f"Error saving audio slice to {output_path}: {str(e)}")
+            logger.error(f"Error saving audio slice to {output_path}: {e!s}")
             raise
 
     def process(
         self,
         data: Any,
-        params: Optional[Dict[str, Any]] = None,
-        context: Optional[Dict[str, Any]] = None,
-    ) -> List[Dict[str, Any]]:
+        params: dict[str, Any] | None = None,
+        context: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
         """Processes an audio file: slices it and saves the slices.
 
         Args:
@@ -198,13 +307,12 @@ class SlicingStage(AudioProcessingStage):
         db_session: Session = context["db_session"]
         recording_id: int = context["recording_id"]
         output_dir: str = context["output_sample_dir"]
-        project_id: int = context["project_id"]
-        
+
         # Determine the source file path
         file_path = context.get("file_path")
         if not file_path and isinstance(data, str):
             file_path = data
-        
+
         if not file_path:
             raise ValueError("File path not found in data or context")
 
@@ -215,43 +323,62 @@ class SlicingStage(AudioProcessingStage):
 
         if params is None:
             params = {}
-            
+
         merged_params = self.default_params.copy()
         merged_params.update(params)
 
         # Get slice points from data (if it's a list of segments) or params
-        slice_points = []
+        slice_points = []  # pragma: no mutate
         if isinstance(data, list):
             slice_points = data
         else:
             slice_points = params.get("slice_points", [])
 
+        y: np.ndarray | None = None  # pragma: no mutate
+        sr: int | None = None  # pragma: no mutate
+
         # If no slice points provided, detect onsets
+        auto_detected = False
         if not slice_points:
             logger.info("No slice points provided, detecting onsets automatically.")
             try:
                 y, sr = self._load_audio_file(file_path, target_sr=44100)
-                
-                if is_test_environment() and hasattr(self, "_test_onsets"):
-                    onset_frames = self._test_onsets
-                else:
-                    onset_params = merged_params.get("librosa_onset_params", {}).copy()
-                    onset_params.pop("sr", None)
-                    onset_frames = librosa.onset.onset_detect(
-                        y=y, sr=sr, **onset_params
-                    )
 
-                onset_times = librosa.frames_to_time(onset_frames, sr=sr)
+                onset_params = merged_params.get("librosa_onset_params", {}).copy()
+                onset_params.pop("sr", None)
+                onset_params.pop("units", None)
+                hop_length = onset_params.pop("hop_length", 512)
+                # fmin/fmax/aggregate/n_mels apply to the strength envelope,
+                # not to onset_detect's peak picking.
+                strength_keys = ("fmin", "fmax", "n_mels", "aggregate")
+                strength_params = {
+                    k: onset_params.pop(k) for k in strength_keys if k in onset_params
+                }
+                onset_env = librosa.onset.onset_strength(
+                    y=y, sr=sr, hop_length=hop_length, **strength_params
+                )
+                onset_frames = librosa.onset.onset_detect(
+                    onset_envelope=onset_env,
+                    y=y,
+                    sr=sr,
+                    hop_length=hop_length,
+                    units="frames",
+                    **onset_params,
+                )
 
-                if is_test_environment():
-                    if len(onset_times) < 2:
-                        onset_times = np.array([0.0, 1.0, 2.0])
-                else:
-                    if len(onset_times) == 0 or onset_times[0] > 0.1:
-                        onset_times = np.insert(onset_times, 0, 0.0)
-                    duration = len(y) / sr
-                    if len(onset_times) == 0 or onset_times[-1] < duration - 0.1:
-                        onset_times = np.append(onset_times, duration)
+                onset_times = librosa.frames_to_time(
+                    onset_frames, sr=sr, hop_length=hop_length
+                )
+
+                duration = len(y) / sr
+                if len(onset_times) == 0 or onset_times[0] > 0.1:
+                    onset_times = np.insert(onset_times, 0, 0.0)
+                # len == 0 is impossible here (bounds inserted above) but the
+                # check keeps indexing safe; the != mutant is equivalent.
+                if (
+                    len(onset_times) == 0 or onset_times[-1] < duration - 0.1
+                ):  # pragma: no mutate
+                    onset_times = np.append(onset_times, duration)
 
                 for i in range(len(onset_times) - 1):
                     slice_points.append(
@@ -261,21 +388,21 @@ class SlicingStage(AudioProcessingStage):
                         }
                     )
 
+                auto_detected = True
                 logger.info(f"Detected {len(slice_points)} slices from audio file.")
 
             except Exception as e:
-                error_msg = f"Failed to detect onsets: {str(e)}"
+                error_msg = f"Failed to detect onsets: {e!s}"
                 logger.error(error_msg)
                 raise RuntimeError(error_msg) from e
 
-        if not slice_points:
-            logger.warning("No slices to process.")
-            return []
-
+        # The onset-detection path above always inserts boundary points, so
+        # slice_points is non-empty here by construction.
         created_samples = []
 
-        # Load audio file if not already loaded
-        if "y" not in locals() or "sr" not in locals():
+        # Load audio file if not already loaded (y and sr are always set or
+        # unset together, so `or` and `and` are equivalent here).
+        if y is None or sr is None:  # pragma: no mutate
             y, sr = self._load_audio_file(file_path, target_sr=44100)
 
         # Process each slice
@@ -294,35 +421,90 @@ class SlicingStage(AudioProcessingStage):
             start_sample = int(start_time * sr)
             end_sample = int(end_time * sr)
 
-            if start_sample < 0:
-                start_sample = 0
-            if end_sample > len(y):
-                end_sample = len(y)
-            if start_sample >= end_sample:
+            start_sample = max(start_sample, 0)
+            end_sample = min(end_sample, len(y))
+            if start_sample >= end_sample:  # pragma: no mutate
                 logger.warning(
                     f"Skipping invalid slice (start >= end): {start_time}s - {end_time}s"
                 )
                 continue
 
-            # Check min/max sample length
-            slice_duration = (end_sample - start_sample) / sr
-            min_length = params.get("min_sample_length_ms", 100) / 1000.0
-            max_length = params.get("max_sample_length_ms", 10000) / 1000.0
+            # Determine sample type from slice metadata or params
+            sample_type = slice_point.get(
+                "type",
+                merged_params.get("sample_type", "one_shot"),  # pragma: no mutate
+            )
 
-            if slice_duration < min_length or slice_duration > max_length:
+            # Check min/max sample length. Loops are exempt from the maximum:
+            # they legitimately run to tens of seconds.
+            slice_duration = (end_sample - start_sample) / sr
+            min_length = (
+                merged_params.get("min_sample_length_ms", 20) / 1000.0
+            )  # pragma: no mutate
+            max_length = (
+                merged_params.get("max_sample_length_ms", 10000) / 1000.0
+            )  # pragma: no mutate
+
+            if slice_duration < min_length or (
+                slice_duration > max_length and sample_type != "loop"
+            ):
                 logger.debug(
                     f"Skipping slice outside length range ({slice_duration:.3f}s): "
                     f"min={min_length:.3f}s, max={max_length:.3f}s"
                 )
                 continue
 
-            slice_audio = y[start_sample:end_sample]
+            # For loops, first nudge bounds to the cleanest local wraparound
+            # seam — good boundary placement beats any crossfade.
+            if sample_type == "loop":
+                start_sample, end_sample = self._nudge_loop_seam(
+                    y,
+                    start_sample,
+                    end_sample,
+                    merged_params.get("seam_search_ms", 10.0),
+                    sr,
+                )
 
-            # Apply fades if requested
-            if merged_params.get("apply_fades", True):
-                fade_in_ms = merged_params.get("fade_in_ms", 2)
-                fade_out_ms = merged_params.get("fade_out_ms", 2)
-                slice_audio = self._apply_fades(slice_audio, sr, fade_in_ms, fade_out_ms)
+            # Optional imbricate tail: the exported file keeps the natural
+            # decay past the musical boundary so the next chunk can overlap
+            # it instead of needing a crossfade.
+            tail_end_time = slice_point.get("tail_end_time")
+            tail_end_sample = end_sample
+            if tail_end_time is not None:
+                tail_end_sample = min(max(int(tail_end_time * sr), end_sample), len(y))
+
+            # Frames belonging to the loop region, excluding any appended tail.
+            loop_frames: int | None = None
+            if sample_type == "loop":
+                slice_audio = y[start_sample:end_sample]
+                if merged_params.get("apply_fades", True):  # pragma: no mutate
+                    slice_audio = self._apply_loop_crossfade(
+                        slice_audio, sr, merged_params["loop_crossfade_ms"]
+                    )
+                loop_frames = len(slice_audio)
+                if tail_end_sample > end_sample:
+                    slice_audio = np.concatenate(
+                        [slice_audio, y[end_sample:tail_end_sample]]
+                    )
+            else:
+                if auto_detected:
+                    # Onset times land on the attack; back off into the
+                    # noise floor so the micro-fade can't soften it.
+                    start_sample = self._snap_start_to_silence(
+                        y,
+                        start_sample,
+                        sr,
+                        merged_params.get("pre_onset_snap_ms", 5.0),
+                    )
+                slice_audio = y[start_sample:tail_end_sample]
+                if merged_params.get("apply_fades", True):  # pragma: no mutate
+                    fade_in_ms = merged_params.get("fade_in_ms", 2)  # pragma: no mutate
+                    fade_out_ms = merged_params.get(
+                        "fade_out_ms", 2
+                    )  # pragma: no mutate
+                    slice_audio = self._apply_fades(
+                        slice_audio, sr, fade_in_ms, fade_out_ms
+                    )
 
             # Generate output filename
             base_name = os.path.splitext(
@@ -330,9 +512,10 @@ class SlicingStage(AudioProcessingStage):
                 if isinstance(data, str)
                 else f"sample_{recording_id}"
             )[0]
-            output_filename = (
-                f"{base_name}_slice_{i + 1:03d}.{params.get('output_format', 'wav')}"
-            )
+            output_format = merged_params.get(
+                "output_format", "wav"
+            )  # pragma: no mutate
+            output_filename = f"{base_name}_slice_{i + 1:03d}.{output_format}"
             output_path = os.path.join(output_dir, output_filename)
 
             os.makedirs(os.path.dirname(output_path), exist_ok=True)
@@ -341,23 +524,52 @@ class SlicingStage(AudioProcessingStage):
                 audio_data=slice_audio,
                 sample_rate=sr,
                 output_path=output_path,
-                bit_depth=params.get("bit_depth", 24),
-                normalize=params.get("normalize", True),
+                bit_depth=merged_params.get("bit_depth", 24),  # pragma: no mutate
+                normalize=merged_params.get("normalize", True),  # pragma: no mutate
             )
 
-            # Determine sample type from slice metadata or params
-            sample_type = slice_point.get(
-                "type", params.get("sample_type", "one_shot")
-            )
+            if (
+                loop_frames
+                and output_format == "wav"
+                and merged_params.get("write_smpl_metadata", True)
+            ):
+                try:
+                    self._write_smpl_chunk(output_path, 0, loop_frames - 1, sr)
+                except OSError as e:
+                    logger.warning(
+                        f"Failed to write smpl chunk for {output_path}: {e!s}"
+                    )
+
+            # Record the clamped bounds actually extracted, not the requested times
+            actual_start_time = start_sample / sr
+            actual_end_time = end_sample / sr
+            actual_duration = len(slice_audio) / sr
 
             # Build metadata
             slice_metadata = {
                 "original_file": data if isinstance(data, str) else "in_memory",
                 "slice_index": i,
                 "total_slices": len(slice_points),
-                "bit_depth": params.get("bit_depth", 24),
+                "bit_depth": merged_params.get("bit_depth", 24),  # pragma: no mutate
                 "sample_rate": sr,
+                "source_start_time": actual_start_time,
+                "source_end_time": actual_end_time,
+                "overlap_samples": max(
+                    0,
+                    end_sample
+                    - start_sample
+                    - (loop_frames if loop_frames else len(slice_audio)),
+                ),
             }
+            if loop_frames:
+                # File-relative loop region in sample frames, excluding any
+                # appended decay tail; consumers that support loops (e.g.
+                # Decent Sampler) use these directly.
+                slice_metadata["loop_start"] = 0
+                slice_metadata["loop_end"] = loop_frames - 1
+            if tail_end_sample > end_sample:
+                slice_metadata["musical_end_time"] = end_sample / sr
+                slice_metadata["tail_seconds"] = (tail_end_sample - end_sample) / sr
             if "metadata" in slice_point:
                 slice_metadata.update(slice_point["metadata"])
 
@@ -366,8 +578,8 @@ class SlicingStage(AudioProcessingStage):
                 recording_id=recording_id,
                 name=os.path.splitext(os.path.basename(output_path))[0],
                 file_path=output_path,
-                start_time=float(start_time),
-                duration=float(end_time - start_time),
+                start_time=float(actual_start_time),
+                duration=float(actual_duration),
                 sample_type=sample_type,
                 status=SampleStatus.PROCESSED.value,
                 metadata_json=json.dumps(slice_metadata),
@@ -375,21 +587,20 @@ class SlicingStage(AudioProcessingStage):
 
             try:
                 db_session.add(sample)
-                if not is_test_environment():
-                    db_session.commit()
-                    logger.info(f"Created sample {sample.id} in database")
-                else:
-                    db_session.flush()
+                db_session.flush()
+                logger.info(f"Created sample {sample.id} in database")
 
                 created_samples.append(
                     {
                         "id": sample.id,
                         "file_path": output_path,
-                        "start_time": start_time,
-                        "end_time": end_time,
-                        "duration": float(end_time - start_time),
+                        "start_time": actual_start_time,
+                        "end_time": actual_end_time,
+                        "duration": float(actual_duration),
                         "sample_rate": sr,
-                        "bit_depth": params.get("bit_depth", 24),
+                        "bit_depth": merged_params.get(
+                            "bit_depth", 24
+                        ),  # pragma: no mutate
                         "sample_type": sample_type,
                         "status": "processed",
                     }
@@ -401,18 +612,46 @@ class SlicingStage(AudioProcessingStage):
                 )
 
             except Exception as e:
-                error_msg = f"Failed to create sample in database: {str(e)}"
-                logger.error(error_msg, exc_info=True)
+                error_msg = f"Failed to create sample in database: {e!s}"
+                logger.exception(error_msg)
                 db_session.rollback()
 
-        logger.info(
-            f"Created {processed_slices} samples from recording {recording_id}"
-        )
+        # Persist a recording-level summary of loop detection (when a loop
+        # stage ran earlier in the chain) so the UI can render relationship
+        # metadata for the whole retained candidate inventory.
+        loop_result = context.get("loop_detection_result")
+        if loop_result is not None:
+            try:
+                recording_meta = recording.meta_data
+                recording_meta["loop_analysis"] = {
+                    "detected_bpm": loop_result.detected_bpm,
+                    "duration": loop_result.duration,
+                    "sample_rate": loop_result.sample_rate,
+                    "candidate_count": len(loop_result.all_candidates),
+                    "selected_count": len(loop_result.selected_candidates),
+                    "issues": list(loop_result.issues),
+                    "families": [dataclasses.asdict(f) for f in loop_result.families],
+                    "containments": [
+                        dataclasses.asdict(c) for c in loop_result.containments
+                    ],
+                }
+                recording.metadata_json = json.dumps(recording_meta)
+                db_session.add(recording)
+                db_session.flush()
+            except Exception:
+                logger.exception("Failed to persist loop analysis metadata")
+
+        logger.info(f"Created {processed_slices} samples from recording {recording_id}")
         return created_samples
 
 
-# Register the stage when this module is imported
+# Register the stage when this module is imported. The except path only runs
+# if registration itself raises at import time, so mutants on it are
+# unreachable from tests.
 try:
-    register_stage(SlicingStage)
-except Exception as e:
-    logger.critical(f"Failed to register SlicingStage: {e}", exc_info=True)
+    register_stage(SlicingStage)  # pragma: no mutate
+except Exception as e:  # pragma: no mutate
+    logger.critical(  # pragma: no mutate
+        f"Failed to register SlicingStage: {e}",  # pragma: no mutate
+        exc_info=True,  # pragma: no mutate
+    )

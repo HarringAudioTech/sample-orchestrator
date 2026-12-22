@@ -1,9 +1,8 @@
-import os
-import sys
 from pathlib import Path
-import numpy as np
+
 import librosa
-import json
+import numpy as np
+
 
 def analyze_file(file_path):
     y, sr = librosa.load(file_path, sr=None)
@@ -87,7 +86,7 @@ def main():
         for item in sorted(items, key=lambda x: x["features"]["centroid"]):
             print(f"  {item['name']:30} Centroid: {item['features']['centroid']:8.2f} Flatness: {item['features']['flatness']:8.6f}")
         
-        print(f"  ---")
+        print("  ---")
         print(f"  Centroid: min={summary[cat]['centroid']['min']:.2f}, max={summary[cat]['centroid']['max']:.2f}, mean={summary[cat]['centroid']['mean']:.2f}")
         print(f"  Flatness: min={summary[cat]['flatness']['min']:.6f}, max={summary[cat]['flatness']['max']:.6f}, mean={summary[cat]['flatness']['mean']:.6f}")
         print(f"  Duration: min={summary[cat]['duration']['min']:.3f}, max={summary[cat]['duration']['max']:.3f}, mean={summary[cat]['duration']['mean']:.3f}")

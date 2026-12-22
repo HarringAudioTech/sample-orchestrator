@@ -5,11 +5,12 @@ This stage allows hosting VST3 plugins using the pedalboard library.
 
 import logging
 import os
+from typing import Any
+
 import numpy as np
-from typing import Any, Dict, Optional
 from pedalboard import Pedalboard, VST3Plugin
 
-from src.core.processing_stages import AudioProcessingStage, DATA_TYPE_AUDIO_BUFFER_MONO
+from src.core.processing_stages import DATA_TYPE_AUDIO_BUFFER_MONO, AudioProcessingStage
 from src.core.stage_runner import register_stage
 
 # Logger for this stage
@@ -42,7 +43,7 @@ class VST3PluginStage(AudioProcessingStage):
         return DATA_TYPE_AUDIO_BUFFER_MONO
 
     @property
-    def default_params(self) -> Dict[str, Any]:
+    def default_params(self) -> dict[str, Any]:
         return {
             "plugin_path": "",
             "plugin_settings": {},
@@ -51,8 +52,8 @@ class VST3PluginStage(AudioProcessingStage):
     def process(
         self,
         data: np.ndarray,
-        params: Dict[str, Any],
-        context: Optional[Dict[str, Any]] = None,
+        params: dict[str, Any],
+        context: dict[str, Any] | None = None,
     ) -> np.ndarray:
         """Processes audio through a VST3 plugin.
 
@@ -102,13 +103,13 @@ class VST3PluginStage(AudioProcessingStage):
             logger.info(f"[{self.name}] Successfully processed audio through {plugin.plugin_name}")
             return processed
 
-        except Exception as e:
-            logger.error(f"[{self.name}] Error during VST3 processing: {e}", exc_info=True)
+        except Exception:
+            logger.exception(f"[{self.name}] Error during VST3 processing")
             raise
 
 
 # Register the stage
 try:
-    register_stage(VST3PluginStage)
+    register_stage(VST3PluginStage)  # pragma: no mutate - import-time registration
 except Exception as e:
-    logger.critical(f"Failed to register VST3PluginStage: {e}", exc_info=True)
+    logger.critical(f"Failed to register VST3PluginStage: {e}", exc_info=True)  # pragma: no mutate - only reachable if import-time registration throws

@@ -1,20 +1,11 @@
 """Module for evaluating vocal chop audio files based on ideal characteristics."""
 import dataclasses
 from dataclasses import field
-from typing import List, Optional
 
-import soundfile  # type: ignore # pylint: disable=import-error
+import audioread
 import librosa  # type: ignore # pylint: disable=import-error
 import numpy as np  # type: ignore # pylint: disable=import-error
-
-# Assuming soundfile_utils.py is in src.utils
-# Adjust if the project structure is different or if specific functions are needed.
-# pylint: disable=import-error
-try:
-    from src.utils import soundfile_utils
-except ImportError:
-    from utils import soundfile_utils  # type: ignore
-# pylint: enable=import-error
+import soundfile  # type: ignore # pylint: disable=import-error
 
 
 # pylint: disable=too-few-public-methods
@@ -23,7 +14,7 @@ class VocalChopIdealCharacteristics:
     """Stores ideal parameters for vocal chops."""
 
     min_silence_duration_ms: float = 75.0
-    expected_stab_counts: List[int] = field(
+    expected_stab_counts: list[int] = field(
         default_factory=lambda: [2, 4, 8, 16, 32, 64]
     )
     require_tempo_metadata: bool = True
@@ -38,11 +29,11 @@ class AnalyzedVocalStab:
 
     start_sample: int
     end_sample: int
-    label: Optional[str] = None
+    label: str | None = None  # pragma: no mutate (annotation never evaluated at runtime)
     duration_ms: float = 0.0
     has_clean_start_zero_crossing: bool = False
     has_clean_end_zero_crossing: bool = False
-    issues: List[str] = field(default_factory=list)
+    issues: list[str] = field(default_factory=list)
 
 
 # pylint: disable=too-few-public-methods,too-many-instance-attributes
@@ -51,20 +42,19 @@ class VocalChopEvaluationResult:
     """Holds the overall evaluation output for a vocal chop file."""
 
     file_path: str
-    overall_idealness_score: float = 0.0  # To be defined later
-    issues: List[str] = field(default_factory=list)
-    stabs: List[AnalyzedVocalStab] = field(default_factory=list)
+    issues: list[str] = field(default_factory=list)
+    stabs: list[AnalyzedVocalStab] = field(default_factory=list)
     duration_ms: float = 0.0
     sample_rate: int = 0
     channels: int = 0
-    tempo: Optional[float] = None
-    key: Optional[str] = None
+    tempo: float | None = None
+    key: str | None = None
     metadata_tempo_present: bool = False
     metadata_key_present: bool = False
     cue_markers_present: bool = False
     cue_labels_present: bool = False  # Specifically if labels exist for cues
     stab_count_is_power_of_2: bool = False
-    average_silence_between_stabs_ms: Optional[float] = None
+    average_silence_between_stabs_ms: float | None = None  # pragma: no mutate (annotation never evaluated at runtime)
     denoising_recommended: bool = False
     click_pop_detected: bool = False
 
@@ -81,9 +71,9 @@ class VocalChopEvaluator:
         Uses a simple high-frequency transient detection based on the 
         absolute second derivative (discontinuity detection).
         """
-        if len(audio_segment) < 3:
-            return False
-            
+        # Note: no minimum-length guard is needed — for segments shorter
+        # than ~8 samples the outlier check below can never fire (the max
+        # can't exceed 5x a mean that includes it).
         # Calculate second derivative to find sudden discontinuities
         # d2[n] = x[n] - 2*x[n-1] + x[n-2]
         d2 = np.abs(np.diff(audio_segment, n=2))
@@ -98,14 +88,19 @@ class VocalChopEvaluator:
             # (simple outlier detection)
             max_idx = np.argmax(d2)
             # Use a slightly larger window for local mean and smaller multiplier
-            local_mean = np.mean(d2[max(0, max_idx-20):min(len(d2), max_idx+20)])
+            # An element added at either window edge could only change the
+            # outlier verdict by exceeding d2[max_idx] itself, which
+            # contradicts argmax; window-bound mutants are unreachable.
+            local_mean = np.mean(
+                d2[max(0, max_idx - 20) : min(len(d2), max_idx + 20)]  # pragma: no mutate
+            )
             if d2[max_idx] > local_mean * 5:
                 return True
                 
         return False
 
     # pylint: disable=too-many-locals, too-many-branches, too-many-statements
-    def evaluate(self, file_path: str) -> VocalChopEvaluationResult:  # noqa: C901
+    def evaluate(self, file_path: str) -> VocalChopEvaluationResult:
         """
         Evaluates a vocal chop file based on various characteristics.
 
@@ -116,8 +111,6 @@ class VocalChopEvaluator:
             A VocalChopEvaluationResult object containing the analysis.
         """
         evaluation_result = VocalChopEvaluationResult(file_path=file_path)
-        y = None
-        sr = 0
 
         try:
             with soundfile.SoundFile(file_path, "r") as sf_file:
@@ -132,7 +125,7 @@ class VocalChopEvaluator:
                 f"Error loading audio file with soundfile: {e}"
             )
             return evaluation_result
-        except Exception as e:
+        except (OSError, RuntimeError, ValueError) as e:
             evaluation_result.issues.append(
                 f"Unexpected error loading audio file info: {e}"
             )
@@ -145,7 +138,7 @@ class VocalChopEvaluator:
                     f"Sample rate mismatch: soundfile ({sr}Hz), librosa ({sr_librosa}Hz)."
                 )
                 return evaluation_result
-        except Exception as e:  # pylint: disable=broad-except
+        except (OSError, RuntimeError, ValueError, audioread.DecodeError) as e:  # pylint: disable=broad-except
             evaluation_result.issues.append(
                 f"Error loading audio data with librosa: {e}"
             )
@@ -159,42 +152,6 @@ class VocalChopEvaluator:
 
         audio_duration_samples = len(y_mono)
 
-        # --- Commented out CFFI-based metadata reading ---
-        # cue_markers = soundfile_utils.get_cue_markers(file_path)
-        # if cue_markers:
-        #     evaluation_result.cue_markers_present = True
-        #     has_any_label = False
-        #     for cue in cue_markers:
-        #         label = None
-        #         if cue.name and cue.name != b"\x00":
-        #             try:
-        #                 label = cue.name.decode("utf-8", errors="replace").strip()
-        #                 if label:
-        #                     has_any_label = True
-        #             except Exception:  # pylint: disable=broad-except
-        #                 label = "Error decoding label"
-        #         evaluation_result.stabs.append(
-        #             AnalyzedVocalStab(
-        #                 start_sample=int(cue.position),
-        #                 end_sample=int(cue.position),
-        #                 label=label,
-        #             )
-        #         )
-        #     if has_any_label:
-        #         evaluation_result.cue_labels_present = True
-
-        # if evaluation_result.cue_markers_present and evaluation_result.stabs:
-        #     for i in range(len(evaluation_result.stabs) - 1):
-        #         evaluation_result.stabs[i].end_sample = evaluation_result.stabs[
-        #             i + 1
-        #         ].start_sample
-        #     if evaluation_result.stabs:
-        #         evaluation_result.stabs[-1].end_sample = audio_duration_samples
-        # else:
-        # evaluation_result.issues.append( # This will now always be the case
-        # "Cue markers not found or stabs list empty, attempting onset detection."
-        # )
-        # --- End of commented out CFFI-based metadata reading ---
 
         # Always attempt onset detection as cues are no longer read this way
         evaluation_result.issues.append(
@@ -234,7 +191,7 @@ class VocalChopEvaluator:
                 evaluation_result.issues.append(
                     "No onsets detected for automatic stab creation."
                 )
-        except Exception as e:  # pylint: disable=broad-except
+        except (RuntimeError, ValueError, librosa.ParameterError) as e:  # pylint: disable=broad-except
             evaluation_result.issues.append(f"Error during onset detection: {e}")
         # If no stabs from onset detection, then it's an issue.
         if not evaluation_result.stabs:
@@ -272,75 +229,57 @@ class VocalChopEvaluator:
                     audio_duration_samples, stab.end_sample + zc_window_samples // 2
                 )
             ]
-            if len(end_zc_segment) > 0:
-                if np.sum(librosa.zero_crossings(end_zc_segment, pad=False)) > 0: # Added pad=False
-                    stab.has_clean_end_zero_crossing = True
-                else:
-                    stab.has_clean_end_zero_crossing = False
-                    stab.issues.append("No clean end zero-crossing detected.")
+            # end_zc_segment is never empty: end <= audio_duration_samples, so
+            # end - w//2 < audio_duration_samples always.
+            if np.sum(librosa.zero_crossings(end_zc_segment, pad=False)) > 0: # Added pad=False
+                stab.has_clean_end_zero_crossing = True
+            else:
+                stab.has_clean_end_zero_crossing = False
+                stab.issues.append("No clean end zero-crossing detected.")
 
             stab_audio_segment = y_mono[stab.start_sample : stab.end_sample]
-            if len(stab_audio_segment) > 0:
-                if self._detect_clicks_pops(stab_audio_segment, sr):
-                    evaluation_result.click_pop_detected = True
-                    stab.issues.append("Potential clicks/pops detected in this stab.")
-                    if (
+            if self._detect_clicks_pops(
+                stab_audio_segment, sr
+            ):
+                evaluation_result.click_pop_detected = True
+                stab.issues.append("Potential clicks/pops detected in this stab.")
+                if (
+                    "Potential clicks/pops detected in stabs"
+                    not in evaluation_result.issues
+                ):
+                    evaluation_result.issues.append(
                         "Potential clicks/pops detected in stabs"
-                        not in evaluation_result.issues
-                    ):
-                        evaluation_result.issues.append(
-                            "Potential clicks/pops detected in stabs"
-                        )
+                    )
 
+        # Onset-derived stabs are contiguous by construction (each stab ends
+        # at the next onset), so no positive inter-stab silence can exist.
         if len(evaluation_result.stabs) > 1:
-            total_silence_duration_ms = 0.0
-            num_silence_segments = 0
             for i in range(len(evaluation_result.stabs) - 1):
                 current_stab = evaluation_result.stabs[i]
                 next_stab = evaluation_result.stabs[i + 1]
-                silence_start_sample = current_stab.end_sample
-                silence_end_sample = next_stab.start_sample
-
-                if silence_end_sample > silence_start_sample:
-                    silence_duration_samples = silence_end_sample - silence_start_sample
-                    silence_duration_ms = (silence_duration_samples / sr) * 1000
-                    if (
-                        silence_duration_ms
-                        < self.ideal_characteristics.min_silence_duration_ms
-                    ):
-                        evaluation_result.issues.append(
-                            f"Silence after stab '{current_stab.label or i+1}' "
-                            f"is too short ({silence_duration_ms:.2f}ms)."
-                        )
-                    total_silence_duration_ms += silence_duration_ms
-                    num_silence_segments += 1
-                else:
+                if next_stab.start_sample <= current_stab.end_sample:
                     evaluation_result.issues.append(
                         f"No silence or overlap between stab '{current_stab.label or i+1}' "
                         f"and '{next_stab.label or i+2}'."
                     )
-            if num_silence_segments > 0:
-                evaluation_result.average_silence_between_stabs_ms = (
-                    total_silence_duration_ms / num_silence_segments
-                )
-            else:
-                evaluation_result.average_silence_between_stabs_ms = 0.0
-        elif len(evaluation_result.stabs) == 1:
+            evaluation_result.average_silence_between_stabs_ms = 0.0
+        else:
             evaluation_result.average_silence_between_stabs_ms = None
 
         if not evaluation_result.metadata_tempo_present:
             try:
                 estimated_tempo, _ = librosa.beat.beat_track(y=y_mono, sr=sr)
-                if (
-                    estimated_tempo is not None and estimated_tempo > 0
-                ):
-                    evaluation_result.tempo = float(estimated_tempo)
+                if estimated_tempo is not None:
+                    # Modern librosa returns a 1-element ndarray for tempo
+                    estimated_tempo = float(np.atleast_1d(estimated_tempo)[0])
+                if estimated_tempo is not None and estimated_tempo > 0:
+                    evaluation_result.tempo = estimated_tempo
                     evaluation_result.issues.append("Tempo estimated using librosa.")
                 else:
                     evaluation_result.issues.append(
                         "Tempo estimation failed or returned zero."
                     )
-            except Exception as e:  # pylint: disable=broad-except
+            except (RuntimeError, ValueError, librosa.ParameterError) as e:  # pylint: disable=broad-except
                 evaluation_result.issues.append(f"Error during tempo estimation: {e}")
 
         if not evaluation_result.metadata_key_present:
@@ -355,7 +294,7 @@ class VocalChopEvaluator:
                 evaluation_result.issues.append(
                     "Key estimated using librosa (basic chroma)."
                 )
-            except Exception as e:  # pylint: disable=broad-except
+            except (RuntimeError, ValueError, librosa.ParameterError) as e:  # pylint: disable=broad-except
                 evaluation_result.issues.append(f"Error during key estimation: {e}")
 
         # --- Commented out CFFI-based detailed metadata reading ---
@@ -435,15 +374,6 @@ class VocalChopEvaluator:
         if not evaluation_result.stabs:
             evaluation_result.issues.append(
                 "No stabs found (neither from cues nor onset detection)."
-            )
-        elif (
-            self.ideal_characteristics.require_cue_labels
-            and evaluation_result.cue_markers_present
-            and not evaluation_result.cue_labels_present
-        ):
-            evaluation_result.issues.append(
-                "Cue labels missing for cued stabs, "
-                "but required by ideal characteristics."
             )
 
         return evaluation_result

@@ -1,142 +1,105 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="light">
+<html lang="en" data-theme="studio">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="color-scheme" content="light">
     <title>{% block title %}Sample Orchestrator{% endblock %}</title>
-    
+
     <!-- Tailwind CSS + DaisyUI Output -->
     <link rel="stylesheet" href="{{ url_for('static', path='css/output.css') }}">
-    
+
     <!-- Bootstrap Icons (still useful for UI iconography) -->
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.1/font/bootstrap-icons.css">
-    
+
     {% block extra_css %}{% endblock %}
 </head>
 <body class="min-h-screen flex flex-col bg-base-200">
-    <header>
-        <div class="navbar bg-base-100 shadow-lg px-4 md:px-8">
-            <div class="flex-1">
-                <a class="btn btn-ghost normal-case text-xl font-bold gap-2" href="{{ url_for('index') }}">
-                    <i class="bi bi-music-note-beamed text-primary"></i>
-                    <span class="hidden sm:inline">Sample Orchestrator</span>
-                </a>
-            </div>
-            <div class="flex-none gap-2">
-                <ul class="menu menu-horizontal px-1 hidden md:flex">
-                    <li><a href="{{ url_for('index') }}" class="{% if request.endpoint == 'index' %}active{% endif %}">Home</a></li>
-                    {% if project and project.id %}
-                    <li><a href="{{ url_for('dashboard', project_id=project.id) }}" class="{% if request.endpoint == 'dashboard' %}active{% endif %}">Dashboard</a></li>
-                    {% endif %}
-                    <li><a href="{{ url_for('create_project_form') }}" class="{% if request.endpoint == 'create_project_form' %}active{% endif %}">New Project</a></li>
-                </ul>
-                
-                <!-- Theme Controller -->
-                <div class="dropdown dropdown-end">
-                    <div tabindex="0" role="button" class="btn btn-ghost btn-circle">
-                        <i class="bi bi-palette text-lg"></i>
-                    </div>
-                    <ul tabindex="0" class="dropdown-menu dropdown-content z-[1] p-2 shadow-2xl bg-base-300 rounded-box w-52 max-h-96 overflow-y-auto mt-4">
-                        <li><input type="radio" name="theme-dropdown" class="theme-controller btn btn-sm btn-block btn-ghost justify-start" aria-label="Default" value="default"/></li>
-                        <li><input type="radio" name="theme-dropdown" class="theme-controller btn btn-sm btn-block btn-ghost justify-start" aria-label="Light" value="light"/></li>
-                        <li><input type="radio" name="theme-dropdown" class="theme-controller btn btn-sm btn-block btn-ghost justify-start" aria-label="Dark" value="dark"/></li>
-                        <li><input type="radio" name="theme-dropdown" class="theme-controller btn btn-sm btn-block btn-ghost justify-start" aria-label="Cyberpunk" value="cyberpunk"/></li>
-                        <li><input type="radio" name="theme-dropdown" class="theme-controller btn btn-sm btn-block btn-ghost justify-start" aria-label="Synthwave" value="synthwave"/></li>
-                        <li><input type="radio" name="theme-dropdown" class="theme-controller btn btn-sm btn-block btn-ghost justify-start" aria-label="Retro" value="retro"/></li>
-                        <li><input type="radio" name="theme-dropdown" class="theme-controller btn btn-sm btn-block btn-ghost justify-start" aria-label="Business" value="business"/></li>
-                        <li><input type="radio" name="theme-dropdown" class="theme-controller btn btn-sm btn-block btn-ghost justify-start" aria-label="Night" value="night"/></li>
-                        <li><input type="radio" name="theme-dropdown" class="theme-controller btn btn-sm btn-block btn-ghost justify-start" aria-label="Coffee" value="coffee"/></li>
-                        <li><input type="radio" name="theme-dropdown" class="theme-controller btn btn-sm btn-block btn-ghost justify-start" aria-label="Winter" value="winter"/></li>
-                    </ul>
-                </div>
-
-                <!-- Mobile Menu -->
-                <div class="dropdown dropdown-end md:hidden">
-                    <div tabindex="0" role="button" class="btn btn-ghost btn-circle">
-                        <i class="bi bi-list text-xl"></i>
-                    </div>
-                    <ul tabindex="0" class="menu menu-sm dropdown-content mt-3 z-[1] p-2 shadow bg-base-100 rounded-box w-52">
-                        <li><a href="{{ url_for('index') }}">Home</a></li>
-                        {% if project and project.id %}
-                        <li><a href="{{ url_for('dashboard', project_id=project.id) }}">Dashboard</a></li>
-                        {% endif %}
-                        <li><a href="{{ url_for('create_project_form') }}">New Project</a></li>
-                    </ul>
-                </div>
-            </div>
+    {% set current_path = request.url.path %}
+    {% set current_project_id = request.path_params.get('project_id') %}
+    {% set current_project = project if project is defined else (recording.project if recording is defined else (sample.recording.project if sample is defined else none)) %}
+    {% macro nav_link(label, href, active=false) %}
+    <a href="{{ href }}" class="nav-link{% if active %} active{% endif %}"{% if active %} aria-current="page"{% endif %}>{{ label }}</a>
+    {% endmacro %}
+    <a href="#main-content" class="skip-link">Skip to content</a>
+    <header class="app-header">
+        <div class="app-navbar">
+            <a class="app-brand" href="{{ url_for('index') }}" aria-label="Sample Orchestrator home">
+                <i class="bi bi-soundwave text-primary" aria-hidden="true"></i>
+                <span><span class="hidden sm:inline">Sample </span>Orchestrator</span>
+            </a>
+            <nav aria-label="Primary" class="primary-nav">
+                {{ nav_link('Projects', url_for('index'), current_path == '/' or current_project_id) }}
+                {{ nav_link('MIDI configs', url_for('edit_gen_config'), current_path == '/configs/generation') }}
+                {{ nav_link('Audio configs', url_for('edit_render_config'), current_path == '/configs/rendering') }}
+            </nav>
+            <!-- Theme Controller -->
+            <a href="{{ url_for('create_project_form') }}" class="btn btn-primary btn-sm"{% if current_path == '/projects/new' %} aria-current="page"{% endif %}>
+                <i class="bi bi-plus-lg" aria-hidden="true"></i> New project
+            </a>
+            <!-- Mobile Menu -->
         </div>
+        {% if current_project_id %}
+        <div class="project-bar">
+            <div class="project-context">
+                <a href="{{ url_for('index') }}">Projects</a>
+                <span aria-hidden="true">/</span>
+                <span class="truncate">{{ current_project.name if current_project else project_name|default('Project ' ~ current_project_id) }}</span>
+            </div>
+            <nav aria-label="Project" class="project-nav">
+                {% set dashboard_url = url_for('dashboard', project_id=current_project_id) %}
+                {% set import_url = url_for('import_project_audio_ui', project_id=current_project_id) %}
+                {% set loops_url = url_for('loop_generation_ui', project_id=current_project_id) %}
+                {{ nav_link('Overview', dashboard_url, current_path == dashboard_url.path) }}
+                {{ nav_link('Import audio', import_url, current_path == import_url.path) }}
+                {{ nav_link('Loop generation', loops_url, current_path == loops_url.path) }}
+                {% if current_project and current_project.project_type == 'virtual_instrument' %}
+                {% set preset_url = url_for('dspreset_settings_form', project_id=current_project_id) %}
+                {{ nav_link('DSPreset Settings', preset_url, current_path == preset_url.path) }}
+                {% elif current_project and current_project.project_type == 'construction_kit' %}
+                {% set manifest_url = url_for('manifest_builder', project_id=current_project_id) %}
+                {% set status_url = url_for('manifest_status', project_id=current_project_id) %}
+                {{ nav_link('Manifest', manifest_url, current_path == manifest_url.path) }}
+                {{ nav_link('Fulfillment', status_url, current_path == status_url.path) }}
+                {% endif %}
+            </nav>
+        </div>
+        {% endif %}
     </header>
 
-    <main class="flex-grow container mx-auto px-4 py-8 max-w-7xl">
+    <main id="main-content" tabindex="-1" class="app-main flex-grow">
         <!-- Flash Messages -->
-        <div class="mb-6 space-y-2">
-            {% if get_flashed_messages is defined %}
-                {% with messages = get_flashed_messages(with_categories=true) %}
-                    {% if messages %}
-                        {% for category, message in messages %}
-                            <div class="alert shadow-lg {% if category == 'success' %}alert-success{% elif category == 'error' or category == 'danger' %}alert-error{% elif category == 'warning' %}alert-warning{% else %}alert-info{% endif %}">
-                                <i class="bi {% if category == 'success' %}bi-check-circle{% elif category == 'error' or category == 'danger' %}bi-exclamation-octagon{% elif category == 'warning' %}bi-exclamation-triangle{% else %}bi-info-circle{% endif %}"></i>
-                                <span>{{ message }}</span>
-                                <button class="btn btn-ghost btn-xs btn-circle" onclick="this.parentElement.remove()">
-                                    <i class="bi bi-x"></i>
-                                </button>
-                            </div>
-                        {% endfor %}
-                    {% endif %}
-                {% endwith %}
-            {% endif %}
-        </div>
-
+        {% if get_flashed_messages is defined %}
+            {% with messages = get_flashed_messages(with_categories=true) %}
+                {% for category, message in messages %}
+                <div role="status" class="alert mb-4 {% if category == 'success' %}alert-success{% elif category == 'error' or category == 'danger' %}alert-error{% elif category == 'warning' %}alert-warning{% else %}alert-info{% endif %}">
+                    <span>{{ message }}</span>
+                    <button type="button" aria-label="Dismiss notification" class="btn btn-ghost btn-sm" onclick="this.parentElement.remove()">Dismiss</button>
+                </div>
+                {% endfor %}
+            {% endwith %}
+        {% endif %}
         {% block content %}{% endblock %}
     </main>
 
-    <footer class="footer p-10 bg-base-100 text-base-content border-t border-base-300">
-        <aside>
-            <i class="bi bi-music-note-beamed text-4xl text-primary"></i>
-            <p class="font-bold text-lg">Sample Orchestrator</p> 
-            <p>Advanced audio sample management and processing.<br/>&copy; {{ now.year }} All rights reserved.</p>
-        </aside> 
-        <nav>
-            <h6 class="footer-title">Navigation</h6> 
-            <a href="{{ url_for('index') }}" class="link link-hover">Home</a>
-            <a href="{{ url_for('create_project_form') }}" class="link link-hover">New Project</a>
-            {% if project and project.id %}
-            <a href="{{ url_for('dashboard', project_id=project.id) }}" class="link link-hover">Dashboard</a>
-            {% endif %}
-        </nav> 
-        <nav>
-            <h6 class="footer-title">Resources</h6> 
-            <a class="link link-hover">Documentation</a>
-            <a class="link link-hover">API Reference</a>
-            <a class="link link-hover">GitHub</a>
-        </nav>
+    <footer class="app-footer">
+        <p>Sample Orchestrator <span aria-hidden="true">&middot;</span> Audio workspace</p>
+        <a href="{{ url_for('styleguide') }}" class="link link-hover">Design system</a>
+        <span>&copy; {{ now.year }}</span>
     </footer>
 
     <!-- Theme Switcher Persistence Script -->
     <script>
         document.addEventListener('DOMContentLoaded', () => {
-            const html = document.documentElement;
-            const themeRadios = document.querySelectorAll('.theme-controller');
-            const savedTheme = localStorage.getItem('theme') || 'light';
-            
             // Set initial theme
-            html.setAttribute('data-theme', savedTheme);
-            
+            document.documentElement.setAttribute('data-theme', 'studio');
+
             // Update radio buttons state
-            themeRadios.forEach(radio => {
-                if (radio.value === savedTheme) {
-                    radio.checked = true;
-                }
-                
-                radio.addEventListener('change', (e) => {
-                    const theme = e.target.value;
-                    html.setAttribute('data-theme', theme);
-                    localStorage.setItem('theme', theme);
-                });
+            document.querySelectorAll('input[name="theme-dropdown"]').forEach(radio => {
+                radio.checked = radio.value === 'studio';
             });
         });
     </script>
-    
     {% block scripts %}{% endblock %}
 </body>
 </html>

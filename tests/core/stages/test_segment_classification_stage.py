@@ -1,6 +1,8 @@
 import pytest
+
 from src.core.stages.segment_classification_stage import SegmentClassificationStage
 from src.database.models import ProjectType
+
 
 @pytest.fixture
 def classification_stage():

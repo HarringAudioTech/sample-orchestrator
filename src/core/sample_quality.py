@@ -9,7 +9,7 @@ dynamic range, and a composite quality score.
 import dataclasses
 import logging
 from dataclasses import field
-from typing import List, Optional, Dict, Any
+from typing import Any
 
 import numpy as np
 
@@ -48,9 +48,9 @@ class SampleQualityReport:
     quality_score: float = 0.0
 
     # Issues found
-    issues: List[str] = field(default_factory=list)
+    issues: list[str] = field(default_factory=list)
 
-    def to_dict(self) -> Dict[str, Any]:
+    def to_dict(self) -> dict[str, Any]:
         """Convert to a JSON-serializable dictionary."""
         return {
             "clipping_detected": self.clipping_detected,
@@ -106,7 +106,10 @@ class SampleQualityAnalyzer:
         """Analyze an audio buffer and return a quality report.
 
         Args:
-            audio_data: Audio samples as a 1D numpy array (mono, float).
+            audio_data: Audio samples as a numpy array (float). A 2D
+                (channels, samples) input is treated as multichannel: peak and
+                clipping are measured across every channel so a clip confined
+                to one channel cannot be masked by a mono mixdown.
             sample_rate: Sample rate in Hz.
 
         Returns:
@@ -114,13 +117,17 @@ class SampleQualityAnalyzer:
         """
         report = SampleQualityReport()
 
-        if len(audio_data) == 0:
+        if audio_data.size == 0:
             report.is_silent = True
             report.issues.append("Audio buffer is empty")
             report.quality_score = 0.0
             return report
 
-        abs_audio = np.abs(audio_data)
+        if audio_data.ndim > 1:
+            abs_audio = np.abs(audio_data)
+            audio_data = np.mean(audio_data, axis=0)
+        else:
+            abs_audio = np.abs(audio_data)
 
         # --- Peak level ---
         peak = float(np.max(abs_audio))
@@ -146,7 +153,7 @@ class SampleQualityAnalyzer:
         # --- Clipping detection ---
         clipped_mask = abs_audio >= self.clipping_threshold
         report.clipped_sample_count = int(np.sum(clipped_mask))
-        report.clipped_sample_ratio = report.clipped_sample_count / len(audio_data)
+        report.clipped_sample_ratio = report.clipped_sample_count / abs_audio.size
         if report.clipped_sample_count > 0:
             report.clipping_detected = True
             report.issues.append(
@@ -186,38 +193,35 @@ class SampleQualityAnalyzer:
         if len(audio_data) >= 1024:
             frame_size = min(1024, len(audio_data) // 4)
             n_frames = len(audio_data) // frame_size
-            if n_frames > 1:
-                frames = audio_data[: n_frames * frame_size].reshape(n_frames, frame_size)
-                frame_rms = np.sqrt(np.mean(frames ** 2, axis=1))
-                sorted_rms = np.sort(frame_rms)
+            # n_frames is always >= 4 here (frame_size <= len // 4).
+            frames = audio_data[: n_frames * frame_size].reshape(n_frames, frame_size)
+            frame_rms = np.sqrt(np.mean(frames ** 2, axis=1))
+            sorted_rms = np.sort(frame_rms)
 
-                noise_rms = float(np.mean(sorted_rms[: max(1, n_frames // 10)]))
-                signal_rms = float(np.mean(sorted_rms[n_frames // 2 :]))
+            noise_rms = float(np.mean(sorted_rms[: max(1, n_frames // 10)]))
+            signal_rms = float(np.mean(sorted_rms[n_frames // 2 :]))
 
-                if noise_rms > 0 and signal_rms > noise_rms:
-                    report.estimated_snr_db = float(
-                        20.0 * np.log10(signal_rms / noise_rms)
-                    )
-                elif noise_rms == 0 and signal_rms > 0:
-                    report.estimated_snr_db = 96.0  # effectively clean
-                else:
-                    report.estimated_snr_db = 0.0
+            # signal_rms >= noise_rms always (sorted), so equality yields 0 dB.
+            if noise_rms > 0:
+                report.estimated_snr_db = float(
+                    20.0 * np.log10(signal_rms / noise_rms)
+                )
+            elif signal_rms > 0:
+                report.estimated_snr_db = 96.0  # effectively clean
+            else:
+                report.estimated_snr_db = 0.0
 
-                if (
-                    report.estimated_snr_db < self.min_snr_db
-                    and not report.is_silent
-                ):
-                    report.issues.append(
-                        f"Low SNR: {report.estimated_snr_db:.1f} dB "
-                        f"(minimum: {self.min_snr_db:.1f} dB)"
-                    )
+            if report.estimated_snr_db < self.min_snr_db and not report.is_silent:
+                report.issues.append(
+                    f"Low SNR: {report.estimated_snr_db:.1f} dB "
+                    f"(minimum: {self.min_snr_db:.1f} dB)"
+                )
 
         # --- Zero-crossing rate ---
-        if len(audio_data) > 1:
-            zero_crossings = np.sum(
-                np.abs(np.diff(np.sign(audio_data))) > 0
-            )
-            report.zero_crossing_rate = float(zero_crossings / len(audio_data))
+        # len >= 1 always (empty buffers return early); a 1-sample diff is
+        # empty and yields rate 0.0.
+        zero_crossings = np.count_nonzero(np.diff(np.sign(audio_data)))
+        report.zero_crossing_rate = float(zero_crossings / len(audio_data))
 
         # --- Composite quality score ---
         report.quality_score = self._compute_quality_score(report)
@@ -234,12 +238,8 @@ class SampleQualityAnalyzer:
         - Good dynamic range: 20 points
         - Good SNR: 15 points
         """
-        score = 0.0
+        score = 30.0 if not report.is_silent else 0.0
         max_score = 100.0
-
-        # Silence (30 points)
-        if not report.is_silent:
-            score += 30.0
 
         # Clipping (25 points)
         if not report.clipping_detected:
@@ -267,7 +267,7 @@ class SampleQualityAnalyzer:
         elif report.estimated_snr_db >= self.min_snr_db * 0.5:
             score += 7.0
 
-        return round(score / max_score, 3)
+        return score / max_score
 
     def analyze_file(
         self,
@@ -286,10 +286,10 @@ class SampleQualityAnalyzer:
         import librosa
 
         try:
-            y, sr = librosa.load(file_path, sr=target_sr, mono=True)
+            y, sr = librosa.load(file_path, sr=target_sr, mono=False)
             return self.analyze(y, sr)
-        except Exception as e:
+        except (OSError, RuntimeError, ValueError) as e:
             report = SampleQualityReport()
             report.quality_score = 0.0
-            report.issues.append(f"Failed to load audio file: {str(e)}")
+            report.issues.append(f"Failed to load audio file: {e!s}")
             return report

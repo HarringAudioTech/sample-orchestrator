@@ -1,14 +1,23 @@
 """Tests for the SlicingStage."""
 
 import os
-import json
-import tempfile
-import pytest
+from unittest.mock import MagicMock
+
 import numpy as np
-from unittest.mock import MagicMock, patch
+import pytest
+import soundfile as sf
 
 from src.core.stages.slicing_stage import SlicingStage
-from src.database.models import SampleModel, RecordingModel, SampleStatus
+from src.database.models import RecordingModel
+
+FIXTURES = os.path.join(os.path.dirname(__file__), "..", "..", "..", "fixtures")
+
+
+def _write_wav(tmp_path, y, sr):
+    """Write a real audio file so the stage exercises actual file loading."""
+    path = tmp_path / "input.wav"
+    sf.write(str(path), y, sr)
+    return str(path)
 
 
 @pytest.fixture
@@ -48,7 +57,7 @@ class TestSlicingStageProperties:
         assert slicing_stage.input_type == "audio_segments"
 
     def test_output_type(self, slicing_stage):
-        assert slicing_stage.output_type == "audio_segments"
+        assert slicing_stage.output_type == "list_of_sample_data"
 
     def test_default_params_has_expected_keys(self, slicing_stage):
         params = slicing_stage.default_params
@@ -92,13 +101,12 @@ class TestSlicingStageProcessing:
         """Test slicing with explicit slice points."""
         stage = SlicingStage()
 
-        # Set up test audio data
         sr = 44100
         duration = 3.0
         test_audio = np.sin(
             2 * np.pi * 440 * np.linspace(0, duration, int(sr * duration))
         ).astype(np.float32)
-        stage._test_audio_data = (test_audio, sr)
+        input_path = _write_wav(tmp_path, test_audio, sr)
 
         slice_points = [
             {"start": 0.0, "end": 1.0},
@@ -107,7 +115,7 @@ class TestSlicingStageProcessing:
         ]
 
         result = stage.process(
-            "test_audio.wav",
+            input_path,
             {"slice_points": slice_points},
             mock_context,
         )
@@ -127,7 +135,7 @@ class TestSlicingStageProcessing:
         stage = SlicingStage()
         sr = 44100
         test_audio = np.zeros(sr * 2, dtype=np.float32)
-        stage._test_audio_data = (test_audio, sr)
+        input_path = _write_wav(tmp_path, test_audio, sr)
 
         slice_points = [
             {"start_time": 0.0, "end_time": 1.0},
@@ -135,56 +143,56 @@ class TestSlicingStageProcessing:
         ]
 
         result = stage.process(
-            "test_audio.wav",
+            input_path,
             {"slice_points": slice_points},
             mock_context,
         )
 
         assert len(result) == 2
 
-    def test_empty_slice_points_returns_empty(self, slicing_stage, mock_context):
-        """Test that providing empty slice points detects onsets automatically."""
+    def test_empty_slice_points_detects_onsets(self, slicing_stage, mock_context):
+        """No slice points -> real onset detection on a real one-shot fixture."""
         stage = SlicingStage()
-        sr = 44100
-        test_audio = np.zeros(sr * 2, dtype=np.float32)
-        stage._test_audio_data = (test_audio, sr)
-        stage._test_onsets = np.array([0, 22050, 44100])
+        input_path = os.path.join(FIXTURES, "oneshots", "WAEDMM Snare1.wav")
 
-        result = stage.process("test_audio.wav", {}, mock_context)
+        result = stage.process(input_path, {}, mock_context)
         assert isinstance(result, list)
+        assert len(result) >= 1
+        for sample in result:
+            assert sample["end_time"] > sample["start_time"]
 
-    def test_skips_too_short_slices(self, slicing_stage, mock_context):
+    def test_skips_too_short_slices(self, slicing_stage, mock_context, tmp_path):
         """Test that slices shorter than min_sample_length_ms are skipped."""
         stage = SlicingStage()
         sr = 44100
         test_audio = np.zeros(sr * 2, dtype=np.float32)
-        stage._test_audio_data = (test_audio, sr)
+        input_path = _write_wav(tmp_path, test_audio, sr)
 
         slice_points = [
             {"start": 0.0, "end": 0.01},  # 10ms - below default 100ms min
         ]
 
         result = stage.process(
-            "test_audio.wav",
+            input_path,
             {"slice_points": slice_points, "min_sample_length_ms": 100},
             mock_context,
         )
 
         assert len(result) == 0
 
-    def test_sample_type_from_slice_metadata(self, slicing_stage, mock_context):
+    def test_sample_type_from_slice_metadata(self, slicing_stage, mock_context, tmp_path):
         """Test that sample type is pulled from slice point metadata."""
         stage = SlicingStage()
         sr = 44100
         test_audio = np.zeros(sr * 2, dtype=np.float32)
-        stage._test_audio_data = (test_audio, sr)
+        input_path = _write_wav(tmp_path, test_audio, sr)
 
         slice_points = [
             {"start": 0.0, "end": 1.0, "type": "loop"},
         ]
 
         result = stage.process(
-            "test_audio.wav",
+            input_path,
             {"slice_points": slice_points},
             mock_context,
         )
@@ -207,6 +215,7 @@ class TestAudioFileSaving:
             sample_rate=sr,
             output_path=output_path,
             bit_depth=24,
+            normalize=True,
         )
 
         assert os.path.exists(output_path)
@@ -222,6 +231,7 @@ class TestAudioFileSaving:
             sample_rate=sr,
             output_path=output_path,
             bit_depth=16,
+            normalize=True,
         )
 
         assert os.path.exists(output_path)
