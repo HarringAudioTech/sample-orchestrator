@@ -1,30 +1,22 @@
-# Agent Instructions for Core Logic
+# Core Audio & Pipeline Rules
 
-This guide provides instructions for working with the core audio processing components of this project.
+Read the matching domain skill before modifying code in `src/core/`:
 
-## Adding a New Audio Processing Stage
+- **Stages & workflows** (`stage_runner.py`, `processing_stages.py`,
+  `src/core/stages/`, `src/core/workflows/`):
+  `../../.agents/skills/pipeline-stages-and-workflows/SKILL.md`
+- **Loop search, relationships & rendering** (`loop_evaluator.py`,
+  `audio_analysis.py`, `loop_detection_stage.py`, `slice_planning_stage.py`,
+  `slicing_stage.py`):
+  `../../.agents/skills/loop-engine-and-audition/SKILL.md`
+- **Decent Sampler, manifests & hardware services** (`dspreset_generator.py`,
+  `manifest_evaluator.py`, `construction_kit_exporter.py`,
+  `amanuensis_service.py`, `patchlab_service.py`, `midi_capture.py`,
+  `audio_recorder.py`, `loop_orchestrator.py`):
+  `../../.agents/skills/instruments-kits-and-hardware/SKILL.md`
 
-1.  **Create a new file** in the `src/core/stages/` directory (e.g., `my_new_stage.py`).
-2.  **Define a new class** in that file that inherits from `AudioProcessingStage` (found in `src/core/processing_stages.py`).
-3.  **Implement the required abstract properties** in your new class:
-    * `name`: A unique, snake_case name for your stage.
-    * `description`: A clear, concise description of what the stage does.
-    * `input_type` and `output_type`: Use the `DATA_TYPE_*` constants from `src/core/processing_stages.py`.
-    * `default_params`: A dictionary of default parameters for your stage.
-4.  **Implement the `process` method**: This is where you'll put the logic for your stage.
-5.  **Register your new stage**: At the end of your new stage's file, call `register_stage(YourStageClass)` from `src/core/stage_runner.py`.
-
-## Creating a New Workflow
-
-1.  **Add a new class** to `src/core/workflows.py` that inherits from `BaseWorkflow`.
-2.  **Implement the required abstract properties**:
-    * `name`: A unique, human-readable name for your workflow.
-    * `description`: A clear description of what the workflow does.
-    * `stages_definition`: A list of dictionaries defining the sequence of stages and their parameters.
-3.  **Register your new workflow**: At the end of `src/core/workflows.py`, call `register_workflow(YourWorkflowClass)`.
-
-## Testing Core Components
-
-- When you add a new stage or workflow, create a corresponding test file in the `tests/core/` directory.
-- For a new stage, add a test file to `tests/core/stages/`.
-- For a new workflow, add tests to `tests/core/test_workflows.py`.
+Quick reminders:
+- Register every new stage **both** via `register_stage(...)` in its module and
+  inside `ensure_all_stages_registered()` in `src/core/stages/__init__.py`.
+- Workflows live in the `src/core/workflows/` package (not `workflows.py`);
+  import and export new workflows from `src/core/workflows/__init__.py`.
