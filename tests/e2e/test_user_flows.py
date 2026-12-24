@@ -168,6 +168,11 @@ class TestProcessingFlow:
         )
         page.click("#preview-plan")
         expect(page.locator("#source-waveform [data-candidate]")).to_have_count(1)
+        card_preview = page.locator('#planned-slices [data-loop-preview="0"]')
+        expect(card_preview.locator("path")).to_have_count(1)
+        seam_line = card_preview.locator('[data-seam-line="true"]')
+        expect(seam_line).to_have_count(1)
+        assert abs(float(seam_line.get_attribute("x1")) - 180.0) <= 2.0
         page.get_by_role("button", name="Audition loop 1").click()
         transport = page.locator("#loop-transport")
         expect(transport).to_have_attribute("data-looping", "true", timeout=30000)
@@ -178,6 +183,9 @@ class TestProcessingFlow:
             "window.actualLoopSources.length === 1 && window.actualLoopSources[0].loop && !window.actualLoopSources[0].actualEnded && window.actualLoopSources[0].loopEnd === window.actualLoopSources[0].buffer.duration"
         )
         expect(page.locator("#rendered-seam polyline")).to_have_count(1)
+        expect(card_preview).to_have_attribute("data-source", "rendered")
+        expect(card_preview.locator("path")).to_have_count(1)
+        expect(card_preview.locator('[data-seam-line="true"]')).to_have_count(1)
         expect(page.locator("#planned-slices")).to_contain_text("Test seam warning")
         first_token = transport.get_attribute("data-render-token")
         start = page.get_by_role("slider", name="Loop start", exact=True)

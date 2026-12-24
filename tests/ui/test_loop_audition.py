@@ -276,3 +276,42 @@ def test_automatic_silence_regions_use_planner_detection(
         assert overview["regions"][name][-1][1] < 2.1
     sf.write(loop_recording.file_path, np.zeros(sr), sr)
     assert _source_overview(loop_recording.file_path)["regions"]["balanced"] == []
+
+
+def test_plan_attaches_preview_waveform_without_polluting_stored_plan(
+    client: TestClient,
+    loop_recording: RecordingModel,
+    monkeypatch: Any,
+) -> None:
+    """/plan returns downsampled preview bins while .plan.json keeps clean metadata."""
+    import json
+
+    from src.ui import routes
+
+    analysis = {"confidence": 0.82, "bpm": 120.0}
+    monkeypatch.setattr(routes, "_source_overview", lambda path: {"bpm": 120.0})
+    monkeypatch.setattr(
+        routes,
+        "_preview_loop_plan",
+        lambda *args: [{"start_time": 0.25, "end_time": 1.25, "metadata": analysis}],
+    )
+    response = client.post(f"{_base(loop_recording)}/plan")
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert len(payload["slices"]) == 1
+    preview = payload["slices"][0]["preview_waveform"]
+    assert 1 <= len(preview) <= 240
+    source, sr = sf.read(loop_recording.file_path)
+    segment = source[int(0.25 * sr) : int(1.25 * sr)].mean(axis=1)
+    assert min(pair[0] for pair in preview) == pytest.approx(
+        float(segment.min()), abs=1e-5
+    )
+    assert max(pair[1] for pair in preview) == pytest.approx(
+        float(segment.max()), abs=1e-5
+    )
+    plan_path = loop_audition._asset_path(
+        loop_recording.project_id, loop_recording.id, payload["plan_token"]
+    ).with_suffix(".plan.json")
+    stored = json.loads(plan_path.read_text())
+    assert "preview_waveform" not in stored["slices"][0]
+    assert stored["slices"][0]["metadata"] == analysis

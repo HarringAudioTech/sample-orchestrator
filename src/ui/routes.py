@@ -791,6 +791,42 @@ def _preview_loop_plan(file_path: str, params: dict[str, Any]) -> list[dict]:
     ]
 
 
+def _attach_loop_waveforms(
+    file_path: str, slices: list[dict[str, Any]], bins: int = 240
+) -> list[dict[str, Any]]:
+    """Attach downsampled min/max waveform bins for each planned loop without mutating it."""
+    if not slices:
+        return []
+    if not any("start_time" in item and "end_time" in item for item in slices):
+        return [dict(item) for item in slices]
+    import audioread
+    import librosa
+    import numpy as np
+
+    try:
+        audio, sr = librosa.load(file_path, sr=None, mono=True)
+    except (OSError, RuntimeError, ValueError, EOFError, audioread.DecodeError):
+        return [dict(item) for item in slices]
+    enriched: list[dict[str, Any]] = []
+    for item in slices:
+        if "start_time" not in item or "end_time" not in item:
+            enriched.append(dict(item))
+            continue
+        start_idx = max(0, min(round(float(item["start_time"]) * sr), len(audio)))
+        end_idx = max(start_idx, min(round(float(item["end_time"]) * sr), len(audio)))
+        segment = audio[start_idx:end_idx]
+        if len(segment) == 0:
+            waveform: list[list[float]] = []
+        else:
+            n_bins = min(bins, len(segment))
+            waveform = [
+                [float(np.min(part)), float(np.max(part))]
+                for part in np.array_split(segment, n_bins)
+            ]
+        enriched.append({**item, "preview_waveform": waveform})
+    return enriched
+
+
 def _preview_recording(
     db: Session, project_id: int, recording_id: int
 ) -> RecordingModel:
@@ -847,9 +883,16 @@ async def preview_recording_plan(
         if not overview.get("silent")
         else []
     )
-    plan_token = await asyncio.to_thread(store_plan, recording, slices) if slices else None
+    plan_token = (
+        await asyncio.to_thread(store_plan, recording, slices) if slices else None
+    )
+    response_slices = (
+        await asyncio.to_thread(_attach_loop_waveforms, recording.file_path, slices)
+        if slices
+        else []
+    )
     return {
-        "slices": slices,
+        "slices": response_slices,
         "plan_token": plan_token,
         "bpm": overview["bpm"],
         "silent": overview.get("silent", False),
