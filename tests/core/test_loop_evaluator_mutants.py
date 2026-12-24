@@ -422,7 +422,7 @@ class TestSearchMutationContracts:
         features.assert_not_called()
 
     def test_subsample_intervals_are_not_retained_as_empty_loops(self) -> None:
-        """Positive time intervals still need at least one source sample."""
+        """Positive time intervals still need at least one rounded source sample."""
         evaluator = LoopEvaluator(min_loop_duration=0.0005, max_loop_duration=0.0005)
         with (
             patch.object(
@@ -434,8 +434,23 @@ class TestSearchMutationContracts:
         ):
             features.return_value.describe.return_value = (np.array([1.0, 0.0]), 1.0)
             retained = evaluator.detect_candidates(np.zeros(2), 1000, 480000)
-        assert {(c.start_sample, c.end_sample) for c in retained} == {(0, 1), (1, 2)}
-        assert features.return_value.describe.call_count == 2
+        assert retained == []
+        assert features.return_value.describe.call_count == 0
+
+        # Exact 1-sample intervals at 1 kHz are retained without dropping samples.
+        evaluator_1s = LoopEvaluator(min_loop_duration=0.001, max_loop_duration=0.001)
+        with (
+            patch.object(
+                evaluator_1s,
+                "_get_beat_times",
+                return_value=np.array([0.0, 0.0005, 0.001, 0.0015, 0.002]),
+            ),
+            patch(f"{MOD}._LoopSearchFeatures") as features_1s,
+        ):
+            features_1s.return_value.describe.return_value = (np.array([1.0, 0.0]), 1.0)
+            retained_1s = evaluator_1s.detect_candidates(np.zeros(2), 1000, 240000)
+        assert {(c.start_sample, c.end_sample) for c in retained_1s} == {(0, 1), (1, 2)}
+        assert features_1s.return_value.describe.call_count == 3
 
     @pytest.mark.parametrize("sample_rate", [0, -1])
     def test_search_rejects_nonpositive_sample_rates_before_dsp(
@@ -1072,16 +1087,18 @@ class TestSeamScoreMutationContracts:
 class TestConstants:
     def test_default_weights_exact(self):
         assert DEFAULT_WEIGHTS == {
-            "beat_alignment": 0.15,
-            "spectral_similarity": 0.10,
-            "duration_quantization": 0.15,
+            "beat_alignment": 0.12,
+            "spectral_similarity": 0.08,
+            "duration_quantization": 0.06,
             "zero_crossing_cleanliness": 0.05,
-            "rms_energy_consistency": 0.10,
+            "rms_energy_consistency": 0.08,
             "onset_regularity": 0.05,
-            "spectral_stability": 0.10,
-            "boundary_masking": 0.10,
-            "repetition_support": 0.10,
-            "periodic_recurrence": 0.10,
+            "spectral_stability": 0.08,
+            "boundary_masking": 0.08,
+            "repetition_support": 0.09,
+            "periodic_recurrence": 0.09,
+            "harmonic_similarity": 0.12,
+            "musical_coherence": 0.10,
         }
 
     def test_heuristic_scores_defaults_zero(self):
@@ -1110,7 +1127,7 @@ class TestConstants:
     def test_weights_update(self):
         ev = LoopEvaluator(weights={"beat_alignment": 0.99})
         assert ev.weights["beat_alignment"] == 0.99
-        assert ev.weights["spectral_similarity"] == 0.10
+        assert ev.weights["spectral_similarity"] == 0.08
 
 
 class TestCosineSimilarity:
@@ -1211,13 +1228,24 @@ class TestDetectCandidates:
         assert any(round(c.duration, 3) == 2.0 for c in cands)
 
     def test_grid_tolerance_edge(self):
-        # 120bpm bar=2s, tol=0.3. dur=1.7 (target-tol edge) included;
-        # dur=1.6 rejected.
+        # 120bpm bar=2s, tol=0.3. dur=1.7 (target-tol edge) accepted and
+        # clamped to exact 2.0s by default; dur=1.6 rejected.
         beats = np.array([0.0, 0.5, 1.7, 2.2, 4.0])
         ev = LoopEvaluator()
         with patch.object(ev, "_get_beat_times", return_value=beats):
             cands = ev.detect_candidates(np.zeros(int(SR * 6)), SR, 120.0)
-        durs = [round(c.duration, 3) for c in cands]
+        assert any(
+            c.start_time == 0.0 and c.duration == pytest.approx(2.0) for c in cands
+        )
+        assert not any(
+            c.start_time == 0.0 and c.duration == pytest.approx(1.7) for c in cands
+        )
+
+        # With clamp_to_bars=False, raw beat-pair dur=1.7 is kept and 1.6 rejected.
+        ev_raw = LoopEvaluator(clamp_to_bars=False)
+        with patch.object(ev_raw, "_get_beat_times", return_value=beats):
+            raw_cands = ev_raw.detect_candidates(np.zeros(int(SR * 6)), SR, 120.0)
+        durs = [round(c.duration, 3) for c in raw_cands]
         assert 1.7 in durs
         assert 1.6 not in durs
 
@@ -1748,13 +1776,21 @@ class TestSurvivorKillsRound2:
 
     # --- 717/720: dur-vs-tol edges ------------------------------------------
     def test_upper_tol_edge_included(self):
-        # dur = target + tol exactly (2.3) → included under `>`, dropped `>=`
+        # dur = target + tol exactly (2.3) → accepted under `>` (dropped `>=`)
+        # and clamped to exact 2.0s by default.
         beats = np.array([0.0, 0.5, 1.0, 1.5, 2.3])
         ev = LoopEvaluator()
         with patch.object(ev, "_get_beat_times", return_value=beats):
             cands = ev.detect_candidates(np.zeros(int(SR * 4)), SR, 120.0)
         assert any(
-            c.start_time == 0.0 and c.end_time == pytest.approx(2.3) for c in cands
+            c.start_time == 0.0 and c.end_time == pytest.approx(2.0) for c in cands
+        )
+        # With clamp_to_bars=False, exact 2.3s upper-tol pair is preserved.
+        ev_raw = LoopEvaluator(clamp_to_bars=False)
+        with patch.object(ev_raw, "_get_beat_times", return_value=beats):
+            raw_cands = ev_raw.detect_candidates(np.zeros(int(SR * 4)), SR, 120.0)
+        assert any(
+            c.start_time == 0.0 and c.end_time == pytest.approx(2.3) for c in raw_cands
         )
 
     # --- 725: `n_bars * bar_duration` → `/` ----------------------------------
@@ -2017,10 +2053,17 @@ class TestSurvivorKillsRound3:
         ev = LoopEvaluator()
         beats = np.array([0.0, 0.5, 1.0, 1.5, 1.7, 2.0, 2.5, 3.0])
         # 120bpm → bar 2s; tol=0.3 → lower bound 1.7; pair (0.0,1.7) dur==1.7
-        # real `dur < 1.7` skips → dur==1.7 kept; `<=` mutant drops it
+        # is accepted and clamped to exact 2.0s by default.
         mocker.patch.object(ev, "_get_beat_times", return_value=beats)
         cands = ev.detect_candidates(np.zeros(int(beats[-1] * SR) + 1), SR, 120.0)
-        assert any(c.start_time == 0.0 and c.end_time == 1.7 for c in cands)
+        assert any(c.start_time == 0.0 and c.end_time == 2.0 for c in cands)
+        # With clamp_to_bars=False, exact 1.7s lower-tol pair is preserved.
+        ev_raw = LoopEvaluator(clamp_to_bars=False)
+        mocker.patch.object(ev_raw, "_get_beat_times", return_value=beats)
+        raw_cands = ev_raw.detect_candidates(
+            np.zeros(int(beats[-1] * SR) + 1), SR, 120.0
+        )
+        assert any(c.start_time == 0.0 and c.end_time == 1.7 for c in raw_cands)
 
     def test_detect_target_dur_is_bar_multiple(self, mocker):
         ev = LoopEvaluator()

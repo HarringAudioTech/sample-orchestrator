@@ -236,7 +236,8 @@ document.addEventListener('DOMContentLoaded', () => {
             transport.dataset.renderedDuration = buffer.duration;
             const seamMs = renderSeam(buffer).toFixed(1);
             const meta = asset.metadata;
-            $('render-details').textContent = `Actual rendered loop: ${seconds(meta.duration)} · ${meta.sample_rate} Hz · ${meta.bit_depth} bit WAV. Source after seam alignment: ${seconds(meta.source_start_time)}–${seconds(meta.source_end_time)}. The plot shows the final ${seamMs} ms followed by the first ${seamMs} ms of this exact file.`;
+            const renderedBars = (meta.duration * overview.bpm / 240).toFixed(2);
+            $('render-details').textContent = `Actual rendered loop: ${seconds(meta.duration)} (${renderedBars} bars) · ${meta.sample_rate} Hz · ${meta.bit_depth} bit WAV. Source after seam alignment: ${seconds(meta.source_start_time)}–${seconds(meta.source_end_time)}. The plot shows the final ${seamMs} ms followed by the first ${seamMs} ms of this exact file.`;
         } catch (error) {
             if (request === playbackRevision) { transport.textContent = error.message; transport.dataset.looping = 'false'; }
         }

@@ -56,6 +56,7 @@ class LoopDetectionStage(AudioProcessingStage):
             "max_raw_candidates": 200,
             "recurrence_similarity": 0.97,
             "silence_top_db": 40.0,
+            "clamp_to_bars": True,
         }
 
     def process(
@@ -93,6 +94,7 @@ class LoopDetectionStage(AudioProcessingStage):
             max_raw_candidates=merged["max_raw_candidates"],
             recurrence_similarity=merged["recurrence_similarity"],
             silence_top_db=merged.get("silence_top_db"),
+            clamp_to_bars=merged.get("clamp_to_bars", True),
         )
 
         result = evaluator.evaluate(
@@ -122,6 +124,7 @@ class LoopDetectionStage(AudioProcessingStage):
                         "confidence": sc.overall_score,
                         "source": "loop_detection",
                         "loop_scores": dataclasses.asdict(sc.scores),
+                        "musical_scores": dict(sc.musical_scores),
                         "issues": list(sc.issues),
                         "rank": sc.rank,
                         "duration_bars": sc.candidate.duration_bars,

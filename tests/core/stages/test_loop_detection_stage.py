@@ -240,6 +240,7 @@ class TestExactParamsAndMetadata:
             "max_raw_candidates": 200,
             "recurrence_similarity": 0.97,
             "silence_top_db": 40.0,
+            "clamp_to_bars": True,
         }
 
     def test_weights_forwarded_to_evaluator(self, stage):

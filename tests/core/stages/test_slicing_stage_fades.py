@@ -221,13 +221,14 @@ def test_loop_export_with_tail_preserves_decay_past_loop_end(tmp_path) -> None:
             context,
         )
     audio, _ = sf.read(samples[0]["file_path"])
-    # File = loop region (0.5s minus 10ms overlap) + 0.4s tail
-    assert len(audio) == int(0.5 * sr) - int(0.010 * sr) + int(0.4 * sr)
+    # Post-end source audio is available, so the loop region keeps its exact
+    # 0.5s length plus the 0.4s tail.
+    assert len(audio) == int(0.5 * sr) + int(0.4 * sr)
 
     sample = context["db_session"].add.call_args.args[0]
     meta = json.loads(sample.metadata_json)
     assert meta["loop_start"] == 0
-    assert meta["loop_end"] == int(0.5 * sr) - int(0.010 * sr) - 1
+    assert meta["loop_end"] == int(0.5 * sr) - 1
     assert meta["musical_end_time"] == pytest.approx(0.5, abs=0.001)
     assert meta["tail_seconds"] == pytest.approx(0.4, abs=0.001)
 
@@ -380,3 +381,72 @@ def test_slicing_stage_applies_fades(tmp_path):
         y_slice[-1] < 0.1
     ), f"Last sample should be close to zero due to fade out. Value: {y_slice[-1]}"
     assert y_slice[-11] > y_slice[-1], "Samples should decrease during fade out"
+
+
+def test_source_backed_crossfade_pre_start_preserves_length_and_downbeat() -> None:
+    """Pre-start pull keeps exact loop length, sample 0 intact, and smooth wraparound."""
+    stage = SlicingStage()
+    sr = 1000
+    y = np.linspace(-0.8, 0.8, 2000)
+    start, end = 500, 1500
+    out, ov = stage._apply_source_backed_crossfade(y, start, end, sr, 20.0)
+    assert ov == 20
+    assert len(out) == end - start
+    # Beat-1 downbeat at sample 0 is preserved untouched.
+    assert out[0] == pytest.approx(y[start])
+    # Continuity at internal splice (L - ov - 1 -> L - ov) and wraparound (L - 1 -> 0).
+    assert abs(out[-ov] - out[-ov - 1]) < 0.01
+    assert abs(out[-1] - out[0]) < 0.01
+    # Constant level stays flat.
+    flat = np.full(2000, 0.5)
+    flat_out, _ = stage._apply_source_backed_crossfade(flat, start, end, sr, 20.0)
+    np.testing.assert_allclose(flat_out, 0.5)
+
+
+def test_source_backed_crossfade_post_end_and_internal_fallback() -> None:
+    """Post-end fallback preserves exact length; full-file slice falls back internally."""
+    stage = SlicingStage()
+    sr = 1000
+    y = np.linspace(-0.8, 0.8, 1200)
+    post_out, post_ov = stage._apply_source_backed_crossfade(y, 0, 1000, sr, 20.0)
+    assert post_ov == 20
+    assert len(post_out) == 1000
+    assert abs(post_out[-1] - post_out[0]) < 0.01
+    assert abs(post_out[post_ov] - post_out[post_ov - 1]) < 0.01
+
+    full_out, full_ov = stage._apply_source_backed_crossfade(y, 0, len(y), sr, 20.0)
+    assert full_ov == 20
+    assert len(full_out) == len(y) - 20
+
+
+def test_source_backed_crossfade_stereo_preserves_shape() -> None:
+    """Stereo source-backed crossfade keeps exact (L, 2) shape and levels."""
+    stage = SlicingStage()
+    y = np.column_stack([np.full(2000, 0.5), np.full(2000, -0.25)])
+    out, ov = stage._apply_source_backed_crossfade(y, 500, 1500, 1000, 20.0)
+    assert ov == 20
+    assert out.shape == (1000, 2)
+    np.testing.assert_allclose(out[:, 0], 0.5)
+    np.testing.assert_allclose(out[:, 1], -0.25)
+
+
+def test_nudge_loop_seam_preserve_length_vs_independent() -> None:
+    """Rigid shift preserves exact length; preserve_length=False allows independent bounds."""
+    sr = 44100
+    t = np.arange(sr) / sr
+    y = 0.5 * np.sin(2 * np.pi * 437.3 * t).astype(np.float32)
+    evaluator = __import__("src.core.loop_evaluator", fromlist=["x"]).LoopEvaluator()
+    start, end = 1234, 43000
+    before = evaluator._score_zero_crossings(y, start, end, sr)
+    rigid_s, rigid_e = SlicingStage._nudge_loop_seam(
+        y, start, end, 10.0, sr, preserve_length=True
+    )
+    assert rigid_e - rigid_s == end - start
+    assert evaluator._score_zero_crossings(y, rigid_s, rigid_e, sr) >= before
+
+    ind_s, ind_e = SlicingStage._nudge_loop_seam(
+        y, start, end, 10.0, sr, preserve_length=False
+    )
+    assert abs(ind_s - start) <= int(0.010 * sr)
+    assert abs(ind_e - end) <= int(0.010 * sr)
+    assert evaluator._score_zero_crossings(y, ind_s, ind_e, sr) >= before
