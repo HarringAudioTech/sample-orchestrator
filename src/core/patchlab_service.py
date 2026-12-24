@@ -7,7 +7,13 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-import patchlab
+try:
+    import patchlab
+
+    PATCHLAB_AVAILABLE = True
+except ImportError:
+    patchlab = None
+    PATCHLAB_AVAILABLE = False
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +33,9 @@ class PatchlabService:
         """
         Lists available MIDI output ports.
         """
+        if not PATCHLAB_AVAILABLE:
+            logger.error("Patchlab integration is disabled: the 'patchlab' package is not installed.")
+            return []
         try:
             return patchlab.list_output_ports()
         except (OSError, RuntimeError) as e:
@@ -46,6 +55,9 @@ class PatchlabService:
         Returns:
             bool: True if connection was successful.
         """
+        if not PATCHLAB_AVAILABLE:
+            logger.error("Patchlab integration is disabled: the 'patchlab' package is not installed.")
+            return False
         try:
             logger.info(f"Connecting to {device_type} on port '{port}'...")
             self.device = patchlab.connect(device_type, port, device_id, midi_channel)

@@ -1,11 +1,12 @@
 {% extends "base.html" %}
+{% import "macros/ui.html" as ui %}
 
 {% block title %}Process Recording - {{ recording.name }} - Orchestrator UI{% endblock %}
 
 {% block content %}
 <div class="page-heading"><div><p class="eyebrow">{{ project.name }}</p><h1>Process Recording: {{ recording.name }}</h1><p class="page-description">Choose a workflow to transform this recording into samples.</p></div></div>
 
-<div class="grid gap-6 md:grid-cols-2">
+<div class="grid gap-6">
     <div class="card"><div class="card-body">
         <h3>Using a Workflow</h3>
         <form method="post" action="{{ url_for('process_recording_submit', project_id=project.id, recording_id=recording.id) }}">
@@ -13,41 +14,84 @@
                 <label for="workflow_name">Select a Workflow:</label>
                 <select class="w-full" id="workflow_name" name="workflow_name">
                     {% for name, workflow in workflows.items() %}
-                        <option value="{{ name }}">{{ workflow.name }} - {{ workflow.description }}</option>
+                        <option value="{{ name }}" {% if project.project_type == 'sample_pack' and name == 'sample_pack_workflow' %}selected{% endif %}>{{ workflow.name }} - {{ workflow.description }}</option>
                     {% endfor %}
                 </select>
             </div>
 
             {% for workflow_key, config_stages in (workflow_configs or {}).items() %}
             <div class="workflow-config" data-workflow="{{ workflow_key }}" hidden>
-                <h4>Stage Parameters</h4>
+                {% if workflow_key == 'sample_pack_workflow' %}
+                <section id="loop-workbench" class="space-y-5 mb-6"
+                    data-overview-url="{{ url_for('recording_source_overview', project_id=project.id, recording_id=recording.id) }}"
+                    data-plan-url="{{ url_for('preview_recording_plan', project_id=project.id, recording_id=recording.id) }}"
+                    data-waveform-url="{{ url_for('recording_waveform_window', project_id=project.id, recording_id=recording.id) }}"
+                    data-regions-url="{{ url_for('recording_active_regions', project_id=project.id, recording_id=recording.id) }}"
+                    data-audition-url="{{ url_for('render_recording_audition', project_id=project.id, recording_id=recording.id) }}"
+                    data-accept-url="{{ url_for('accept_recording_loops', project_id=project.id, recording_id=recording.id) }}">
+                    <h2>Find loops for review</h2>
+                    <p>Start with musical choices, preview the plan, then create samples. Your source file is never changed.</p>
+                    <div class="field">
+                        <label for="processing_mode">Configuration mode</label>
+                        <select id="processing_mode" name="processing_mode" class="w-full">
+                            <option value="guided">Guided loops (recommended)</option>
+                            <option value="advanced">Advanced workflow — use stage parameters below</option>
+                        </select>
+                    </div>
+                    <div id="guided-loop-controls"><div class="grid gap-4 sm:grid-cols-2">
+                        <div class="field"><label for="loop_min_bars">Shortest loop</label><select id="loop_min_bars" name="loop_min_bars"><option value="1">1 bar</option><option value="2">2 bars</option><option value="4">4 bars</option></select></div>
+                        <div class="field"><label for="loop_max_bars">Longest loop</label><select id="loop_max_bars" name="loop_max_bars"><option value="1">1 bar</option><option value="2">2 bars</option><option value="4" selected>4 bars</option></select></div>
+                        <div class="field"><label for="loop_selectivity">Candidate selectivity</label><select id="loop_selectivity" name="loop_selectivity"><option value="explore">Explore — more alternatives, including rough seams</option><option value="balanced" selected>Balanced — useful starting point</option><option value="strict">Selective — fewer, cleaner candidates</option></select></div>
+                        <div class="field"><label for="loop_silence">Quiet passages</label><select id="loop_silence" name="loop_silence"><option value="keep">Keep softer material</option><option value="balanced" selected>Skip quiet gaps</option><option value="strong">Focus on louder passages</option></select></div>
+                        <div class="field"><label for="loop_count">Maximum loops to review</label><input id="loop_count" name="loop_count" type="number" min="1" max="50" value="12"></div>
+                    </div></div>
+                    <p class="text-sm">Searches 1, 2 and 4 bar phrases in 4/4 using estimated tempo. Beat timing can vary; bar lengths are approximate. Guided mode uses the workflow’s default click-prevention fades and rendering settings.</p>
+                    <p id="source-summary" role="status">Analyzing audio and finding quiet gaps…</p>
+                    <p id="region-summary" class="text-sm"></p>
+                    <div class="flex flex-wrap gap-2" aria-label="Timeline navigation">
+                        <button type="button" id="zoom-in" class="btn btn-sm btn-outline">Zoom in</button>
+                        <button type="button" id="zoom-out" class="btn btn-sm btn-outline">Zoom out</button>
+                        <button type="button" id="zoom-selection" class="btn btn-sm btn-outline">Fit selected loop</button>
+                        <button type="button" id="zoom-all" class="btn btn-sm btn-outline">Whole recording</button>
+                        <button type="button" id="pan-left" class="btn btn-sm btn-outline" aria-label="Earlier in recording">Earlier</button>
+                        <button type="button" id="pan-right" class="btn btn-sm btn-outline" aria-label="Later in recording">Later</button>
+                    </div>
+                    <svg id="source-waveform" viewBox="0 0 1200 240" class="w-full border border-base-300 rounded-box" style="touch-action: none" role="group" aria-label="Interactive source timeline" tabindex="0"><title>Interactive source timeline</title></svg>
+                    <p id="timeline-window" class="text-sm"></p>
+                    <p class="text-sm">Gray regions are excluded quiet gaps detected automatically. Green regions are proposed loops; click one to select and hear it. Drag the selected loop’s start/end handles, or focus a handle and use arrow keys (Shift for larger steps). Click elsewhere to cue the source player.</p>
+                    <details><summary class="cursor-pointer">Original source playback (unprocessed)</summary><audio id="source-audio" class="w-full" controls preload="none" src="{{ url_for('recording_source_audio', project_id=project.id, recording_id=recording.id) }}"></audio></details>
+                    <button type="button" id="preview-plan" class="btn btn-secondary" disabled>Find loops</button>
+                    <p id="plan-status" role="status" aria-live="polite">Analyzing the source before planning.</p>
+                    <div id="loop-editor" hidden><div class="space-y-4 border border-base-300 rounded-box p-4">
+                        <h3 id="selected-loop-heading">Selected loop</h3>
+                        <div class="grid gap-3 sm:grid-cols-3">
+                            <div class="field"><label for="loop-start">Source start (seconds)</label><input id="loop-start" type="number" min="0" step="0.001"></div>
+                            <div class="field"><label for="loop-end">Source end (seconds)</label><input id="loop-end" type="number" min="0" step="0.001"></div>
+                            <div class="field"><label for="loop-seam">Seam treatment</label><select id="loop-seam" name="loop_seam"><option value="natural">Natural — boundary alignment only</option><option value="smooth" selected>Smooth — short crossfade</option><option value="soft">Softer — longer crossfade</option></select></div>
+                        </div>
+                        <div class="flex flex-wrap gap-2">
+                            <button type="button" id="play-loop" class="btn btn-secondary">Play processed loop</button>
+                            <button type="button" id="hear-seam" class="btn btn-outline">Hear seam now</button>
+                            <button type="button" id="stop-loop" class="btn btn-outline">Stop</button>
+                        </div>
+                        <p id="loop-transport" data-looping="false">Select a loop to render and play it continuously.</p>
+                        <progress id="loop-progress" class="progress progress-primary w-full" value="0" max="1" aria-label="Processed loop playback position"></progress>
+                        <svg id="rendered-seam" viewBox="0 0 800 160" class="w-full border border-base-300 rounded-box" role="img" aria-label="Actual rendered audio across the repeat boundary"></svg>
+                        <p id="render-details" class="text-sm"></p>
+                    </div></div>
+                    <div id="planned-slices" class="grid gap-3 sm:grid-cols-2" aria-label="Proposed loops"></div>
+                    <p class="text-sm">Audition repeats the rendered WAV with production seam alignment, crossfade and normalization. Creating selected loops copies those same files into your samples—no new search or second render. Editing a boundary invalidates its old score.</p>
+                </section>
+                {% endif %}
+                <details class="advanced-params mb-5">
+                <summary class="cursor-pointer font-semibold">Advanced stage parameters</summary>
+                <p class="text-sm my-3">Durations in the planner are seconds; fades are milliseconds. Higher minimum scores reject more candidates. A smaller silence_top_db excludes more quiet audio. For sample packs, choose Advanced workflow above to apply these fields instead of guided settings. Preview supports loop planning only.</p>
                 {% for stage in config_stages %}
                 <fieldset class="stage-params border border-base-300 rounded-box p-4 mb-4">
                     <legend class="font-mono text-sm">{{ stage.stage_name }}</legend>
                     {% if stage.params %}
                         {% for param in stage.params %}
-                        {% set field_name = 'param_%d_%s'|format(stage.index, param.name) %}
-                        {% set field_id = workflow_key ~ '_' ~ field_name %}
-                        <div class="field mb-3">
-                            {% if param.kind == 'bool' %}
-                            <label class="label cursor-pointer justify-start gap-3" for="{{ field_id }}">
-                                <input type="checkbox" class="checkbox" id="{{ field_id }}" name="{{ field_name }}" {% if param.value %}checked{% endif %}>
-                                <span>{{ param.name }}</span>
-                            </label>
-                            {% elif param.kind == 'int' %}
-                            <label for="{{ field_id }}">{{ param.name }}:</label>
-                            <input type="number" step="1" class="w-full" id="{{ field_id }}" name="{{ field_name }}" value="{{ param.value }}">
-                            {% elif param.kind == 'float' %}
-                            <label for="{{ field_id }}">{{ param.name }}:</label>
-                            <input type="number" step="any" class="w-full" id="{{ field_id }}" name="{{ field_name }}" value="{{ param.value }}">
-                            {% elif param.kind == 'str' %}
-                            <label for="{{ field_id }}">{{ param.name }}:</label>
-                            <input type="text" class="w-full" id="{{ field_id }}" name="{{ field_name }}" value="{{ param.value }}">
-                            {% else %}
-                            <label for="{{ field_id }}">{{ param.name }} (JSON):</label>
-                            <textarea class="w-full font-mono text-xs" id="{{ field_id }}" name="{{ field_name }}" rows="3">{{ param.json }}</textarea>
-                            {% endif %}
-                        </div>
+                        {{ ui.param_field(param, workflow_key) }}
                         {% endfor %}
                     {% else %}
                         <p class="text-base-content/70 text-sm">No configurable parameters.</p>
@@ -55,6 +99,7 @@
                 </fieldset>
                 {% endfor %}
 
+                </details>
                 {% if workflow_key == 'decent_sampler_creation_workflow' %}
                 <div id="decentSamplerParams">
                     <h4>Decent Sampler Instrument Details</h4>
@@ -76,12 +121,14 @@
     </div></div>
     <aside class="card"><div class="card-body">
         <h2 class="text-xl">About workflows</h2>
-        <p class="text-base-content/80">Stages run as part of registered workflows. Review the workflow and stage reference below before processing.</p>
+        <p class="text-base-content/80">For sample packs, start with guided loops: inspect the source, preview candidates and audition regions before creating samples for review. Use Advanced workflow for one-shots or detailed tuning.</p>
     </div></aside>
 </div>
 
 <hr>
 
+<details class="mb-6">
+<summary class="cursor-pointer font-semibold">Workflow and stage reference</summary>
 <h3>Available Workflows</h3>
 <div class="table-region" role="region" aria-label="Processing reference" tabindex="0">
 <table class="table">
@@ -136,6 +183,7 @@
 </table>
 </div>
 
+</details>
 <p><a href="{{ url_for('dashboard', project_id=project.id) }}">Back to Dashboard</a></p>
 {% endblock %}
 
@@ -161,4 +209,5 @@
         workflowSelect.addEventListener('change', toggleWorkflowConfig);
     });
 </script>
+<script src="{{ url_for('static', path='loop-workbench.js') }}"></script>
 {% endblock %}

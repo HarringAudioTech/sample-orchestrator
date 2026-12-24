@@ -14,11 +14,19 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
-from amanuensis.ir import ControlEvent, NoteEvent, Part, RationalSpan, ScoreIR
-from amanuensis.services.export_service import ExportService
+try:
+    # Amanuensis imports (optional dependency — temporarily removed while
+    # the library is being stabilized for a version bump)
+    from amanuensis.ir import ControlEvent, NoteEvent, Part, RationalSpan, ScoreIR
+    from amanuensis.services.export_service import ExportService
+    from amanuensis.services.render_service import RenderService
 
-# Amanuensis imports
-from amanuensis.services.render_service import RenderService
+    AMANUENSIS_AVAILABLE = True
+except ImportError:
+    ControlEvent = NoteEvent = Part = RationalSpan = ScoreIR = None
+    ExportService = RenderService = None
+    AMANUENSIS_AVAILABLE = False
+
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -39,6 +47,12 @@ class AmanuensisService:
         Args:
             db (Session): The SQLAlchemy database session.
         """
+        if not AMANUENSIS_AVAILABLE:
+            raise RuntimeError(
+                "Amanuensis integration is disabled: the 'amanuensis' package "
+                "is not installed. Re-enable the dependency in pyproject.toml "
+                "to use MIDI generation features."
+            )
         self.db = db
         self.render_svc = RenderService()
         self.export_svc = ExportService()

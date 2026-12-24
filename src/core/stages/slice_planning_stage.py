@@ -46,6 +46,9 @@ class SlicePlanningStage(AudioProcessingStage):
             "project_type": "sample_pack",
             "min_slice_duration": 0.05,
             "max_slice_duration": 10.0,
+            "one_shot_detection": {
+                "enabled": True,
+            },
             "loop_detection": {
                 "enabled": True,
                 "min_loop_length": 1.0,
@@ -54,6 +57,7 @@ class SlicePlanningStage(AudioProcessingStage):
                 "min_score": 0.3,
                 "max_raw_candidates": 200,
                 "recurrence_similarity": 0.97,
+                "silence_top_db": 40.0,
             },
         }
 
@@ -136,6 +140,7 @@ class SlicePlanningStage(AudioProcessingStage):
                     max_loop_duration=max_loop,
                     max_raw_candidates=loop_params["max_raw_candidates"],
                     recurrence_similarity=loop_params["recurrence_similarity"],
+                    silence_top_db=loop_params.get("silence_top_db"),
                 )
                 result = evaluator.evaluate(
                     file_path,
@@ -218,13 +223,30 @@ class SlicePlanningStage(AudioProcessingStage):
 
         onset_times = [t for t in data if isinstance(t, (int, float))]
 
-        # Plan slices based on project type
+        one_shot_enabled = {
+            **self.default_params["one_shot_detection"],
+            **merged_params.get("one_shot_detection", {}),
+        }["enabled"]
+        loop_params = {
+            **self.default_params["loop_detection"],
+            **merged_params.get("loop_detection", {}),
+        }
+
+        # Plan slices based on project type: VIRTUAL_INSTRUMENT maps to
+        # melodic loop planning, other types plan one-shots. Disabling
+        # one-shot planning switches non-instrument projects to loop
+        # detection so loop extraction can skip onset slicing entirely.
         if project_type == ProjectType.VIRTUAL_INSTRUMENT.value:
-            # Note: ProjectType.VIRTUAL_INSTRUMENT maps to melodic loops slice planning for now,
-            # we don't have a drum_kit type in models, returning one-shots for others.
+            # Note: VIRTUAL_INSTRUMENT maps to melodic loops for now; we
+            # don't have a drum_kit type in models, returning one-shots for
+            # others. loop_detection.enabled only gates the evaluator inside
+            # _plan_melodic_loops — the full-audio fallback loop still runs.
             return self._plan_melodic_loops(onset_times, merged_params, context)
-        else:
+        if one_shot_enabled:
             return self._plan_one_shot_slices(onset_times, merged_params)
+        if loop_params["enabled"]:
+            return self._plan_melodic_loops(onset_times, merged_params, context)
+        return []
 
 
 # Register the stage when this module is imported

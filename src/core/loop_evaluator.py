@@ -544,8 +544,15 @@ class LoopEvaluator:
         max_loop_duration: float = 32.0,
         max_raw_candidates: int = 200,
         recurrence_similarity: float = 0.97,
+        silence_top_db: float | None = None,
     ) -> None:
-        """Configure scoring, bounded retention, and anchor similarity tolerance."""
+        """Configure scoring, bounded retention, and anchor similarity tolerance.
+
+        ``silence_top_db`` enables active-region chunking: candidate search is
+        restricted to non-silent regions (librosa.effects.split threshold), so
+        recordings with long silent gaps don't spend the candidate budget
+        enumerating loops that span dead air. ``None`` searches the whole file.
+        """
         if max_raw_candidates < 1:
             raise ValueError("max_raw_candidates must be positive")
         if not 0 < recurrence_similarity <= 1:
@@ -557,6 +564,7 @@ class LoopEvaluator:
         self.min_loop_duration = min_loop_duration
         self.max_loop_duration = max_loop_duration
         self.max_raw_candidates = max_raw_candidates
+        self.silence_top_db = silence_top_db
 
     # ------------------------------------------------------------------
     # Candidate detection
@@ -575,6 +583,9 @@ class LoopEvaluator:
         interval grid when fewer than 4 beats are detected. The full recording is
         searched; max_raw_candidates bounds expensive scoring, not enumeration.
         Quality, duration, regional, and family heaps share the final budget.
+
+        When ``silence_top_db`` is configured, the search is restricted to
+        non-silent regions so silent gaps can't produce candidates.
         """
         if sr <= 0:
             raise ValueError("sr must be positive")
@@ -583,6 +594,7 @@ class LoopEvaluator:
 
         # Get beat positions
         beat_times = self._get_beat_times(y, sr)
+        regions = self._active_regions(y)
 
         pool = _LoopCandidatePool(self.max_raw_candidates, self.recurrence_similarity)
         features: _LoopSearchFeatures | None = None
@@ -613,7 +625,8 @@ class LoopEvaluator:
         bar_counts = [1, 2, 4, 8, 16]
 
         if len(beat_times) >= 4:
-            # Beat-grid search: pair beats that are N bars apart
+            # Beat-grid search: pair beats that are N bars apart, with both
+            # endpoints inside the same non-silent region.
             for n_bars in bar_counts:
                 target_dur = n_bars * bar_duration
                 if (
@@ -623,18 +636,22 @@ class LoopEvaluator:
                     continue
                 # Tolerance: 15% of bar duration
                 tol = 0.15 * bar_duration
-                for i, start_t in enumerate(beat_times):
-                    for j in range(
-                        i + 1, len(beat_times)
-                    ):  # pragma: no mutate — j=i+1 is one beat period, always < target-tol (>=0.85 bars), so any start >= i+1 is skipped by the dur check
-                        dur = beat_times[j] - start_t
-                        if dur < target_dur - tol:
-                            continue
-                        if dur > target_dur + tol:
-                            break  # pragma: no mutate — beat_times sorted, so continue re-enters the same check
-                        offer(float(start_t), float(beat_times[j]), n_bars)
+                for region in regions:
+                    region_beats = beat_times[
+                        (beat_times >= region[0] / sr) & (beat_times <= region[1] / sr)
+                    ]
+                    for i, start_t in enumerate(region_beats):
+                        for j in range(
+                            i + 1, len(region_beats)
+                        ):  # pragma: no mutate — j=i+1 is one beat period, always < target-tol (>=0.85 bars), so any start >= i+1 is skipped by the dur check
+                            dur = region_beats[j] - start_t
+                            if dur < target_dur - tol:
+                                continue
+                            if dur > target_dur + tol:
+                                break  # pragma: no mutate — region_beats sorted, so continue re-enters the same check
+                            offer(float(start_t), float(region_beats[j]), n_bars)
         else:
-            # Fallback: fixed-interval grid from BPM
+            # Fallback: fixed-interval grid from BPM inside each region
             logger.info("Fewer than 4 beats detected; using fixed-interval grid")
             for n_bars in bar_counts:
                 target_dur = n_bars * bar_duration
@@ -644,13 +661,30 @@ class LoopEvaluator:
                 ):
                     continue
                 step = bar_duration  # step by 1 bar
-                start_t = 0.0
-                while start_t + target_dur <= audio_duration:
-                    end_t = start_t + target_dur
-                    offer(start_t, end_t, n_bars)
-                    start_t += step
+                for region in regions:
+                    start_t = region[0] / sr
+                    region_end = region[1] / sr
+                    while start_t + target_dur <= region_end:
+                        end_t = start_t + target_dur
+                        offer(start_t, end_t, n_bars)
+                        start_t += step
 
         return pool.retained()
+
+    def _active_regions(self, y: np.ndarray) -> list[tuple[int, int]]:
+        """Non-silent sample ranges to search, or the whole file when disabled.
+
+        Falls back to the full file when no active region is found so a fully
+        quiet input still behaves like an unchunked search.
+        """
+        if self.silence_top_db is None or len(y) == 0:
+            return [(0, len(y))]
+        try:
+            intervals = librosa.effects.split(y, top_db=self.silence_top_db)
+        except (RuntimeError, ValueError, librosa.ParameterError):
+            return [(0, len(y))]
+        regions = [(int(start), int(end)) for start, end in intervals if end > start]
+        return regions or [(0, len(y))]
 
     # ------------------------------------------------------------------
     # Scoring

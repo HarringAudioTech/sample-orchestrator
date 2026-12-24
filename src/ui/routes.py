@@ -2,8 +2,10 @@
 UI routes for the Sample Orchestrator using FastAPI and SQLModel.
 """
 
+import asyncio
 import json
 import logging
+import math
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -18,11 +20,12 @@ from fastapi import (
     status,
 )
 from fastapi import File as FastAPIFile
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from sqlmodel import Session, select
 
 from src.core.loop_orchestrator import LoopOrchestrator
+from src.core.project import Project as CoreProject
 from src.core.project_manager import ProjectManager
 from src.core.stage_runner import STAGE_REGISTRY
 from src.core.workflows import WORKFLOW_REGISTRY
@@ -169,6 +172,47 @@ async def import_project_audio_ui(
     )
 
 
+@ui_router.post("/projects/{project_id}/import_audio")
+async def import_project_audio_submit(
+    project_id: int,
+    request: Request,
+    name: str = Form(...),
+    file: UploadFile = FastAPIFile(...),
+    db: Session = Depends(get_db),
+):
+    """Handles the audio import form: saves the upload and redirects back."""
+    project = db.get(ProjectModel, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    project_upload_dir = Path(f"data/uploads/project_{project_id}")
+    project_upload_dir.mkdir(parents=True, exist_ok=True)
+
+    file_path = project_upload_dir / Path(file.filename).name
+    file_path.write_bytes(await file.read())
+
+    try:
+        core_proj = CoreProject(project_id=project_id, db_session=db)
+        recording = core_proj.add_recording(file_path=str(file_path), name=name)
+    except ValueError as e:
+        file_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception:
+        file_path.unlink(missing_ok=True)
+        raise
+
+    return RedirectResponse(
+        url=str(
+            request.url_for(
+                "view_recording",
+                project_id=project_id,
+                recording_id=recording.id,
+            )
+        ),
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
 @ui_router.get("/projects/{project_id}/loop_generation", response_class=HTMLResponse)
 async def loop_generation_ui(
     project_id: int, request: Request, db: Session = Depends(get_db)
@@ -205,8 +249,8 @@ async def run_loop_generation(
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
 
-    orchestrator = LoopOrchestrator(db)
     try:
+        orchestrator = LoopOrchestrator(db)
         orchestrator.capture_loop_batch_with_config(
             project_id=project_id,
             batch_label=batch_label,
@@ -483,7 +527,67 @@ def _param_kind(value: Any) -> str:
         return "float"
     if isinstance(value, str):
         return "str"
+    if value is None:
+        return "none"
+    if isinstance(value, dict):
+        return "dict"
+    try:
+        json.dumps(value)
+    except (TypeError, ValueError):
+        return "readonly"
     return "json"
+
+
+def _seed_stage_defaults(name: str, value: Any) -> Any:
+    """Expand dict params recursively, seeding empty dicts from same-named stages.
+
+    Stages like ``intelligent_slicing`` expose pass-through dicts keyed by
+    sub-stage name with empty defaults. Seeding them with the registered
+    stage's ``default_params`` makes every nested key editable; the runtime
+    merge is unaffected since it applies the same defaults.
+    """
+    if not isinstance(value, dict):
+        return value
+    if not value and name in STAGE_REGISTRY:
+        try:
+            value = dict(STAGE_REGISTRY[name]().default_params)
+        except Exception:  # noqa: BLE001 - a bad stage shouldn't break the page
+            logger.warning("Could not read default params for sub-stage '%s'", name)
+    return {key: _seed_stage_defaults(key, val) for key, val in value.items()}
+
+
+def _param_schema(stage_info: dict) -> dict:
+    """Effective stage params with nested dicts expanded for editing."""
+    return {
+        pname: _seed_stage_defaults(pname, pvalue)
+        for pname, pvalue in _effective_stage_params(stage_info).items()
+    }
+
+
+def _param_spec(name: str, value: Any, field: str) -> dict:
+    """Widget spec for one param; dict values recurse into typed leaf fields.
+
+    ``field`` is the dotted form field name, e.g.
+    ``param_2_loop_detection.min_score``.
+    """
+    kind = _param_kind(value)
+    spec = {"name": name, "kind": kind, "field": field}
+    if kind == "dict":
+        spec["fields"] = [
+            _param_spec(key, val, f"{field}.{key}") for key, val in value.items()
+        ]
+    elif kind == "readonly":
+        # Show a stable name for callables/objects, not a memory address.
+        qualname = getattr(value, "__qualname__", None)
+        module = getattr(value, "__module__", None)
+        if qualname:
+            spec["value"] = f"{module}.{qualname}" if module else qualname
+        else:
+            spec["value"] = str(value)
+    else:
+        spec["value"] = value
+        spec["json"] = json.dumps(value, default=str)
+    return spec
 
 
 def _effective_stage_params(stage_info: dict) -> dict:
@@ -507,13 +611,8 @@ def _workflow_config(workflow) -> list[dict]:
     stages = []
     for idx, stage_info in enumerate(workflow.stages_definition):
         params = [
-            {
-                "name": pname,
-                "kind": _param_kind(pvalue),
-                "value": pvalue,
-                "json": json.dumps(pvalue, default=str),
-            }
-            for pname, pvalue in _effective_stage_params(stage_info).items()
+            _param_spec(pname, pvalue, f"param_{idx}_{pname}")
+            for pname, pvalue in _param_schema(stage_info).items()
         ]
         stages.append(
             {"index": idx, "stage_name": stage_info["stage_name"], "params": params}
@@ -521,45 +620,423 @@ def _workflow_config(workflow) -> list[dict]:
     return stages
 
 
+def _coerce_param_field(raw: str, kind: str) -> Any:
+    """Coerce a posted leaf field to the type implied by its default."""
+    if kind == "int":
+        return int(raw)
+    if kind == "float":
+        return float(raw)
+    if kind == "str":
+        return str(raw)
+    if kind == "none":
+        try:
+            return json.loads(raw)
+        except ValueError:
+            return raw
+    return json.loads(raw)
+
+
+def _collect_param_fields(schema: dict, prefix: str, form) -> dict:
+    """Build a param dict from posted fields, mirroring the schema's nesting.
+
+    ``prefix`` ends in the separator for this level: ``param_{idx}_`` at the
+    top, then a trailing dot for nested dict keys.
+    """
+    params: dict = {}
+    for key, default in schema.items():
+        kind = _param_kind(default)
+        field = f"{prefix}{key}"
+        if kind == "dict":
+            nested = _collect_param_fields(default, f"{field}.", form)
+            if nested:
+                params[key] = nested
+        elif kind == "readonly":
+            continue
+        elif kind == "bool":
+            params[key] = form.get(field) is not None
+        else:
+            raw = form.get(field)
+            if raw is None or raw == "":
+                continue
+            params[key] = _coerce_param_field(raw, kind)
+    return params
+
+
 def _parse_param_overrides(form, workflow) -> dict[str, dict]:
     """Coerce posted workflow param fields into stage_param_overrides.
 
-    Field names are ``param_{stage_index}_{param_name}``; values are coerced
-    to the type of the effective default (checkbox absent means False).
+    Field names are ``param_{stage_index}_{param_name}`` with nested dict
+    keys joined by dots; values are coerced to the type of the effective
+    default (checkbox absent means False, read-only fields are skipped).
     """
     overrides: dict[str, dict] = {}
     stages_definition = getattr(workflow, "stages_definition", None) or []
     for idx, stage_info in enumerate(stages_definition):
-        stage_params: dict = {}
-        for pname, default in _effective_stage_params(stage_info).items():
-            field = f"param_{idx}_{pname}"
-            kind = _param_kind(default)
-            if kind == "bool":
-                stage_params[pname] = form.get(field) is not None
-                continue
-            raw = form.get(field)
-            if raw is None or raw == "":
-                continue
-            try:
-                if kind == "int":
-                    stage_params[pname] = int(raw)
-                elif kind == "float":
-                    stage_params[pname] = float(raw)
-                elif kind == "str":
-                    stage_params[pname] = str(raw)
-                else:
-                    stage_params[pname] = json.loads(raw)
-            except (TypeError, ValueError):
-                raise HTTPException(
-                    status_code=422,
-                    detail=(
-                        f"Invalid value for '{pname}' "
-                        f"(stage '{stage_info['stage_name']}')"
-                    ),
-                )
+        try:
+            stage_params = _collect_param_fields(
+                _param_schema(stage_info), f"param_{idx}_", form
+            )
+        except (TypeError, ValueError):
+            raise HTTPException(
+                status_code=422,
+                detail=f"Invalid parameter value (stage '{stage_info['stage_name']}')",
+            )
         if stage_params:
             overrides[str(idx)] = stage_params
     return overrides
+
+
+def _guided_loop_params(form: Any, bpm: float) -> dict[str, Any]:
+    """Translate musical intent into the existing planner's second-based settings."""
+    try:
+        minimum = int(form.get("loop_min_bars", "1"))
+        maximum = int(form.get("loop_max_bars", "4"))
+        count = int(form.get("loop_count", "12"))
+        score = {"explore": 0.15, "balanced": 0.3, "strict": 0.6}[
+            form.get("loop_selectivity", "balanced")
+        ]
+        silence = {"keep": 60.0, "balanced": 40.0, "strong": 25.0}[
+            form.get("loop_silence", "balanced")
+        ]
+        if minimum not in (1, 2, 4) or maximum not in (1, 2, 4):
+            raise ValueError
+        if minimum > maximum or not 1 <= count <= 50:
+            raise ValueError
+        if not math.isfinite(bpm) or bpm <= 0:
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(status_code=422, detail="Invalid guided loop settings")
+    bar_seconds = 240.0 / bpm
+    return {
+        "one_shot_detection": {"enabled": False},
+        "loop_detection": {
+            "enabled": True,
+            "min_loop_length": minimum * bar_seconds,
+            "max_loop_length": maximum * bar_seconds,
+            "max_candidates": count,
+            "min_score": score,
+            "silence_top_db": silence,
+        },
+    }
+
+
+def _source_overview(file_path: str) -> dict[str, Any]:
+    """Read source waveform and RMS at the planner's native analysis rate."""
+    import audioread
+    import librosa
+    import numpy as np
+
+    from src.core.loop_evaluator import LoopEvaluator
+
+    try:
+        audio, sr = librosa.load(file_path, sr=None, mono=True)
+        if not len(audio) or not np.isfinite(audio).all():
+            raise ValueError("Empty or non-finite audio")
+        rms = librosa.feature.rms(y=audio)[0]
+        peak = float(np.max(np.abs(audio)))
+        reference = float(np.max(rms))
+        bpm = float(LoopEvaluator._detect_bpm(audio, int(sr)))
+        fallback = not math.isfinite(bpm) or bpm <= 0
+        return {
+            "duration": len(audio) / sr,
+            "sample_rate": int(sr),
+            "bpm": 120.0 if fallback else bpm,
+            "tempo_fallback": fallback,
+            "peak": peak,
+            "rms_reference": reference,
+            "silent": reference < 1e-8,
+            "regions": {
+                name: (
+                    [
+                        [start / sr, end / sr]
+                        for start, end in LoopEvaluator(
+                            silence_top_db=threshold
+                        )._active_regions(audio)
+                    ]
+                    if reference >= 1e-8
+                    else []
+                )
+                for name, threshold in (
+                    ("keep", 60.0),
+                    ("balanced", 40.0),
+                    ("strong", 25.0),
+                )
+            },
+            "waveform": [
+                [float(np.min(part)), float(np.max(part))]
+                for part in np.array_split(audio, min(1200, len(audio)))
+            ],
+            "peaks": [
+                float(np.max(np.abs(part)))
+                for part in np.array_split(audio, min(1200, len(audio)))
+            ],
+            "rms": [
+                float(np.max(part)) for part in np.array_split(rms, min(1200, len(rms)))
+            ],
+        }
+    except (OSError, RuntimeError, ValueError, audioread.DecodeError) as exc:
+        logger.warning("Source preview unavailable: %s", exc)
+        raise HTTPException(status_code=422, detail="Unable to analyze source audio")
+
+
+def _preview_loop_plan(file_path: str, params: dict[str, Any]) -> list[dict]:
+    """Run only the planner, without rendering audio or creating samples."""
+    from src.core.stages.slice_planning_stage import SlicePlanningStage
+
+    slices = SlicePlanningStage().process([], params, {"file_path": file_path})
+    return [
+        segment
+        for segment in slices
+        if segment.get("metadata", {}).get("source") == "loop_detection"
+    ]
+
+
+def _preview_recording(
+    db: Session, project_id: int, recording_id: int
+) -> RecordingModel:
+    """Resolve the source from the database, never from a client-supplied path."""
+    project = db.get(ProjectModel, project_id)
+    recording = db.get(RecordingModel, recording_id)
+    if not project or not recording or recording.project_id != project_id:
+        raise HTTPException(status_code=404, detail="Recording not found")
+    if not Path(recording.file_path).is_file():
+        raise HTTPException(status_code=404, detail="Source audio not found")
+    return recording
+
+
+@ui_router.get("/projects/{project_id}/recordings/{recording_id}/source")
+def recording_source_audio(
+    project_id: int, recording_id: int, db: Session = Depends(get_db)
+) -> FileResponse:
+    """Stream the original recording for non-destructive auditioning."""
+    recording = _preview_recording(db, project_id, recording_id)
+    return FileResponse(recording.file_path)
+
+
+@ui_router.get("/projects/{project_id}/recordings/{recording_id}/overview")
+async def recording_source_overview(
+    project_id: int, recording_id: int, db: Session = Depends(get_db)
+) -> dict[str, Any]:
+    """Analyze the source before planning so settings have visual context."""
+    recording = _preview_recording(db, project_id, recording_id)
+    return await asyncio.to_thread(_source_overview, recording.file_path)
+
+
+@ui_router.post("/projects/{project_id}/recordings/{recording_id}/plan")
+async def preview_recording_plan(
+    project_id: int,
+    recording_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Return proposed loops for review without running the rendering workflow."""
+    from src.ui.loop_audition import store_plan
+
+    recording = _preview_recording(db, project_id, recording_id)
+    form = await request.form()
+    overview = await asyncio.to_thread(_source_overview, recording.file_path)
+    if form.get("processing_mode") == "advanced":
+        workflow_cls = WORKFLOW_REGISTRY["sample_pack_workflow"]
+        workflow = workflow_cls(db)
+        overrides = _parse_param_overrides(form, workflow)
+        params = overrides.get("2", {})
+    else:
+        params = _guided_loop_params(form, overview["bpm"])
+    slices = (
+        await asyncio.to_thread(_preview_loop_plan, recording.file_path, params)
+        if not overview.get("silent")
+        else []
+    )
+    plan_token = await asyncio.to_thread(store_plan, recording, slices) if slices else None
+    return {
+        "slices": slices,
+        "plan_token": plan_token,
+        "bpm": overview["bpm"],
+        "silent": overview.get("silent", False),
+    }
+
+
+def _waveform_window(file_path: str, start: float, end: float) -> dict[str, Any]:
+    """Read actual source detail for a zoomed timeline, not enlarged overview pixels."""
+    import librosa
+    import numpy as np
+
+    if not all(math.isfinite(value) for value in (start, end)) or not (
+        0 <= start < end and end - start <= 3600
+    ):
+        raise ValueError("Invalid waveform window")
+    audio, sr = librosa.load(
+        file_path, sr=None, mono=True, offset=start, duration=end - start
+    )
+    if not len(audio):
+        raise ValueError("Waveform window is outside the recording")
+    return {
+        "start": start,
+        "end": start + len(audio) / sr,
+        "waveform": [
+            [float(np.min(part)), float(np.max(part))]
+            for part in np.array_split(audio, min(1600, len(audio)))
+        ],
+    }
+
+
+@ui_router.get("/projects/{project_id}/recordings/{recording_id}/waveform")
+async def recording_waveform_window(
+    project_id: int,
+    recording_id: int,
+    start: float,
+    end: float,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Supply source-resolution waveform detail when navigating the timeline."""
+    recording = _preview_recording(db, project_id, recording_id)
+    try:
+        return await asyncio.to_thread(
+            _waveform_window, recording.file_path, start, end
+        )
+    except (OSError, RuntimeError, ValueError):
+        raise HTTPException(status_code=422, detail="Unable to read waveform window")
+
+
+def _source_regions(file_path: str, threshold: float | None) -> list[list[float]]:
+    """Expose the planner's exact active source intervals for advanced settings."""
+    import librosa
+    import numpy as np
+
+    from src.core.loop_evaluator import LoopEvaluator
+
+    if threshold is not None and (
+        not math.isfinite(threshold) or not 0 <= threshold <= 120
+    ):
+        raise ValueError("Silence threshold must be between 0 and 120 dB")
+    audio, sr = librosa.load(file_path, sr=None, mono=True)
+    if not len(audio) or float(np.max(np.abs(audio))) < 1e-8:
+        return []
+    return [
+        [start / sr, end / sr]
+        for start, end in LoopEvaluator(silence_top_db=threshold)._active_regions(audio)
+    ]
+
+
+@ui_router.get("/projects/{project_id}/recordings/{recording_id}/regions")
+async def recording_active_regions(
+    project_id: int,
+    recording_id: int,
+    top_db: float = 40.0,
+    enabled: bool = True,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Show actual planner exclusions instead of making the user interpret thresholds."""
+    recording = _preview_recording(db, project_id, recording_id)
+    try:
+        regions = await asyncio.to_thread(
+            _source_regions, recording.file_path, top_db if enabled else None
+        )
+    except (OSError, RuntimeError, ValueError):
+        raise HTTPException(status_code=422, detail="Unable to analyze quiet passages")
+    return {"regions": regions}
+
+
+def _audition_settings(form: Any, db: Session) -> dict[str, Any]:
+    """Resolve the same slicing settings used by loop production."""
+    if form.get("processing_mode") == "advanced":
+        workflow = WORKFLOW_REGISTRY["sample_pack_workflow"](db)
+        return _parse_param_overrides(form, workflow).get("4", {})
+    treatments = {"natural": 0.0, "smooth": 10.0, "soft": 30.0}
+    try:
+        crossfade = treatments[form.get("loop_seam", "smooth")]
+    except KeyError:
+        raise HTTPException(status_code=422, detail="Unknown seam treatment")
+    return {"loop_crossfade_ms": crossfade}
+
+
+@ui_router.post("/projects/{project_id}/recordings/{recording_id}/audition")
+async def render_recording_audition(
+    project_id: int,
+    recording_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Render the actual export artifact for continuous loop audition."""
+    from src.ui.loop_audition import render_audition
+
+    recording = _preview_recording(db, project_id, recording_id)
+    form = await request.form()
+    settings = _audition_settings(form, db)
+    try:
+        manifest = await asyncio.to_thread(
+            render_audition,
+            recording.file_path,
+            project_id,
+            recording_id,
+            float(form.get("start", "")),
+            float(form.get("end", "")),
+            settings,
+            form.get("plan_token") or None,
+            int(form.get("candidate_index", "0")),
+        )
+    except (OSError, RuntimeError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    return {
+        "token": manifest["token"],
+        "metadata": manifest["metadata"],
+        "audio_url": str(
+            request.url_for(
+                "recording_audition_audio",
+                project_id=project_id,
+                recording_id=recording_id,
+                token=manifest["token"],
+            )
+        ),
+    }
+
+
+@ui_router.get("/projects/{project_id}/recordings/{recording_id}/audition/{token}")
+def recording_audition_audio(
+    project_id: int,
+    recording_id: int,
+    token: str,
+    db: Session = Depends(get_db),
+) -> FileResponse:
+    """Stream only a rendered WAV owned by this source recording."""
+    from src.ui.loop_audition import audition_asset
+
+    recording = _preview_recording(db, project_id, recording_id)
+    try:
+        path, _ = audition_asset(recording, token)
+    except (OSError, ValueError):
+        raise HTTPException(
+            status_code=404, detail="Audition unavailable; render it again"
+        )
+    return FileResponse(str(path), media_type="audio/wav")
+
+
+@ui_router.post("/projects/{project_id}/recordings/{recording_id}/accept-loops")
+def accept_recording_loops(
+    project_id: int,
+    recording_id: int,
+    request: Request,
+    tokens: list[str] = Form(...),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Create review samples from the exact audition artifacts without replanning."""
+    from src.ui.loop_audition import accept_auditions
+
+    recording = _preview_recording(db, project_id, recording_id)
+    try:
+        ids = accept_auditions(db, recording, tokens)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    return {
+        "sample_ids": ids,
+        "redirect_url": str(
+            request.url_for(
+                "view_recording",
+                project_id=project_id,
+                recording_id=recording_id,
+            )
+        ),
+    }
 
 
 @ui_router.get(
@@ -634,6 +1111,14 @@ async def process_recording_submit(
     workflow = workflow_cls(db) if _takes_session(workflow_cls) else workflow_cls()
 
     form = await request.form()
+    if (
+        workflow_name == "sample_pack_workflow"
+        and form.get("processing_mode") == "guided"
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="Find loops, then create the selected rendered auditions. Guided loops are never replanned during export.",
+        )
     param_overrides = _parse_param_overrides(form, workflow)
 
     output_dir = f"data/samples/project_{project_id}/recording_{recording_id}"

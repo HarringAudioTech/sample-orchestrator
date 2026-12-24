@@ -117,6 +117,103 @@ class TestAudioImport:
 
 
 class TestProcessingFlow:
+    @pytest.mark.parametrize("width", [320, 390, 768, 1280])
+    def test_guided_loop_workbench(
+        self, page: Page, live_server, created_project, uploaded_recording, width
+    ):
+        """Real processed audio repeats, edits re-render, and export preserves the bytes."""
+        page.set_viewport_size({"width": width, "height": 900})
+        base = (
+            f"{live_server}/projects/{created_project}/recordings/{uploaded_recording}"
+        )
+        page.add_init_script("""
+            window.actualLoopSources = [];
+            const originalCreate = AudioContext.prototype.createBufferSource;
+            AudioContext.prototype.createBufferSource = function(...args) {
+                const source = originalCreate.apply(this, args);
+                source.actualEnded = false;
+                source.addEventListener('ended', () => { source.actualEnded = true; });
+                window.actualLoopSources.push(source);
+                return source;
+            };
+        """)
+        page.goto(f"{base}/process")
+        expect(page.locator("#processing_mode")).to_have_value("guided")
+        expect(page.locator("#loop_max_bars")).to_have_value("4")
+        expect(page.locator("#preview-plan")).to_be_enabled(timeout=60000)
+        expect(page.locator("#source-waveform path")).to_have_count(1)
+        expect(page.locator("#region-summary")).to_contain_text(
+            "excluded automatically"
+        )
+        page.click("#preview-plan")
+        expect(page.locator("#plan-status")).to_contain_text(
+            "No loops found", timeout=60000
+        )
+        page.route(
+            "**/plan",
+            lambda route: route.fulfill(
+                json={
+                    "slices": [
+                        {
+                            "start_time": 0.02,
+                            "end_time": 0.2,
+                            "metadata": {
+                                "confidence": 0.8,
+                                "issues": ["Test seam warning"],
+                            },
+                        }
+                    ]
+                }
+            ),
+        )
+        page.click("#preview-plan")
+        expect(page.locator("#source-waveform [data-candidate]")).to_have_count(1)
+        page.get_by_role("button", name="Audition loop 1").click()
+        transport = page.locator("#loop-transport")
+        expect(transport).to_have_attribute("data-looping", "true", timeout=30000)
+        page.wait_for_function(
+            "Number(document.getElementById('loop-transport').dataset.pass) >= 3"
+        )
+        assert page.evaluate(
+            "window.actualLoopSources.length === 1 && window.actualLoopSources[0].loop && !window.actualLoopSources[0].actualEnded && window.actualLoopSources[0].loopEnd === window.actualLoopSources[0].buffer.duration"
+        )
+        expect(page.locator("#rendered-seam polyline")).to_have_count(1)
+        expect(page.locator("#planned-slices")).to_contain_text("Test seam warning")
+        first_token = transport.get_attribute("data-render-token")
+        start = page.get_by_role("slider", name="Loop start", exact=True)
+        start.focus()
+        start.press("ArrowRight")
+        expect(page.locator("#planned-slices")).to_contain_text("boundaries edited")
+        expect(transport).not_to_have_attribute(
+            "data-render-token", first_token, timeout=30000
+        )
+        expect(transport).to_have_attribute("data-looping", "true")
+        edited_token = transport.get_attribute("data-render-token")
+        page.select_option("#loop-seam", "soft")
+        expect(transport).not_to_have_attribute(
+            "data-render-token", edited_token, timeout=30000
+        )
+        expect(transport).to_have_attribute("data-looping", "true")
+        token = transport.get_attribute("data-render-token")
+        actual_audio = httpx.get(f"{base}/audition/{token}").content
+        page.click("#hear-seam")
+        expect(transport).to_have_attribute("data-looping", "true")
+        assert transport.get_attribute("data-render-token") == token
+        page.click("#stop-loop")
+        expect(transport).to_have_attribute("data-looping", "false")
+        assert page.evaluate(
+            "document.documentElement.scrollWidth <= window.innerWidth"
+        )
+        with page.expect_response("**/accept-loops") as accepted:
+            page.get_by_role("button", name="Create selected loops for review").click()
+        assert accepted.value.status == 200
+        page.wait_for_url("**/recordings/*")
+        samples = page.locator('a[href*="/samples/"]')
+        expect(samples).to_have_count(1)
+        sample_url = samples.first.get_attribute("href")
+        exported = httpx.get(f"{sample_url}/audio")
+        assert exported.content == actual_audio
+
     def test_process_page_and_workflow_run(
         self, page: Page, live_server, created_project, uploaded_recording
     ):
@@ -129,6 +226,7 @@ class TestProcessingFlow:
         expect(select).to_be_visible()
         select.select_option(value="sample_pack_workflow")
 
+        page.select_option("#processing_mode", value="advanced")
         page.click('button[type="submit"]:has-text("Run Workflow")')
 
         # Redirects to the recording page which lists produced samples

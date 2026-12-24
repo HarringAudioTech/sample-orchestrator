@@ -54,6 +54,48 @@
 </div>
 {% endmacro %}
 
+{% macro param_field(param, id_prefix) %}
+{# Render one workflow param spec; dict params recurse into typed leaf inputs. #}
+{% set field_id = id_prefix ~ '_' ~ param.field %}
+<div class="field mb-3">
+    {% if param.kind == 'dict' %}
+    <fieldset class="nested-params border border-base-200 rounded-box p-3 pl-4">
+        <legend class="font-mono text-xs px-1">{{ param.name }}</legend>
+        {% if param.fields %}
+            {% for child in param.fields %}
+            {{ param_field(child, id_prefix) }}
+            {% endfor %}
+        {% else %}
+            <p class="text-base-content/70 text-sm">No configurable keys.</p>
+        {% endif %}
+    </fieldset>
+    {% elif param.kind == 'bool' %}
+    <label class="label cursor-pointer justify-start gap-3" for="{{ field_id }}">
+        <input type="checkbox" class="checkbox" id="{{ field_id }}" name="{{ param.field }}" {% if param.value %}checked{% endif %}>
+        <span>{{ param.name }}</span>
+    </label>
+    {% elif param.kind == 'int' %}
+    <label for="{{ field_id }}">{{ param.name }}:</label>
+    <input type="number" step="1" class="w-full" id="{{ field_id }}" name="{{ param.field }}" value="{{ param.value }}">
+    {% elif param.kind == 'float' %}
+    <label for="{{ field_id }}">{{ param.name }}:</label>
+    <input type="number" step="any" class="w-full" id="{{ field_id }}" name="{{ param.field }}" value="{{ param.value }}">
+    {% elif param.kind == 'str' %}
+    <label for="{{ field_id }}">{{ param.name }}:</label>
+    <input type="text" class="w-full" id="{{ field_id }}" name="{{ param.field }}" value="{{ param.value }}">
+    {% elif param.kind == 'none' %}
+    <label for="{{ field_id }}">{{ param.name }} <span class="text-base-content/60">(empty = None)</span>:</label>
+    <input type="text" class="w-full" id="{{ field_id }}" name="{{ param.field }}" value="" placeholder="None">
+    {% elif param.kind == 'readonly' %}
+    <label for="{{ field_id }}">{{ param.name }} <span class="text-base-content/60">(internal default)</span>:</label>
+    <input type="text" class="w-full font-mono text-xs" id="{{ field_id }}" value="{{ param.value }}" disabled>
+    {% else %}
+    <label for="{{ field_id }}">{{ param.name }} (JSON):</label>
+    <textarea class="w-full font-mono text-xs" id="{{ field_id }}" name="{{ param.field }}" rows="3">{{ param.json }}</textarea>
+    {% endif %}
+</div>
+{% endmacro %}
+
 {% macro select_input(name, options, label=None, selected_value=None, required=False, help_text=None) %}
 <div class="form-control w-full">
     {% if label %}

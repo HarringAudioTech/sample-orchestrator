@@ -28,6 +28,189 @@ def _make_recording(
     return recording
 
 
+class TestGuidedLoopPlanning:
+    def test_guided_controls_render(self, client: TestClient, session: Session):
+        """Sample packs offer musical controls before advanced parameters."""
+        recording = _make_recording(session)
+        html = client.get(
+            f"/projects/{recording.project_id}/recordings/{recording.id}/process"
+        ).text
+        assert "Find loops for review" in html
+        assert 'id="source-waveform"' in html
+        assert "Advanced stage parameters" in html
+        assert 'name="loop_max_bars"' in html
+
+    def test_preview_missing_recording(self, client: TestClient):
+        """Preview cannot access a recording outside its project."""
+        assert client.post("/projects/999/recordings/999/plan").status_code == 404
+
+    def test_source_and_plan(
+        self, client: TestClient, session: Session, tmp_path, monkeypatch
+    ):
+        """Preview uses source-owned paths and never creates sample records."""
+        import numpy as np
+        import soundfile as sf
+
+        from src.ui import routes
+
+        recording = _make_recording(session)
+        path = tmp_path / "source.wav"
+        sf.write(path, np.sin(np.arange(22050) * 0.1) * 0.3, 22050)
+        recording.file_path = str(path)
+        session.add(recording)
+        session.commit()
+        base = f"/projects/{recording.project_id}/recordings/{recording.id}"
+        monkeypatch.setattr(
+            "src.core.loop_evaluator.LoopEvaluator._detect_bpm",
+            lambda audio, sr: 120.0,
+        )
+        overview = client.get(f"{base}/overview")
+        assert overview.status_code == 200
+        data = overview.json()
+        assert data["duration"] == 1.0
+        assert data["bpm"] == 120.0
+        assert len(data["peaks"]) == 1200
+        assert data["rms_reference"] > 0
+        assert client.get(f"{base}/source").content.startswith(b"RIFF")
+        captured = {}
+
+        def planner(file_path: str, params: dict) -> list:
+            """Capture planning inputs without rendering samples."""
+            captured.update(path=file_path, params=params)
+            return []
+
+        monkeypatch.setattr(routes, "_preview_loop_plan", planner)
+        response = client.post(f"{base}/plan", data={"loop_selectivity": "strict"})
+        assert response.status_code == 200
+        assert response.json()["slices"] == []
+        assert captured["path"] == str(path)
+        assert captured["params"]["loop_detection"]["min_score"] == 0.6
+        assert (
+            session.query(SampleModel)
+            .filter(SampleModel.recording_id == recording.id)
+            .count()
+            == 0
+        )
+        assert (
+            client.get(f"/projects/999/recordings/{recording.id}/source").status_code
+            == 404
+        )
+        assert (
+            client.post(f"{base}/plan", data={"loop_count": "10000"}).status_code == 422
+        )
+
+    def test_source_errors_and_fallback(
+        self, client: TestClient, session: Session, tmp_path, monkeypatch
+    ):
+        """Missing, unreadable and silent sources have explicit preview behavior."""
+        import librosa
+        import numpy as np
+        import pytest
+        from fastapi import HTTPException
+
+        from src.ui.routes import _source_overview
+
+        recording = _make_recording(session)
+        base = f"/projects/{recording.project_id}/recordings/{recording.id}"
+        assert client.get(f"{base}/overview").status_code == 404
+        monkeypatch.setattr(librosa, "load", lambda *a, **kw: (np.zeros(1024), 22050))
+        monkeypatch.setattr(
+            "src.core.loop_evaluator.LoopEvaluator._detect_bpm", lambda *a: 0.0
+        )
+        result = _source_overview("unused.wav")
+        assert result["tempo_fallback"] is True
+        assert result["bpm"] == 120.0
+        assert result["peak"] == 0.0
+        for audio in (np.array([]), np.array([float("nan")])):
+            monkeypatch.setattr(librosa, "load", lambda *a, **kw: (audio, 22050))
+            with pytest.raises(HTTPException) as error:
+                _source_overview("unused.wav")
+            assert error.value.status_code == 422
+
+    def test_advanced_preview_and_fallback_filter(
+        self, client: TestClient, session: Session, tmp_path, monkeypatch
+    ):
+        """Advanced previews use typed overrides and never invent fallback loops."""
+        from src.core.stages.slice_planning_stage import SlicePlanningStage
+        from src.ui import routes
+
+        recording = _make_recording(session)
+        path = tmp_path / "source.wav"
+        path.write_bytes(b"source")
+        recording.file_path = str(path)
+        session.add(recording)
+        session.commit()
+        monkeypatch.setattr(routes, "_source_overview", lambda path: {"bpm": 120.0})
+        captured = {}
+        segment = {"metadata": {"source": "loop_detection"}}
+
+        def process(self, data, params, context):
+            """Stand in for expensive scoring, preserving planner input checks."""
+            captured.update(params=params, context=context)
+            return [segment, {"metadata": {"source": "full_audio_fallback"}}]
+
+        monkeypatch.setattr(SlicePlanningStage, "process", process)
+        response = client.post(
+            f"/projects/{recording.project_id}/recordings/{recording.id}/plan",
+            data={
+                "processing_mode": "advanced",
+                "param_2_loop_detection.min_score": "0.7",
+                "param_2_loop_detection.enabled": "on",
+            },
+        )
+        assert response.status_code == 200
+        assert response.json()["slices"] == [segment]
+        assert captured["params"]["loop_detection"]["min_score"] == 0.7
+        assert captured["context"] == {"file_path": str(path)}
+
+    def test_guided_submit_cannot_replan_instead_of_exporting_auditions(
+        self, client: TestClient, session: Session, monkeypatch
+    ):
+        """Guided creation must promote rendered artifacts, never run a second plan."""
+        captured = {}
+        workflow_cls = WORKFLOW_REGISTRY["sample_pack_workflow"]
+
+        def run(self, initial_data, initial_data_type, context=None):
+            """Capture the workflow context without rendering audio."""
+            captured.update(context)
+
+        monkeypatch.setattr(workflow_cls, "run", run)
+        recording = _make_recording(session)
+        response = client.post(
+            f"/projects/{recording.project_id}/recordings/{recording.id}/process",
+            data={
+                "workflow_name": "sample_pack_workflow",
+                "processing_mode": "guided",
+                "loop_selectivity": "strict",
+                "param_2_loop_detection.min_score": "0.01",
+            },
+            follow_redirects=False,
+        )
+        assert response.status_code == 422
+        assert "never replanned" in response.json()["detail"]
+        assert captured == {}
+
+    def test_guided_settings_validation(self):
+        """Guided choices translate bars and reject unsupported values."""
+        import pytest
+        from fastapi import HTTPException
+
+        from src.ui.routes import _guided_loop_params
+
+        params = _guided_loop_params({}, 120.0)
+        assert params["one_shot_detection"] == {"enabled": False}
+        assert params["loop_detection"]["min_loop_length"] == 2.0
+        assert params["loop_detection"]["max_loop_length"] == 8.0
+        for form in (
+            {"loop_min_bars": "4", "loop_max_bars": "1"},
+            {"loop_max_bars": "nan"},
+            {"loop_selectivity": "unknown"},
+        ):
+            with pytest.raises(HTTPException) as error:
+                _guided_loop_params(form, 120.0)
+            assert error.value.status_code == 422
+
+
 class TestWorkflowConfigUI:
     def test_process_page_renders_stage_params(
         self, client: TestClient, session: Session
@@ -43,7 +226,9 @@ class TestWorkflowConfigUI:
         assert 'name="param_0_amount"' in html  # noise_reduction float
         assert 'name="param_0_aggressiveness"' in html  # int
         assert 'name="param_3_normalize"' in html  # slicing bool checkbox
-        assert 'name="param_2_loop_detection"' in html  # nested JSON textarea
+        # Nested dict params render as typed leaf inputs, not a JSON blob
+        assert 'name="param_2_loop_detection.min_score"' in html
+        assert 'name="param_2_loop_detection.enabled"' in html
         # One config section per registered workflow
         assert html.count("workflow-config") >= len(WORKFLOW_REGISTRY)
 
@@ -97,10 +282,63 @@ class TestWorkflowConfigUI:
             "label": "hello",
         }
 
+    def test_process_submit_passes_nested_param_overrides(
+        self, client: TestClient, session: Session, monkeypatch
+    ):
+        """Dotted nested fields rebuild dict params with typed values."""
+        captured = {}
+
+        class DummyWorkflow(BaseWorkflow):
+            @property
+            def name(self):
+                return "dummy_nested"
+
+            @property
+            def description(self):
+                return "dummy"
+
+            @property
+            def stages_definition(self):
+                return [
+                    {
+                        "stage_name": "x",
+                        "params": {
+                            "options": {
+                                "a": 1,
+                                "b": True,
+                                "c": "x",
+                                "deep": {"d": 0.5},
+                            }
+                        },
+                    }
+                ]
+
+            def run(self, initial_data, initial_data_type, context=None):
+                captured["context"] = context
+
+        monkeypatch.setitem(WORKFLOW_REGISTRY, "dummy_nested", DummyWorkflow)
+        recording = _make_recording(session)
+        response = client.post(
+            f"/projects/{recording.project_id}/recordings/{recording.id}/process",
+            data={
+                "workflow_name": "dummy_nested",
+                "param_0_options.a": "5",
+                "param_0_options.c": "y",
+                "param_0_options.deep.d": "1.5",
+                # b checkbox intentionally unchecked -> False
+            },
+            follow_redirects=False,
+        )
+        assert response.status_code == 303
+        overrides = captured["context"]["stage_param_overrides"]
+        assert overrides == {
+            "0": {"options": {"a": 5, "b": False, "c": "y", "deep": {"d": 1.5}}}
+        }
+
     def test_process_submit_rejects_bad_json_param(
         self, client: TestClient, session: Session, monkeypatch
     ):
-        """Invalid JSON in a dict/list param yields 422."""
+        """A value that fails coercion for a nested leaf yields 422."""
 
         class DummyWorkflow(BaseWorkflow):
             @property
@@ -122,7 +360,7 @@ class TestWorkflowConfigUI:
         recording = _make_recording(session)
         response = client.post(
             f"/projects/{recording.project_id}/recordings/{recording.id}/process",
-            data={"workflow_name": "dummy_json", "param_0_options": "{not json"},
+            data={"workflow_name": "dummy_json", "param_0_options.a": "{not int"},
         )
         assert response.status_code == 422
 
