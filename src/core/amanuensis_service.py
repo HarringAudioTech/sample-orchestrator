@@ -14,11 +14,19 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
-from amanuensis.ir import ControlEvent, NoteEvent, Part, RationalSpan, ScoreIR
-from amanuensis.services.export_service import ExportService
+try:
+    # Amanuensis imports (optional dependency — temporarily removed while
+    # the library is being stabilized for a version bump)
+    from amanuensis.ir import ControlEvent, NoteEvent, Part, RationalSpan, ScoreIR
+    from amanuensis.services.export_service import ExportService
+    from amanuensis.services.render_service import RenderService
 
-# Amanuensis imports
-from amanuensis.services.render_service import RenderService
+    AMANUENSIS_AVAILABLE = True
+except ImportError:
+    ControlEvent = NoteEvent = Part = RationalSpan = ScoreIR = None
+    ExportService = RenderService = None
+    AMANUENSIS_AVAILABLE = False
+
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -26,6 +34,7 @@ from src.core.project_manager import ProjectManager
 from src.database.models import MidiCaptureSessionModel, MidiDeviceModel, MidiFileModel
 
 logger = logging.getLogger(__name__)
+
 
 class AmanuensisService:
     """
@@ -40,15 +49,19 @@ class AmanuensisService:
             db (Session): The SQLAlchemy database session.
         """
         self.db = db
-        self.render_svc = RenderService()
-        self.export_svc = ExportService()
+        self.render_svc = RenderService() if AMANUENSIS_AVAILABLE else None
+        self.export_svc = ExportService() if AMANUENSIS_AVAILABLE else None
+
+    def _require_amanuensis(self) -> None:
+        if not AMANUENSIS_AVAILABLE:
+            raise RuntimeError(
+                "Amanuensis integration is disabled: the 'amanuensis' package "
+                "is not installed. Re-enable the dependency in pyproject.toml "
+                "to use MIDI generation features."
+            )
 
     def generate_monophonic_loop(
-        self,
-        project_id: int,
-        label: str,
-        engine_id: str = "bass",
-        **kwargs
+        self, project_id: int, label: str, engine_id: str = "bass", **kwargs
     ) -> dict[str, Any]:
         """
         Generates a monophonic MIDI loop.
@@ -65,11 +78,7 @@ class AmanuensisService:
         return self._render_and_save(project_id, label, engine_id, **kwargs)
 
     def generate_polyphonic_loop(
-        self,
-        project_id: int,
-        label: str,
-        engine_id: str = "kapellmeister",
-        **kwargs
+        self, project_id: int, label: str, engine_id: str = "kapellmeister", **kwargs
     ) -> dict[str, Any]:
         """
         Generates a polyphonic MIDI loop.
@@ -92,7 +101,7 @@ class AmanuensisService:
         engine_id: str,
         count: int = 4,
         base_seed: int = 42,
-        **kwargs
+        **kwargs,
     ) -> list[dict[str, Any]]:
         """
         Generates a set of variations for a MIDI loop.
@@ -108,11 +117,16 @@ class AmanuensisService:
         Returns:
             List[Dict[str, Any]]: List of metadata for each generated variation.
         """
+        self._require_amanuensis()
         variations = []
         for i in range(count):
             var_label = f"{label}_var{i+1}"
             var_seed = base_seed + i
-            variations.append(self._render_and_save(project_id, var_label, engine_id, seed=var_seed, **kwargs))
+            variations.append(
+                self._render_and_save(
+                    project_id, var_label, engine_id, seed=var_seed, **kwargs
+                )
+            )
         return variations
 
     def _get_midi_dir(self, project_id: int) -> Path:
@@ -140,21 +154,32 @@ class AmanuensisService:
         loop_strict: bool = True,
         max_tweak_passes: int = 2,
         min_loop_fitness: float = 0.7,
-        export_options: dict[str, Any] | None = None
+        export_options: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """
         Internal method to render MIDI and save it to disk and DB.
         """
+        self._require_amanuensis()
         duration_beats = self._bars_to_beats(bars, meter)
         loop_dur = Fraction(duration_beats, 4)
 
-        best_score: ScoreIR | None = None  # pragma: no mutate - annotation not evaluated at runtime
-        best_fitness = -1.0  # pragma: no mutate - any sentinel < 0 is equivalent; fitness >= 0 always replaces it on first attempt
-        best_dropped = 0  # pragma: no mutate - overwritten on first attempt before any read
-        best_clipped = 0  # pragma: no mutate - overwritten on first attempt before any read
+        best_score: ScoreIR | None = (
+            None  # pragma: no mutate - annotation not evaluated at runtime
+        )
+        best_fitness = (
+            -1.0
+        )  # pragma: no mutate - any sentinel < 0 is equivalent; fitness >= 0 always replaces it on first attempt
+        best_dropped = (
+            0  # pragma: no mutate - overwritten on first attempt before any read
+        )
+        best_clipped = (
+            0  # pragma: no mutate - overwritten on first attempt before any read
+        )
         final_attempts = 0
 
-        logger.info(f"Generating MIDI loop '{label}' with engine '{engine_id}' for project {project_id}")
+        logger.info(
+            f"Generating MIDI loop '{label}' with engine '{engine_id}' for project {project_id}"
+        )
 
         for attempt in range(1 + max_tweak_passes):
             attempt_seed = seed + attempt * 1000
@@ -169,7 +194,7 @@ class AmanuensisService:
                     tempo=tempo,
                     duration_beats=duration_beats,
                     seed=attempt_seed,
-                    chords=chords
+                    chords=chords,
                 )
 
                 dropped = 0
@@ -190,17 +215,21 @@ class AmanuensisService:
                 if fitness >= min_loop_fitness:
                     break
             except Exception as e:
-                logger.error(f"Error during Amanuensis rendering attempt {attempt}: {e}")
+                logger.error(
+                    f"Error during Amanuensis rendering attempt {attempt}: {e}"
+                )
                 if attempt == max_tweak_passes and best_score is None:
                     raise
 
         if best_score is None:
-            raise RuntimeError(f"Failed to generate MIDI loop '{label}' after {final_attempts} attempts.")
+            raise RuntimeError(
+                f"Failed to generate MIDI loop '{label}' after {final_attempts} attempts."
+            )
 
         # Export to file
         midi_dir = self._get_midi_dir(project_id)
         filename = f"{label}_s{seed}.mid"
-        
+
         # Default HW export settings adapted from batch_loops.py
         hw_export = {
             "uniform_velocity": 100,
@@ -220,12 +249,16 @@ class AmanuensisService:
         # Save to Database
         try:
             # 1. Ensure "Amanuensis" device exists
-            amanuensis_device = self.db.query(MidiDeviceModel).filter(MidiDeviceModel.name == "Amanuensis").first()
+            amanuensis_device = (
+                self.db.query(MidiDeviceModel)
+                .filter(MidiDeviceModel.name == "Amanuensis")
+                .first()
+            )
             if not amanuensis_device:
                 amanuensis_device = MidiDeviceModel(
-                    name="Amanuensis", 
+                    name="Amanuensis",
                     description="Internal generative MIDI engine",
-                    is_available=True
+                    is_available=True,
                 )
                 self.db.add(amanuensis_device)
                 self.db.flush()
@@ -238,7 +271,7 @@ class AmanuensisService:
                 name=session_name,
                 status="completed",
                 start_time=datetime.now(UTC),
-                end_time=datetime.now(UTC)
+                end_time=datetime.now(UTC),
             )
             self.db.add(session)
             self.db.flush()
@@ -247,17 +280,19 @@ class AmanuensisService:
             midi_path = midi_dir / filename
             with open(midi_path, "rb") as f:
                 midi_data = f.read()
-                
+
             midi_file_record = MidiFileModel(
                 capture_session_id=session.id,
                 device_id=amanuensis_device.id,
                 channel=0,
-                file_data=base64.b64encode(midi_data).decode("utf-8")
+                file_data=base64.b64encode(midi_data).decode("utf-8"),
             )
             self.db.add(midi_file_record)
             self.db.commit()
-            
-            logger.info(f"Successfully generated and saved MIDI loop '{label}' (ID: {midi_file_record.id})")
+
+            logger.info(
+                f"Successfully generated and saved MIDI loop '{label}' (ID: {midi_file_record.id})"
+            )
 
             return {
                 "project_id": project_id,
@@ -274,7 +309,7 @@ class AmanuensisService:
                 "key": key,
                 "meter": meter,
                 "bars": bars,
-                "duration_beats": duration_beats
+                "duration_beats": duration_beats,
             }
 
         except SQLAlchemyError as e:
@@ -308,8 +343,7 @@ class AmanuensisService:
 
         # Boundary cleanliness (0.4)
         clean_count = sum(
-            1 for n in all_notes
-            if n.span.start + n.span.duration <= loop_dur
+            1 for n in all_notes if n.span.start + n.span.duration <= loop_dur
         )
         boundary_score = clean_count / len(all_notes)
 
@@ -321,20 +355,18 @@ class AmanuensisService:
         # Tail fill (0.3)
         tail_start = loop_dur * Fraction(3, 4)
         tail_notes = [
-            n for n in all_notes
-            if n.span.start + n.span.duration > tail_start
-            and n.span.start < loop_dur
+            n
+            for n in all_notes
+            if n.span.start + n.span.duration > tail_start and n.span.start < loop_dur
         ]
-        if loop_dur > 0:  # pragma: no mutate - at loop_dur==0 no note can satisfy start < loop_dur, so >= is equivalent
+        if (
+            loop_dur > 0
+        ):  # pragma: no mutate - at loop_dur==0 no note can satisfy start < loop_dur, so >= is equivalent
             tail_coverage = min(1.0, len(tail_notes) / max(1, len(all_notes) // 4))
         else:
             tail_coverage = 0.0
 
-        return (
-            0.4 * boundary_score
-            + 0.3 * downbeat_score
-            + 0.3 * tail_coverage
-        )
+        return 0.4 * boundary_score + 0.3 * downbeat_score + 0.3 * tail_coverage
 
     def _quantize_to_loop(
         self,
@@ -360,7 +392,13 @@ class AmanuensisService:
 
                     end = start + dur
 
-                    if strict and end > loop_dur or end > loop_dur and grid and end - loop_dur < grid:
+                    if (
+                        strict
+                        and end > loop_dur
+                        or end > loop_dur
+                        and grid
+                        and end - loop_dur < grid
+                    ):
                         end = loop_dur
                         events_clipped += 1
 

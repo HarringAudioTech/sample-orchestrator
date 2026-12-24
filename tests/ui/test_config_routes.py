@@ -3,10 +3,12 @@ HTTP-level tests for UI routes that were previously uncovered:
 project creation validation, import page, process recording route,
 generation/rendering config CRUD, and manifest route error paths.
 """
+
 import itertools
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlmodel import Session, select
 
@@ -58,9 +60,12 @@ def test_create_project_submit_persists(client: TestClient, session: Session):
         follow_redirects=False,
     )
     assert response.status_code == 303
-    assert session.exec(
-        select(ProjectModel).where(ProjectModel.name.like("New Pack-%"))
-    ).first() is not None
+    assert (
+        session.exec(
+            select(ProjectModel).where(ProjectModel.name.like("New Pack-%"))
+        ).first()
+        is not None
+    )
 
 
 def test_create_project_submit_rejects_bad_type(client: TestClient, session: Session):
@@ -70,11 +75,10 @@ def test_create_project_submit_rejects_bad_type(client: TestClient, session: Ses
         data={"project_name": "Bad", "project_type": "hologram"},
     )
     assert response.status_code == 422
-    assert session.exec(
-        select(ProjectModel).where(
-            ProjectModel.name == "Bad"
-        )
-    ).first() is None
+    assert (
+        session.exec(select(ProjectModel).where(ProjectModel.name == "Bad")).first()
+        is None
+    )
 
 
 # --- import_audio page ---
@@ -103,14 +107,11 @@ def test_process_page_404_on_cross_project(client: TestClient, session: Session)
     session.add(rec)
     session.commit()
     assert (
-        client.get(f"/projects/{b.id}/recordings/{rec.id}/process").status_code
-        == 404
+        client.get(f"/projects/{b.id}/recordings/{rec.id}/process").status_code == 404
     )
 
 
-def test_process_submit_unknown_workflow_rejected(
-    client: TestClient, session: Session
-):
+def test_process_submit_unknown_workflow_rejected(client: TestClient, session: Session):
     """An unrecognized workflow name is an error, not a silent fallback."""
     project = _project(session)
     rec = RecordingModel(project_id=project.id, name="r", file_path="/tmp/r.wav")
@@ -128,9 +129,7 @@ def test_process_submit_runs_registered_workflow(
 ):
     """POST with a real workflow runs it on a real fixture and redirects."""
     project = _project(session)
-    rec = RecordingModel(
-        project_id=project.id, name="snare", file_path=str(ONE_SHOT)
-    )
+    rec = RecordingModel(project_id=project.id, name="snare", file_path=str(ONE_SHOT))
     session.add(rec)
     session.commit()
     monkeypatch.chdir(tmp_path)  # keep sample output inside tmp
@@ -283,21 +282,39 @@ def test_fulfill_rule_missing_rule_404(client: TestClient, session: Session):
     assert response.status_code == 404
 
 
+def test_fulfill_rule_missing_rule_404_without_amanuensis(
+    client: TestClient, session: Session
+):
+    """Missing rule stays 404 even when Amanuensis is unavailable; generation fails loudly."""
+    from src.core.amanuensis_service import AmanuensisService
+
+    project = _project(session, ProjectType.CONSTRUCTION_KIT)
+    render = LoopRenderingConfigModel(name="r", midi_port="p")
+    session.add(render)
+    session.commit()
+
+    with patch("src.core.amanuensis_service.AMANUENSIS_AVAILABLE", False):
+        response = client.post(
+            f"/projects/{project.id}/manifest/fulfill/999999",
+            data={"render_config_id": str(render.id)},
+        )
+        assert response.status_code == 404
+
+        with pytest.raises(RuntimeError, match="Amanuensis integration is disabled"):
+            AmanuensisService(session).generate_monophonic_loop(project.id, "lbl")
+
+
 def test_export_kit_missing_project_404(client: TestClient):
     response = client.post("/projects/9999/manifest/export")
     assert response.status_code == 404
 
 
-def test_export_kit_exporter_value_error_400(
-    client: TestClient, session: Session
-):
+def test_export_kit_exporter_value_error_400(client: TestClient, session: Session):
     """A ValueError from the exporter (e.g. nothing to export) is a 400."""
     project = _project(session)
     project.project_type = ProjectType.CONSTRUCTION_KIT.value
     session.commit()
-    with patch(
-        "src.ui.manifest_routes.ConstructionKitExporter"
-    ) as mock_cls:
+    with patch("src.ui.manifest_routes.ConstructionKitExporter") as mock_cls:
         exporter = MagicMock()
         exporter.export_kit.side_effect = ValueError("no samples to export")
         mock_cls.return_value = exporter

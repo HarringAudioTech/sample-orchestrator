@@ -55,6 +55,7 @@ class LoopDetectionStage(AudioProcessingStage):
             "weights": None,
             "max_raw_candidates": 200,
             "recurrence_similarity": 0.97,
+            "silence_top_db": 40.0,
         }
 
     def process(
@@ -91,6 +92,7 @@ class LoopDetectionStage(AudioProcessingStage):
             max_loop_duration=merged["max_loop_duration"],
             max_raw_candidates=merged["max_raw_candidates"],
             recurrence_similarity=merged["recurrence_similarity"],
+            silence_top_db=merged.get("silence_top_db"),
         )
 
         result = evaluator.evaluate(

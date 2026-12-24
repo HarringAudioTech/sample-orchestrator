@@ -44,9 +44,7 @@ class TestSlicePlanningProcess:
     def test_loop_slices_for_virtual_instrument(self, planning_stage):
         """Test planning loop slices for virtual instrument project type."""
         onsets = [0.0, 1.0, 2.0, 3.0]
-        result = planning_stage.process(
-            onsets, {"project_type": "virtual_instrument"}
-        )
+        result = planning_stage.process(onsets, {"project_type": "virtual_instrument"})
 
         assert len(result) == 1
         assert result[0]["type"] == "loop"
@@ -98,4 +96,45 @@ class TestSlicePlanningProcess:
         result = planning_stage.process(onsets, {}, context)
 
         assert len(result) == 2
+        assert all(s["type"] == "one_shot" for s in result)
+
+    def test_disabling_one_shots_plans_loops_for_sample_pack(self, planning_stage):
+        """One-shot detection off switches a sample pack to loop planning."""
+        onsets = [0.0, 0.5, 1.0, 1.5, 2.0]
+        result = planning_stage.process(
+            onsets,
+            {
+                "project_type": "sample_pack",
+                "one_shot_detection": {"enabled": False},
+            },
+        )
+
+        assert result
+        assert all(s["type"] == "loop" for s in result)
+
+    def test_disabling_one_shots_and_loops_yields_nothing(self, planning_stage):
+        """Both planners disabled returns an empty segment list."""
+        result = planning_stage.process(
+            [0.0, 1.0],
+            {
+                "project_type": "sample_pack",
+                "one_shot_detection": {"enabled": False},
+                "loop_detection": {"enabled": False},
+            },
+        )
+
+        assert result == []
+
+    def test_disabling_loops_keeps_one_shots(self, planning_stage):
+        """Loop detection off leaves sample-pack one-shot planning unchanged."""
+        onsets = [0.0, 0.5, 1.0]
+        result = planning_stage.process(
+            onsets,
+            {
+                "project_type": "sample_pack",
+                "loop_detection": {"enabled": False},
+            },
+        )
+
+        assert len(result) == 3
         assert all(s["type"] == "one_shot" for s in result)

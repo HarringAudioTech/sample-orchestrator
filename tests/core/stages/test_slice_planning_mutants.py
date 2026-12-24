@@ -194,6 +194,9 @@ class TestParamsAndProperties:
             "project_type": "sample_pack",
             "min_slice_duration": 0.05,
             "max_slice_duration": 10.0,
+            "one_shot_detection": {
+                "enabled": True,
+            },
             "loop_detection": {
                 "enabled": True,
                 "min_loop_length": 1.0,
@@ -202,6 +205,7 @@ class TestParamsAndProperties:
                 "min_score": 0.3,
                 "max_raw_candidates": 200,
                 "recurrence_similarity": 0.97,
+                "silence_top_db": 40.0,
             },
         }
 

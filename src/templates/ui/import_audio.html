@@ -13,7 +13,7 @@
         </div>
     </div>
     {% call ui.card(title="Recording details", subtitle="Choose a WAV or AIFF file from your device.") %}
-    <form method="post" enctype="multipart/form-data" action="{{ url_for('add_project_recording', project_id=project_id) }}" class="space-y-5">
+    <form method="post" enctype="multipart/form-data" action="{{ url_for('import_project_audio_submit', project_id=project_id) }}" class="space-y-5">
         <input type="hidden" name="project_id" value="{{ project_id }}">
         <div class="field">
             <label for="recording_name">Recording Name</label>

@@ -1,92 +1,58 @@
-# Project Development Plan
+# Sample Orchestrator — Agent Instructions
 
-## Overall Strategy
-The primary goal is to extend the application to support two distinct project types: **Virtual Instruments** and **Sample Packs**. This requires foundational changes to the data model and branching UI/API logic based on the selected project type.
+## Ground-Truth Stack
 
----
+- **Backend:** Python 3.14 (Ruff target `py312`), FastAPI, SQLModel, SQLite
+- **Frontend:** Jinja2 templates, Tailwind CSS 3, DaisyUI 4 (`studio` theme),
+  Playwright E2E — **no React, Bootstrap, or Redux**
+- **Audio:** `librosa`, `numpy`, `pedalboard`, `torch`/`torchaudio`, `soundcard`,
+  `mido`; optional private integrations `amanuensis` and `patchlab`
 
-## Phase 1: Foundational Changes - Project Types
+## Universal Commands
 
-1.  **Update Database Model:**
-    *   Modify the `ProjectModel` in `src/database/models.py`.
-    *   Add a `project_type` field (e.g., String) to distinguish between "Virtual Instrument" and "Sample Pack".
+- **Tests:** `.venv/bin/python -m pytest <paths> -q -o log_cli=false`
+  (overrides `pytest.ini` verbosity/live logging)
+- **Format:** `.venv/bin/python -m black <files>`
+- **Lint:** `ruff check <files>` (Ruff is on `PATH`, not inside `.venv`)
+- **CSS build:** `npm run build:css` (required after changing templates, CSS,
+  theme tokens, or static JS classes)
 
-2.  **Update Project Creation (API):**
-    *   Modify the `POST /projects` endpoint in `src/api/routes.py`.
-    *   Require a `project_type` field in the JSON payload.
+## Universal Footguns
 
-3.  **Update Project Creation (UI):**
-    *   Modify the `create_project.html` template to include a dropdown or radio buttons for selecting the project type.
-    *   Implement the logic in the `/ui/projects/create` route in `src/ui/routes.py` to handle the form submission and call the updated API.
+- **SQLModel typing:** Never replace `typing.List` / `typing.Optional` with PEP
+  585/604 annotations in `src/database/models.py` — it silently breaks
+  relationships.
+- **Hardware stubs:** `tests/conftest.py` globally stubs `patchlab`,
+  `soundcard`, `mido`, and `mido.ports`, and restores `STAGE_REGISTRY` via
+  `ensure_all_stages_registered()` before every test.
+- **FastAPI templates:** Use `request.url.path` and `request.path_params`, never
+  Flask's `request.path` or `request.endpoint`.
+- **Audition parity:** Loop auditions must use `SlicingStage.render_loop_audio`
+  / `render_loop_file`; `/accept-loops` copies exact audition artifacts.
+- **Git workflow:** Never commit directly to `trunk`. Always work on a
+  `feature/*` branch (branched from `origin/trunk`) and merge changes upstream
+  via a GitHub pull request.
 
----
+## Skill Routing Table
 
-## Phase 2: "Virtual Instrument" Workflow
+Read the matching skill(s) under `.agents/skills/` **before** designing, editing,
+or diagnosing code. When delegating to a subagent, name the relevant Tier 2
+skill(s) in the prompt so context propagates consistently.
 
-This phase focuses on integrating the existing `DecentSamplerPresetGenerator`.
+### Tier 1 — Workflow Skills
 
-1.  **Create API Endpoint:**
-    *   Add a new route: `POST /projects/<int:project_id>/dspreset` in `src/api/routes.py`.
-    *   This endpoint will be responsible for initiating the `.dspreset` generation.
-    *   It should only be available for projects with `project_type` of "Virtual Instrument".
-    *   It will accept instrument metadata (name, author) and a list of sample IDs. It should also handle an optional file upload for UI artwork.
+| Task | Skill |
+| :--- | :--- |
+| New feature, endpoint, stage, workflow, model, or UI flow | `.agents/skills/feature-delivery/SKILL.md` |
+| Bug diagnosis, regression, broken route, or failing test | `.agents/skills/bug-triage-and-fix/SKILL.md` |
+| Tests, linting, branch coverage, Pyright, or `mutmut 2.5.1` | `.agents/skills/verification-and-mutation/SKILL.md` |
 
-2.  **Create UI:**
-    *   Create a new `generate_dspreset.html` template for a form to collect instrument metadata, select samples, and upload artwork.
-    *   Add a `GET /projects/<int:project_id>/dspreset` route to `src/ui/routes.py` to render this page.
-    *   Add a `POST` route to handle the form submission, which will call the new API endpoint.
-    *   Update the `dashboard.html` template to show a "Generate Instrument" button/link, but *only* for "Virtual Instrument" projects.
+### Tier 2 — Domain Skills
 
----
-
-## Phase 3: "Sample Pack" Workflow & Sample Librarian
-
-This phase focuses on building out features for managing collections of samples.
-
-1.  **Research Open-Source Sample Librarian:**
-    *   Investigate existing open-source sample librarian tools.
-    *   **Constraint:** The tool should be written in Python or Rust to facilitate easy integration.
-    *   The goal is to find a suitable backend/frontend component to accelerate development.
-
-2.  **Define Core Librarian Features:**
-    *   **UI:** A grid or list view for browsing samples with waveform visualization.
-    *   **Metadata:** Support for viewing, adding, and editing tags (e.g., "loop", "one-shot", "kick", key, BPM).
-    *   **Search/Filter:** Robust filtering based on filename and metadata tags.
-    *   **Audio Preview:** In-browser playback of samples.
-    *   **Export:** Functionality to select multiple samples and download them as a `.zip` archive.
-
-3.  **Propose Implementation Plan:**
-    *   Based on the research, present a final plan. This will either be a plan to integrate an existing tool or a plan to build the librarian functionality from scratch.
-
-## UI Development and Verification
-
-- The active web UI uses Jinja templates, Tailwind CSS 3, and DaisyUI 4. Reuse `src/templates/macros/ui.html` and the shared components in `src/static/css/input.css`; Bootstrap is not installed.
-- The `studio` theme is defined in `tailwind.config.js`. Rebuild the tracked stylesheet with `npm run build:css` after changing templates, styles, or theme tokens.
-- Use `request.url.path` and `request.path_params` for navigation in templates; Flask's `request.path` and `request.endpoint` are not available.
-- Run UI integration and real-browser tests with `.venv/bin/python -m pytest tests/ui tests/e2e -q -o log_cli=false`. The E2E fixtures start an isolated server and SQLite database with hardware libraries stubbed; Chromium must already be installed for Playwright.
-- Responsive browser checks cover 320, 390, 768, and 1280 pixel widths, keyboard skip navigation, form labels, contained table overflow, and project/configuration navigation.
-- Format changed Python tests with `.venv/bin/python -m black <files>` and lint with `ruff check <files>` (Ruff is available on PATH, not in the current virtualenv).
-
-## Loop Search and Relationships
-
-- `LoopEvaluator.max_raw_candidates` is the expensive-scoring budget, not an early-stop limit. Global, duration, timeline-region, and recurrence-family heaps search the full recording with bounded candidate storage; cached spectral features still scale with recording length. Tier merging seeds global/duration/regional coverage, then traverses coverage, families, and global queues by depth. Do not reintroduce a separate family-preseeding quota: depth-zero traversal already visits those family seeds in the same order. Limit traversal to populated queue depth, while retaining the early exit when the scoring budget is full.
-- Candidate offers must lie within source time bounds and span at least one source sample before feature extraction. Search requires positive sample rates; timeline regions use `start_sample * 8 // len(audio)` without floating-point epsilon floors or clamps. Beat-grid tests must provide audio spanning their mocked beat positions, not one-sample placeholders.
-- Recurrence families use gain-normalized, time-ordered spectral descriptors at the same loop-length scale. `recurrence_similarity` defaults to 0.97; immutable anchors prevent transitive similarity drift. Family representatives use the final heuristic score, not the coarse search score.
-- `LoopDetectionResult.families` and `.containments` describe the retained inventory, including unselected alternatives. Containment links choose the nearest larger-scale temporal container, not proof of musical repetition. IDs are source/analysis-sample-rate local and family membership can change with search settings.
-- Stage output and audio-analysis dictionaries expose versioned `loop_relationships` metadata. Preserve this JSON metadata when passing slices downstream; retained occurrence counts are not exhaustive recording-wide recurrence counts. Relationship intervals refer to analysis-source bounds, before downstream seam nudging or rendering.
-- Verify loop changes with `.venv/bin/python -m pytest tests/core/test_loop_evaluator.py tests/core/test_loop_evaluator_mutants.py tests/core/test_audio_analysis_mutants.py tests/core/stages/test_loop_detection_stage.py tests/core/stages/test_slice_planning_stage.py tests/core/stages/test_slice_planning_mutants.py tests/core/stages/test_slicing_real_audio.py -q -o log_cli=false`.
-
-## Mutation Verification
-
-- The current environment has mutmut 2.5.1. It rewrites source files during testing: use a disposable worktree containing the current source and tests, never the primary dirty working tree. Use absolute paths to the primary virtualenv executables in worktrees without a `.venv`.
-- Run mutmut commands serially within each worktree, including `results` and `show`; inspect its cache only after `run` exits. Preserve artifacts and restart with a fresh cache if the tool reports a cache/line synchronization error. Tool crashes, skipped mutants, and timeouts are not evidence of an assertion kill.
-- Evaluator command: `.venv/bin/mutmut run --paths-to-mutate=src/core/loop_evaluator.py --runner='.venv/bin/python -m pytest --confcutdir=tests/core -x -q -p no:cacheprovider -o log_cli=false tests/core/test_loop_evaluator_mutants.py tests/core/test_loop_evaluator.py' --tests-dir=tests/core --simple-output`. The unit-only `--confcutdir` avoids unrelated hardware/stage autouse fixtures; run normal stage/integration tests separately without it.
-- Adapter mutation scope is `src/core/stages/loop_detection_stage.py,src/core/stages/slice_planning_stage.py,src/core/audio_analysis.py`, with `tests/core/test_audio_analysis_mutants.py`, `tests/core/stages/test_loop_detection_stage.py`, `tests/core/stages/test_slice_planning_mutants.py`, and `tests/core/stages/test_slice_planning_stage.py` as the pytest runner targets.
-- Changed-lines mode (`--use-patch-file`) requires the optional `whatthepatch` dependency, which is not installed. Do not add it silently; whole-module testing needs no extra dependency.
-- Keep equivalent-mutant justifications separate from test kills. Do not add exclusions or assert private counter values just to inflate the mutation score. Existing `# pragma: no mutate` exclusions also limit the claim that can be made about the tested mutant population.
-- `TestStaticAnnotations` runs a preinstalled `pyright` executable against the real evaluator source with the current interpreter and Python 3.12 compatibility. This checks non-executed local annotations and generic declarations. The test explicitly skips if Pyright is unavailable; do not claim static mutation kills from such a run. No checker is installed automatically.
-- Full-budget retention tests must measure traversal work, not just the returned inventory: the admission helper independently enforces capacity. Observe the real merge-depth iterator and assert that coverage-seeded full inventories exit at the first depth check; this distinguishes `>=` from `>` and `break` from `continue` without wall-clock timing assertions.
-- Mutmut caches killed statuses across additive test changes. Record the full campaign and incremental reruns honestly; do not describe an incremental rerun as an independent fresh campaign. Its timing cache does not distinguish different runners for the same test fingerprint: switching from a targeted subset back to the full evaluator runner requires a fresh full-run baseline and retries of any resulting spurious timeouts.
-- `_BoundedLoopHeap` uses a per-instance monotonic iterator as its final tie-breaker. Preserve observed behavior: newest-first ordering for exact-priority ties, oldest-first eviction among tied minima, and no replacement on equal-priority offers when full. Test ordering and retained object ownership, not private sequence values.
-- Keep the fallback-search progress contract before other search calls in the mutation runner: otherwise a broken increment can hang an earlier test before the progress assertion executes. RMS equality at `1e-10` is reachable using constant one-sample frames; do not assume floating-point thresholds are unreachable.
-- For branch coverage, use `coverage run --branch --source=src/core -m pytest ...` and filter the four loop modules in `coverage report`. Directory-based source selection avoids importing optional stage dependencies before test stubs are configured; module-based selection produced NumPy re-import collection errors in this environment.
+| Paths / Area | Skill |
+| :--- | :--- |
+| `loop_evaluator.py`, `audio_analysis.py`, `loop_detection_stage.py`, `slice_planning_stage.py`, `slicing_stage.py`, `loop_audition.py`, `loop-workbench.js`, guided recording routes | `.agents/skills/loop-engine-and-audition/SKILL.md` |
+| `stage_runner.py`, `processing_stages.py`, `src/core/stages/`, `src/core/workflows/`, `sample_quality.py`, `vocal_chop_evaluator.py` | `.agents/skills/pipeline-stages-and-workflows/SKILL.md` |
+| `src/app.py`, `src/api/routes.py`, `src/ui/`, `src/templates/`, `src/static/`, `tailwind.config.js` | `.agents/skills/fastapi-ui-and-templates/SKILL.md` |
+| `src/database/models.py`, `src/database/utils.py`, `src/core/project.py`, `src/core/project_manager.py` | `.agents/skills/data-model-and-sessions/SKILL.md` |
+| `dspreset_generator.py`, `manifest_evaluator.py`, `construction_kit_exporter.py`, `amanuensis_service.py`, `patchlab_service.py`, `midi_capture.py`, `audio_recorder.py`, `loop_orchestrator.py` | `.agents/skills/instruments-kits-and-hardware/SKILL.md` |

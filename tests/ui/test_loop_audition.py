@@ -1,0 +1,261 @@
+"""Verify real audition audio, export identity and source-aware loop editing APIs."""
+
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+import soundfile as sf
+from fastapi.testclient import TestClient
+from sqlmodel import Session, select
+
+from src.core.stages.slicing_stage import SlicingStage
+from src.database.models import ProjectModel, RecordingModel, SampleModel
+from src.ui import loop_audition
+from src.ui.routes import _source_overview
+
+
+@pytest.fixture
+def loop_recording(
+    session: Session, tmp_path: Path, monkeypatch: Any
+) -> RecordingModel:
+    """Create a non-aligned stereo source and isolate both artifact directories."""
+    monkeypatch.setattr(loop_audition, "AUDITION_ROOT", tmp_path / "auditions")
+    monkeypatch.setattr(loop_audition, "SAMPLE_ROOT", tmp_path / "samples")
+    sr = 48000
+    time = np.arange(sr * 3) / sr
+    signal = np.column_stack(
+        (0.3 * np.sin(2 * np.pi * 137.7 * time), 0.2 * np.cos(2 * np.pi * 213.3 * time))
+    )
+    source = tmp_path / "source.wav"
+    sf.write(source, signal, sr, subtype="PCM_24")
+    project = ProjectModel(name="Audition", project_type="sample_pack")
+    session.add(project)
+    session.flush()
+    recording = RecordingModel(
+        project_id=project.id, name="Audio", file_path=str(source)
+    )
+    session.add(recording)
+    session.commit()
+    return recording
+
+
+def _base(recording: RecordingModel) -> str:
+    """Return the recording-scoped route prefix."""
+    return f"/projects/{recording.project_id}/recordings/{recording.id}"
+
+
+@pytest.mark.parametrize(
+    "depth,normalize,crossfade", [(16, True, 0), (24, True, 10), (32, False, 30)]
+)
+def test_audition_is_production_output_and_export_is_identical(
+    client: TestClient,
+    session: Session,
+    loop_recording: RecordingModel,
+    tmp_path: Path,
+    depth: int,
+    normalize: bool,
+    crossfade: int,
+) -> None:
+    """Compare real WAV bytes against the pipeline, then promote the same artifact."""
+    recording = loop_recording
+    settings = {
+        "bit_depth": depth,
+        "normalize": normalize,
+        "loop_crossfade_ms": crossfade,
+    }
+    form = {
+        "processing_mode": "advanced",
+        "start": "0.131",
+        "end": "1.739",
+        "param_4_bit_depth": str(depth),
+        "param_4_loop_crossfade_ms": str(crossfade),
+        "param_4_seam_search_ms": "10",
+        "param_4_min_sample_length_ms": "20",
+        "param_4_apply_fades": "on",
+        "param_4_write_smpl_metadata": "on",
+    }
+    if normalize:
+        form["param_4_normalize"] = "on"
+    response = client.post(f"{_base(recording)}/audition", data=form)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    audio = client.get(result["audio_url"])
+    assert audio.status_code == 200
+    assert b"smpl" in audio.content
+    before = session.exec(
+        select(SampleModel).where(SampleModel.recording_id == recording.id)
+    ).all()
+    assert before == []
+    production = SlicingStage().process(
+        [{"start_time": 0.131, "end_time": 1.739, "type": "loop"}],
+        settings,
+        {
+            "db_session": session,
+            "recording_id": recording.id,
+            "project_id": recording.project_id,
+            "output_sample_dir": str(tmp_path / "pipeline"),
+            "file_path": recording.file_path,
+        },
+    )
+    assert Path(production[0]["file_path"]).read_bytes() == audio.content
+    metadata = result["metadata"]
+    assert metadata["overlap_samples"] == round(crossfade * 44100 / 1000)
+    assert metadata["duration"] == pytest.approx(
+        metadata["source_end_time"] - metadata["source_start_time"]
+        - metadata["overlap_samples"] / 44100
+    )
+    assert metadata["loop_end"] + 1 == round(metadata["duration"] * 44100)
+    accepted = client.post(
+        f"{_base(recording)}/accept-loops", data={"tokens": [result["token"]]}
+    )
+    assert accepted.status_code == 200, accepted.text
+    sample_id = accepted.json()["sample_ids"][0]
+    sample = session.get(SampleModel, sample_id)
+    assert sample.sample_type == "loop"
+    assert Path(sample.file_path).read_bytes() == audio.content
+    assert sample.meta_data["render_settings"]["loop_crossfade_ms"] == crossfade
+    served = client.get(
+        f"/ui/projects/{recording.project_id}/samples/{sample_id}/audio"
+    )
+    assert served.content == audio.content
+    repeated = client.post(
+        f"{_base(recording)}/accept-loops", data={"tokens": [result["token"]]}
+    )
+    assert repeated.json()["sample_ids"] == [sample_id]
+
+
+@pytest.mark.parametrize(
+    "start,end",
+    [("nan", "1"), ("0", "inf"), ("-1", "1"), ("1", "0"), ("0", "999"), ("0", "0.001")],
+)
+def test_invalid_boundaries_are_rejected(
+    client: TestClient,
+    loop_recording: RecordingModel,
+    start: str,
+    end: str,
+) -> None:
+    """Reject invalid or out-of-source intervals instead of silently clamping edits."""
+    response = client.post(
+        f"{_base(loop_recording)}/audition", data={"start": start, "end": end}
+    )
+    assert response.status_code == 422
+
+
+def test_recording_ownership_and_stale_source(
+    client: TestClient,
+    session: Session,
+    loop_recording: RecordingModel,
+) -> None:
+    """Tokens cannot cross recording boundaries or hide a changed source revision."""
+    recording = loop_recording
+    response = client.post(
+        f"{_base(recording)}/audition", data={"start": "0.1", "end": "1.1"}
+    )
+    result = response.json()
+    other = RecordingModel(
+        project_id=recording.project_id, name="Other", file_path=recording.file_path
+    )
+    session.add(other)
+    session.commit()
+    assert client.get(f"{_base(other)}/audition/{result['token']}").status_code == 404
+    assert (
+        client.post(
+            f"{_base(other)}/accept-loops", data={"tokens": [result["token"]]}
+        ).status_code
+        == 422
+    )
+    assert client.get(f"{_base(recording)}/audition/not-a-token").status_code == 404
+    assert (
+        client.post(
+            f"{_base(recording)}/accept-loops",
+            data={"tokens": [result["token"], result["token"]]},
+        ).status_code
+        == 422
+    )
+    Path(recording.file_path).touch()
+    assert client.get(result["audio_url"]).status_code == 404
+    assert (
+        client.post(
+            f"{_base(recording)}/accept-loops", data={"tokens": [result["token"]]}
+        ).status_code
+        == 422
+    )
+
+
+def test_plan_provenance_survives_export_without_stale_edit_scores(
+    client: TestClient, loop_recording: RecordingModel, monkeypatch: Any,
+) -> None:
+    """Preserve server-owned relationship JSON, but never present old scores as edited scores."""
+    from src.ui import routes
+
+    analysis = {
+        "confidence": 0.8, "bpm": 120.0,
+        "loop_relationships": {"schema_version": 1, "candidate_id": "loop:123:456", "interval_basis": "analysis_source"},
+    }
+    monkeypatch.setattr(routes, "_source_overview", lambda path: {"bpm": 120.0})
+    monkeypatch.setattr(routes, "_preview_loop_plan", lambda *args: [
+        {"start_time": 0.131, "end_time": 1.739, "metadata": analysis}
+    ])
+    plan = client.post(f"{_base(loop_recording)}/plan").json()
+    body = {"start": "0.131", "end": "1.739", "plan_token": plan["plan_token"]}
+    unedited = client.post(f"{_base(loop_recording)}/audition", data=body)
+    assert unedited.status_code == 200
+    assert unedited.json()["metadata"]["loop_relationships"] == analysis["loop_relationships"]
+    body["start"] = "0.132"
+    edited = client.post(f"{_base(loop_recording)}/audition", data=body)
+    assert edited.status_code == 200
+    metadata = edited.json()["metadata"]
+    assert metadata["boundary_edited"] is True
+    assert "confidence" not in metadata
+    assert "loop_relationships" not in metadata
+    assert metadata["planned_candidate"] == analysis
+    body["candidate_index"] = "99"
+    assert client.post(f"{_base(loop_recording)}/audition", data=body).status_code == 422
+
+
+def test_zoom_returns_new_source_detail(
+    client: TestClient,
+    loop_recording: RecordingModel,
+) -> None:
+    """Zoomed waveforms read the requested audio instead of magnifying overview bins."""
+    response = client.get(f"{_base(loop_recording)}/waveform?start=0.131&end=0.141")
+    assert response.status_code == 200
+    data = response.json()
+    assert data["start"] == 0.131
+    assert data["end"] == pytest.approx(0.141, abs=1 / 48000)
+    assert len(data["waveform"]) < 500
+    source, sr = sf.read(loop_recording.file_path)
+    values = source[int(0.131 * sr) : int(0.141 * sr)].mean(axis=1)
+    np.testing.assert_allclose(
+        [pair[0] for pair in data["waveform"]], values, atol=1e-6
+    )
+    assert (
+        client.get(f"{_base(loop_recording)}/waveform?start=nan&end=1").status_code
+        == 422
+    )
+
+
+def test_automatic_silence_regions_use_planner_detection(
+    loop_recording: RecordingModel,
+) -> None:
+    """Excluded gaps are actual planner intervals, not an amplitude-line simulation."""
+    from src.core.loop_evaluator import LoopEvaluator
+
+    sr = 22050
+    signal = np.concatenate(
+        (np.zeros(sr), np.sin(np.arange(sr) * 0.1) * 0.4, np.zeros(sr))
+    )
+    sf.write(loop_recording.file_path, signal, sr)
+    overview = _source_overview(loop_recording.file_path)
+    source, _ = sf.read(loop_recording.file_path, dtype="float32")
+    assert not overview["silent"]
+    for name, threshold in (("keep", 60), ("balanced", 40), ("strong", 25)):
+        expected = LoopEvaluator(silence_top_db=threshold)._active_regions(source)
+        assert overview["regions"][name] == [
+            [start / sr, end / sr] for start, end in expected
+        ]
+        assert overview["regions"][name][0][0] > 0.9
+        assert overview["regions"][name][-1][1] < 2.1
+    sf.write(loop_recording.file_path, np.zeros(sr), sr)
+    assert _source_overview(loop_recording.file_path)["regions"]["balanced"] == []

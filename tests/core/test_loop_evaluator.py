@@ -171,6 +171,46 @@ class TestCandidateDetection:
         assert c.duration_bars > 0
 
 
+class TestActiveRegionChunking:
+    """silence_top_db restricts candidate search to non-silent regions."""
+
+    @staticmethod
+    def _tone_gap_tone() -> np.ndarray:
+        tone = _sine_wave(440.0, 4.0)
+        gap = np.zeros(int(SR * 4.0), dtype=np.float32)
+        return np.concatenate([tone, gap, tone])
+
+    def test_regions_split_on_silence(self):
+        evaluator = LoopEvaluator(silence_top_db=40.0)
+        y = self._tone_gap_tone()
+        regions = evaluator._active_regions(y)
+        assert len(regions) == 2
+        assert regions[0][1] <= int(4.5 * SR)
+        assert regions[1][0] >= int(7.5 * SR)
+
+    def test_no_candidate_spans_the_gap(self):
+        evaluator = LoopEvaluator(silence_top_db=40.0)
+        y = self._tone_gap_tone()
+        regions = evaluator._active_regions(y)
+        candidates = evaluator.detect_candidates(y, SR, bpm=120.0)
+        assert candidates
+        for c in candidates:
+            assert any(
+                c.start_sample >= start and c.end_sample <= end
+                for start, end in regions
+            )
+
+    def test_chunking_disabled_searches_whole_file(self):
+        evaluator = LoopEvaluator(silence_top_db=None)
+        y = self._tone_gap_tone()
+        assert evaluator._active_regions(y) == [(0, len(y))]
+
+    def test_all_silent_falls_back_to_whole_file(self):
+        evaluator = LoopEvaluator(silence_top_db=40.0)
+        y = np.zeros(int(SR * 4.0), dtype=np.float32)
+        assert evaluator._active_regions(y) == [(0, len(y))]
+
+
 # ---------------------------------------------------------------------------
 # Individual heuristic tests
 # ---------------------------------------------------------------------------

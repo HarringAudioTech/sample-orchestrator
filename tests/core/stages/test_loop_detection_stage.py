@@ -120,8 +120,12 @@ class TestProcess:
     ) -> None:
         """Selected slices carry family and nested alternatives from the full result."""
         context = {}
+        # Click tracks are mostly silence; disable region chunking so the
+        # sparse-clicks fixture still exercises the full-file search.
         slices = stage.process(
-            click_wav, {"min_score": 0.0, "max_raw_candidates": 12}, context
+            click_wav,
+            {"min_score": 0.0, "max_raw_candidates": 12, "silence_top_db": None},
+            context,
         )
         result = context["loop_detection_result"]
         assert len(result.all_candidates) <= 12
@@ -235,6 +239,7 @@ class TestExactParamsAndMetadata:
             "weights": None,
             "max_raw_candidates": 200,
             "recurrence_similarity": 0.97,
+            "silence_top_db": 40.0,
         }
 
     def test_weights_forwarded_to_evaluator(self, stage):

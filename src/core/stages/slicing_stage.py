@@ -265,6 +265,74 @@ class SlicingStage(AudioProcessingStage):
             logger.error(f"Error saving audio slice to {output_path}: {e!s}")
             raise
 
+    def render_loop_audio(
+        self,
+        y: np.ndarray,
+        sr: int,
+        start_sample: int,
+        end_sample: int,
+        params: dict[str, Any],
+        tail_end_time: float | None = None,
+    ) -> tuple[np.ndarray, int, int, int, int]:
+        """Render loop boundaries and seam processing for both audition and export."""
+        # For loops, first nudge bounds to the cleanest local wraparound
+        # seam — good boundary placement beats any crossfade.
+        start_sample, end_sample = self._nudge_loop_seam(
+            y, start_sample, end_sample, params.get("seam_search_ms", 10.0), sr
+        )
+        # Optional imbricate tail: the exported file keeps the natural
+        # decay past the musical boundary so the next chunk can overlap
+        # it instead of needing a crossfade.
+        tail_end_sample = end_sample
+        if tail_end_time is not None:
+            tail_end_sample = min(max(int(tail_end_time * sr), end_sample), len(y))
+        slice_audio = y[start_sample:end_sample]
+        if params.get("apply_fades", True):  # pragma: no mutate
+            slice_audio = self._apply_loop_crossfade(
+                slice_audio, sr, params.get("loop_crossfade_ms", 10.0)
+            )
+        loop_frames = len(slice_audio)
+        if tail_end_sample > end_sample:
+            slice_audio = np.concatenate([slice_audio, y[end_sample:tail_end_sample]])
+        return slice_audio, start_sample, end_sample, tail_end_sample, loop_frames
+
+    def render_loop_file(
+        self,
+        file_path: str,
+        output_path: str,
+        start_time: float,
+        end_time: float,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Write an audition artifact through the production loop renderer and writer."""
+        settings = {**self.default_params, **(params or {})}
+        y, sr = self._load_audio_file(file_path, target_sr=44100)
+        if not np.isfinite([start_time, end_time]).all() or not (
+            0 <= start_time < end_time <= len(y) / sr
+        ):
+            raise ValueError("Loop boundaries must lie inside the source")
+        if end_time - start_time < settings["min_sample_length_ms"] / 1000:
+            raise ValueError("Loop is shorter than the minimum sample length")
+        audio, start, end, _, frames = self.render_loop_audio(
+            y, sr, int(start_time * sr), int(end_time * sr), settings
+        )
+        self._save_audio_slice(
+            audio, sr, output_path, settings["bit_depth"], settings["normalize"]
+        )
+        if settings["write_smpl_metadata"]:
+            self._write_smpl_chunk(output_path, 0, frames - 1, sr)
+        return {
+            "source_start_time": start / sr,
+            "source_end_time": end / sr,
+            "duration": len(audio) / sr,
+            "sample_rate": sr,
+            "bit_depth": settings["bit_depth"],
+            "loop_start": 0,
+            "loop_end": frames - 1,
+            "overlap_samples": end - start - frames,
+            "render_settings": settings,
+        }
+
     def process(
         self,
         data: Any,
@@ -454,20 +522,6 @@ class SlicingStage(AudioProcessingStage):
                 )
                 continue
 
-            # For loops, first nudge bounds to the cleanest local wraparound
-            # seam — good boundary placement beats any crossfade.
-            if sample_type == "loop":
-                start_sample, end_sample = self._nudge_loop_seam(
-                    y,
-                    start_sample,
-                    end_sample,
-                    merged_params.get("seam_search_ms", 10.0),
-                    sr,
-                )
-
-            # Optional imbricate tail: the exported file keeps the natural
-            # decay past the musical boundary so the next chunk can overlap
-            # it instead of needing a crossfade.
             tail_end_time = slice_point.get("tail_end_time")
             tail_end_sample = end_sample
             if tail_end_time is not None:
@@ -476,16 +530,15 @@ class SlicingStage(AudioProcessingStage):
             # Frames belonging to the loop region, excluding any appended tail.
             loop_frames: int | None = None
             if sample_type == "loop":
-                slice_audio = y[start_sample:end_sample]
-                if merged_params.get("apply_fades", True):  # pragma: no mutate
-                    slice_audio = self._apply_loop_crossfade(
-                        slice_audio, sr, merged_params["loop_crossfade_ms"]
-                    )
-                loop_frames = len(slice_audio)
-                if tail_end_sample > end_sample:
-                    slice_audio = np.concatenate(
-                        [slice_audio, y[end_sample:tail_end_sample]]
-                    )
+                (
+                    slice_audio,
+                    start_sample,
+                    end_sample,
+                    tail_end_sample,
+                    loop_frames,
+                ) = self.render_loop_audio(
+                    y, sr, start_sample, end_sample, merged_params, tail_end_time
+                )
             else:
                 if auto_detected:
                     # Onset times land on the attack; back off into the
