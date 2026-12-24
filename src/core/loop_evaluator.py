@@ -18,6 +18,14 @@ import audioread
 import librosa
 import numpy as np
 
+from src.core.musical_heuristics import (
+    DEFAULT_MUSICAL_HEURISTICS,
+    HarmonicProfile,
+    MusicalRule,
+    evaluate_musical_coherence,
+    score_harmonic_similarity,
+)
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -25,16 +33,18 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 DEFAULT_WEIGHTS: dict[str, float] = {
-    "beat_alignment": 0.15,
-    "spectral_similarity": 0.10,
-    "duration_quantization": 0.15,
+    "beat_alignment": 0.12,
+    "spectral_similarity": 0.08,
+    "duration_quantization": 0.06,
     "zero_crossing_cleanliness": 0.05,
-    "rms_energy_consistency": 0.10,
+    "rms_energy_consistency": 0.08,
     "onset_regularity": 0.05,
-    "spectral_stability": 0.10,
-    "boundary_masking": 0.10,
-    "repetition_support": 0.10,
-    "periodic_recurrence": 0.10,
+    "spectral_stability": 0.08,
+    "boundary_masking": 0.08,
+    "repetition_support": 0.09,
+    "periodic_recurrence": 0.09,
+    "harmonic_similarity": 0.12,
+    "musical_coherence": 0.10,
 }
 
 
@@ -98,6 +108,8 @@ class LoopHeuristicScores:
     boundary_masking: float = 0.0
     repetition_support: float = 0.0
     periodic_recurrence: float = 0.0
+    harmonic_similarity: float = 0.0
+    musical_coherence: float = 0.0
 
 
 @dataclasses.dataclass
@@ -109,6 +121,7 @@ class ScoredLoopCandidate:
     overall_score: float = 0.0  # weighted combination, 0.0–1.0
     issues: list[str] = field(default_factory=list)
     rank: int = 0  # 1-based rank after selection
+    musical_scores: dict[str, float] = field(default_factory=dict)
 
 
 @dataclasses.dataclass
@@ -545,6 +558,8 @@ class LoopEvaluator:
         max_raw_candidates: int = 200,
         recurrence_similarity: float = 0.97,
         silence_top_db: float | None = None,
+        clamp_to_bars: bool = True,
+        musical_heuristics: Sequence[MusicalRule] | None = None,
     ) -> None:
         """Configure scoring, bounded retention, and anchor similarity tolerance.
 
@@ -552,6 +567,8 @@ class LoopEvaluator:
         restricted to non-silent regions (librosa.effects.split threshold), so
         recordings with long silent gaps don't spend the candidate budget
         enumerating loops that span dead air. ``None`` searches the whole file.
+        ``clamp_to_bars`` snaps accepted beat-grid candidates to exact whole-bar
+        durations rather than leaving slight beat-tracking drift.
         """
         if max_raw_candidates < 1:
             raise ValueError("max_raw_candidates must be positive")
@@ -565,6 +582,12 @@ class LoopEvaluator:
         self.max_loop_duration = max_loop_duration
         self.max_raw_candidates = max_raw_candidates
         self.silence_top_db = silence_top_db
+        self.clamp_to_bars = clamp_to_bars
+        self.musical_heuristics: tuple[MusicalRule, ...] = (
+            tuple(musical_heuristics)
+            if musical_heuristics is not None
+            else DEFAULT_MUSICAL_HEURISTICS
+        )
 
     # ------------------------------------------------------------------
     # Candidate detection
@@ -589,7 +612,7 @@ class LoopEvaluator:
         """
         if sr <= 0:
             raise ValueError("sr must be positive")
-        bar_duration = (60.0 / bpm) * 4 if bpm > 0 else 2.0  # 4/4 time
+        bar_duration = 240.0 / bpm if bpm > 0 else 2.0  # 4/4 time
         audio_duration = len(y) / sr
 
         # Get beat positions
@@ -605,6 +628,7 @@ class LoopEvaluator:
             if not (0 <= start and end <= audio_duration):
                 return
             candidate = self._make_candidate(start, end, sr, bpm, bar_duration)
+            candidate.end_sample = min(candidate.end_sample, len(y))
             if candidate.end_sample <= candidate.start_sample:
                 return
             if features is None:
@@ -649,7 +673,19 @@ class LoopEvaluator:
                                 continue
                             if dur > target_dur + tol:
                                 break  # pragma: no mutate — region_beats sorted, so continue re-enters the same check
-                            offer(float(start_t), float(region_beats[j]), n_bars)
+                            if self.clamp_to_bars:
+                                start_f = float(start_t)
+                                end_f = float(region_beats[j])
+                                reg_start = region[0] / sr
+                                reg_end = region[1] / sr
+                                if start_f + target_dur <= reg_end:
+                                    offer(start_f, start_f + target_dur, n_bars)
+                                    break
+                                if end_f - target_dur >= reg_start:
+                                    offer(end_f - target_dur, end_f, n_bars)
+                                    break
+                            else:
+                                offer(float(start_t), float(region_beats[j]), n_bars)
         else:
             # Fallback: fixed-interval grid from BPM inside each region
             logger.info("Fewer than 4 beats detected; using fixed-interval grid")
@@ -697,6 +733,7 @@ class LoopEvaluator:
         sr: int,
         beat_times: np.ndarray,
         beat_spectrum: _BeatSpectrum | None = None,
+        harmonic_profile: HarmonicProfile | None = None,
     ) -> ScoredLoopCandidate:
         """Score a single candidate using all heuristics."""
         s = LoopHeuristicScores()
@@ -709,6 +746,8 @@ class LoopEvaluator:
 
         if beat_spectrum is None:
             beat_spectrum = _BeatSpectrum(y, sr)
+        if harmonic_profile is None:
+            harmonic_profile = HarmonicProfile(y, sr)
 
         s.beat_alignment = self._score_beat_alignment(candidate, beat_times)
         s.spectral_similarity = self._score_spectral_similarity(loop_audio, sr)
@@ -727,6 +766,14 @@ class LoopEvaluator:
         s.periodic_recurrence = self._score_periodic_recurrence(
             candidate, beat_spectrum
         )
+        musical_ctx = harmonic_profile.build_context(
+            candidate.start_sample, candidate.end_sample, candidate.duration_bars
+        )
+        s.harmonic_similarity = score_harmonic_similarity(musical_ctx)
+        s.musical_coherence, musical_scores, musical_issues = (
+            evaluate_musical_coherence(musical_ctx, self.musical_heuristics)
+        )
+        issues.extend(musical_issues)
 
         overall = sum(
             self.weights[name] * getattr(s, name) for name in dataclasses.asdict(s)
@@ -738,6 +785,7 @@ class LoopEvaluator:
             scores=s,
             overall_score=overall,
             issues=issues,
+            musical_scores=musical_scores,
         )
 
     def score_candidates(
@@ -749,8 +797,9 @@ class LoopEvaluator:
         """Score a list of candidates."""
         beat_times = self._get_beat_times(y, sr)
         beat_spectrum = _BeatSpectrum(y, sr)
+        harmonic_profile = HarmonicProfile(y, sr)
         return [
-            self.score_candidate(c, y, sr, beat_times, beat_spectrum)
+            self.score_candidate(c, y, sr, beat_times, beat_spectrum, harmonic_profile)
             for c in candidates
         ]
 
@@ -1226,9 +1275,11 @@ class LoopEvaluator:
         bar_duration: float,
     ) -> LoopCandidate:
         duration = end_time - start_time
+        start_sample = round(start_time * sr)
+        end_sample = start_sample + round(duration * sr)
         return LoopCandidate(
-            start_sample=int(start_time * sr),
-            end_sample=int(end_time * sr),
+            start_sample=start_sample,
+            end_sample=end_sample,
             start_time=start_time,
             end_time=end_time,
             duration=duration,

@@ -187,6 +187,82 @@ document.addEventListener('DOMContentLoaded', () => {
         label.textContent = 'repeat boundary';
         return half / buffer.sampleRate * 1000;
     }
+    function bufferBins(buffer, targetBins = 240) {
+        const samples = buffer.getChannelData(0);
+        if (!samples.length) return [];
+        const nBins = Math.min(targetBins, samples.length);
+        const result = [];
+        for (let i = 0; i < nBins; i++) {
+            const start = Math.floor(i * samples.length / nBins);
+            const end = Math.max(start + 1, Math.floor((i + 1) * samples.length / nBins));
+            let low = Infinity;
+            let high = -Infinity;
+            for (let j = start; j < end; j++) {
+                const value = samples[j];
+                if (value < low) low = value;
+                if (value > high) high = value;
+            }
+            result.push([low, high]);
+        }
+        return result;
+    }
+    function sourceSliceBins(slice) {
+        const source = windowData && slice.start_time >= windowData.start && slice.end_time <= windowData.end
+            ? {start: windowData.start, end: windowData.end, waveform: windowData.waveform}
+            : overview ? {start: 0, end: overview.duration, waveform: overview.waveform} : null;
+        if (!source || !source.waveform?.length || source.end <= source.start) return [];
+        const len = source.waveform.length;
+        const span = source.end - source.start;
+        const startIdx = Math.max(0, Math.min(len - 1, Math.floor((slice.start_time - source.start) / span * len)));
+        const endIdx = Math.max(startIdx + 1, Math.min(len, Math.ceil((slice.end_time - source.start) / span * len)));
+        return source.waveform.slice(startIdx, endIdx);
+    }
+    function loopPreviewBins(slice) {
+        if (slice.renderedWaveform?.length) return slice.renderedWaveform;
+        if (!slice.edited && slice.preview_waveform?.length) return slice.preview_waveform;
+        return sourceSliceBins(slice);
+    }
+    function renderLoopPreview(svg, slice, index) {
+        svg.replaceChildren();
+        const bins = loopPreviewBins(slice);
+        const mid = Math.floor(bins.length / 2);
+        const rotated = bins.length ? [...bins.slice(mid), ...bins.slice(0, mid)] : [];
+        const seamX = rotated.length ? ((rotated.length - mid) / rotated.length) * 360 : 180;
+        const title = document.createElementNS(svgNS, 'title');
+        title.textContent = slice.renderedWaveform
+            ? `Loop ${index + 1} rendered waveform (repeat seam centered)`
+            : `Loop ${index + 1} waveform preview (repeat seam centered)`;
+        svg.append(title);
+        element('rect', {x: seamX, y: 4, width: 360 - seamX, height: 80, fill: '#047857', 'fill-opacity': 0.06, 'pointer-events': 'none'}, svg);
+        element('line', {x1: 0, x2: 360, y1: 44, y2: 44, stroke: '#cbd5e1', 'stroke-width': 1, 'stroke-opacity': 0.6, 'pointer-events': 'none'}, svg);
+        if (rotated.length) {
+            let clipPeak = 0;
+            rotated.forEach(([low, high]) => {
+                clipPeak = Math.max(clipPeak, Math.abs(low), Math.abs(high));
+            });
+            const scale = Math.max(clipPeak, (overview?.peak || 1) * 0.05, 1e-6);
+            const y = value => 44 - (value / scale) * 30;
+            const path = rotated.map(([low, high], i) => {
+                const bx = (i + 0.5) / rotated.length * 360;
+                let yHi = y(high);
+                let yLo = y(low);
+                if (Math.abs(yLo - yHi) < 1) {
+                    yHi -= 0.5;
+                    yLo += 0.5;
+                }
+                return `M${bx},${yHi}V${yLo}`;
+            }).join(' ');
+            element('path', {d: path, stroke: '#0369a1', 'stroke-width': 1.25, fill: 'none', 'pointer-events': 'none'}, svg);
+        }
+        element('line', {x1: seamX, x2: seamX, y1: 4, y2: 84, stroke: '#92400e', 'stroke-width': 2, 'stroke-dasharray': '4 2', 'data-seam-line': 'true', 'pointer-events': 'none'}, svg);
+        const leftLabel = element('text', {x: 6, y: 13, fill: 'currentColor', opacity: 0.65, 'font-size': 10, 'pointer-events': 'none'}, svg);
+        leftLabel.textContent = '2nd half →';
+        const seamLabel = element('text', {x: Math.min(seamX + 4, 320), y: 13, fill: '#92400e', 'font-size': 10, 'font-weight': 600, 'pointer-events': 'none'}, svg);
+        seamLabel.textContent = 'seam';
+        const rightLabel = element('text', {x: 354, y: 13, 'text-anchor': 'end', fill: 'currentColor', opacity: 0.65, 'font-size': 10, 'pointer-events': 'none'}, svg);
+        rightLabel.textContent = '→ 1st half';
+        svg.dataset.source = slice.renderedWaveform ? 'rendered' : 'source';
+    }
     async function rendered(slice) {
         const signature = `${slice.start_time}:${slice.end_time}:${renderRevision}`;
         if (slice.asset?.signature === signature) return slice.asset;
@@ -235,8 +311,12 @@ document.addEventListener('DOMContentLoaded', () => {
             transport.dataset.renderToken = asset.token;
             transport.dataset.renderedDuration = buffer.duration;
             const seamMs = renderSeam(buffer).toFixed(1);
+            slice.renderedWaveform = bufferBins(buffer, 240);
+            const previewSvg = list.querySelector(`[data-loop-preview="${index}"]`);
+            if (previewSvg) renderLoopPreview(previewSvg, slice, index);
             const meta = asset.metadata;
-            $('render-details').textContent = `Actual rendered loop: ${seconds(meta.duration)} · ${meta.sample_rate} Hz · ${meta.bit_depth} bit WAV. Source after seam alignment: ${seconds(meta.source_start_time)}–${seconds(meta.source_end_time)}. The plot shows the final ${seamMs} ms followed by the first ${seamMs} ms of this exact file.`;
+            const renderedBars = (meta.duration * overview.bpm / 240).toFixed(2);
+            $('render-details').textContent = `Actual rendered loop: ${seconds(meta.duration)} (${renderedBars} bars) · ${meta.sample_rate} Hz · ${meta.bit_depth} bit WAV. Source after seam alignment: ${seconds(meta.source_start_time)}–${seconds(meta.source_end_time)}. The plot shows the final ${seamMs} ms followed by the first ${seamMs} ms of this exact file.`;
         } catch (error) {
             if (request === playbackRevision) { transport.textContent = error.message; transport.dataset.looping = 'false'; }
         }
@@ -268,7 +348,15 @@ document.addEventListener('DOMContentLoaded', () => {
             play.addEventListener('click', () => selectCandidate(index));
             const description = document.createElement('p');
             description.textContent = candidateLabel(slice, index);
-            card.append(label, description, play);
+            const previewSvg = document.createElementNS(svgNS, 'svg');
+            previewSvg.setAttribute('viewBox', '0 0 360 88');
+            previewSvg.setAttribute('class', 'w-full border border-base-300 rounded-box bg-base-100 cursor-pointer');
+            previewSvg.setAttribute('role', 'img');
+            previewSvg.setAttribute('aria-label', `Loop ${index + 1} waveform with seam centered`);
+            previewSvg.dataset.loopPreview = String(index);
+            previewSvg.addEventListener('click', () => selectCandidate(index));
+            renderLoopPreview(previewSvg, slice, index);
+            card.append(label, description, previewSvg, play);
             if (!slice.edited && slice.metadata?.issues?.length) {
                 const issues = document.createElement('p');
                 issues.textContent = slice.metadata.issues.join('; ');
@@ -296,6 +384,7 @@ document.addEventListener('DOMContentLoaded', () => {
         slice[`${boundary}_time`] = value;
         slice.edited = true;
         slice.asset = null;
+        slice.renderedWaveform = null;
         stop();
         clearRenderedView();
         $('loop-start').value = slice.start_time.toFixed(6);
@@ -335,9 +424,10 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     function renderSettingsChanged() {
         renderRevision += 1;
-        slices.forEach(slice => { slice.asset = null; });
+        slices.forEach(slice => { slice.asset = null; slice.renderedWaveform = null; });
         stop();
         clearRenderedView();
+        if (slices.length) drawList();
         if (selected >= 0) { clearTimeout(editTimer); editTimer = setTimeout(() => audition(), 300); }
     }
     form.addEventListener('input', event => {

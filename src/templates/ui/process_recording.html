@@ -45,7 +45,7 @@
                         <div class="field"><label for="loop_silence">Quiet passages</label><select id="loop_silence" name="loop_silence"><option value="keep">Keep softer material</option><option value="balanced" selected>Skip quiet gaps</option><option value="strong">Focus on louder passages</option></select></div>
                         <div class="field"><label for="loop_count">Maximum loops to review</label><input id="loop_count" name="loop_count" type="number" min="1" max="50" value="12"></div>
                     </div></div>
-                    <p class="text-sm">Searches 1, 2 and 4 bar phrases in 4/4 using estimated tempo. Beat timing can vary; bar lengths are approximate. Guided mode uses the workflow’s default click-prevention fades and rendering settings.</p>
+                    <p class="text-sm">Searches 1, 2 and 4 bar phrases in 4/4 using estimated tempo. Candidates clamp to exact bar intervals and crossfades preserve exact loop length when surrounding source audio is available. Guided mode uses the workflow’s default click-prevention fades and rendering settings.</p>
                     <p id="source-summary" role="status">Analyzing audio and finding quiet gaps…</p>
                     <p id="region-summary" class="text-sm"></p>
                     <div class="flex flex-wrap gap-2" aria-label="Timeline navigation">

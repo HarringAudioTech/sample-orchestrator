@@ -56,6 +56,7 @@ class SlicingStage(AudioProcessingStage):
             "apply_fades": True,
             "loop_crossfade_ms": 10.0,
             "seam_search_ms": 10.0,
+            "preserve_loop_length": True,
             "write_smpl_metadata": True,
             "fade_in_ms": 2,  # Micro-fade to prevent clicks
             "fade_out_ms": 2,  # Micro-fade to prevent clicks
@@ -122,28 +123,109 @@ class SlicingStage(AudioProcessingStage):
         return np.concatenate([audio_data[overlap:-overlap], transition])
 
     @staticmethod
+    def _source_crossfade_plan(
+        total_length: int,
+        start_sample: int,
+        end_sample: int,
+        sr: int,
+        crossfade_ms: float,
+        prefer_post: bool = False,
+    ) -> tuple[str, int]:
+        """Choose a source-backed crossfade mode and overlap sample count."""
+        length = end_sample - start_sample
+        overlap = min(max(int(crossfade_ms * sr / 1000.0), 0), length // 2)
+        if overlap < 2:
+            return "none", 0
+        avail_pre = max(0, start_sample)
+        avail_post = max(0, total_length - end_sample)
+        if prefer_post and avail_post >= overlap:
+            return "post", overlap
+        if avail_pre >= overlap:
+            return "pre", overlap
+        if avail_post >= overlap:
+            return "post", overlap
+        best_avail = max(avail_pre, avail_post)
+        if best_avail >= 2:
+            return ("post" if avail_post >= avail_pre else "pre"), min(
+                best_avail, overlap
+            )
+        return "internal", overlap
+
+    def _apply_source_backed_crossfade(
+        self,
+        y: np.ndarray,
+        start_sample: int,
+        end_sample: int,
+        sr: int,
+        crossfade_ms: float,
+        prefer_post: bool = False,
+    ) -> tuple[np.ndarray, int]:
+        """Apply a loop crossfade using adjacent source audio to preserve exact length."""
+        mode, ov = self._source_crossfade_plan(
+            len(y), start_sample, end_sample, sr, crossfade_ms, prefer_post=prefer_post
+        )
+        if mode == "none":
+            return y[start_sample:end_sample].copy(), 0
+        if mode == "internal":
+            return (
+                self._apply_loop_crossfade(
+                    y[start_sample:end_sample], sr, crossfade_ms
+                ),
+                ov,
+            )
+        gain = np.linspace(0.0, 1.0, ov)
+        gain = gain * gain * (3.0 - 2.0 * gain)
+        if y.ndim > 1:
+            gain = gain[:, None]
+        if mode == "pre":
+            transition = (
+                y[end_sample - ov : end_sample] * (1.0 - gain)
+                + y[start_sample - ov : start_sample] * gain
+            )
+            return np.concatenate([y[start_sample : end_sample - ov], transition]), ov
+        transition = (
+            y[end_sample : end_sample + ov] * (1.0 - gain)
+            + y[start_sample : start_sample + ov] * gain
+        )
+        return np.concatenate([transition, y[start_sample + ov : end_sample]]), ov
+
+    @staticmethod
     def _nudge_loop_seam(
         y: np.ndarray,
         start_sample: int,
         end_sample: int,
         seam_search_ms: float,
         sr: int,
+        preserve_length: bool = True,
     ) -> tuple[int, int]:
         """Nudge loop bounds to the cleanest wraparound seam nearby.
 
-        Boundary placement beats fading: coordinate-descent search for the
-        (start, end) pair with the best wraparound value/slope continuity
-        within ±seam_search_ms of the requested bounds.
+        When ``preserve_length`` is True, applies a rigid shift so the exact
+        bar-length duration is preserved. Otherwise uses independent
+        coordinate-descent search on start and end within ±seam_search_ms.
         """
         from src.core.loop_evaluator import LoopEvaluator
 
         evaluator = LoopEvaluator()
         radius = int(seam_search_ms * sr / 1000.0)
-        if radius < 1:
+        if radius < 1 or start_sample >= end_sample:
             return start_sample, end_sample
 
         def seam(s: int, e: int) -> float:
             return evaluator._score_zero_crossings(y, s, e, sr)
+
+        if preserve_length:
+            min_shift = max(-radius, -start_sample)
+            max_shift = min(radius, len(y) - end_sample)
+            best_d = 0
+            best = seam(start_sample, end_sample)
+            for d in range(min_shift, max_shift + 1):
+                if d == 0:
+                    continue
+                score = seam(start_sample + d, end_sample + d)
+                if score > best:
+                    best_d, best = d, score
+            return start_sample + best_d, end_sample + best_d
 
         best_s, best_e = start_sample, end_sample
         best = seam(best_s, best_e)
@@ -275,10 +357,16 @@ class SlicingStage(AudioProcessingStage):
         tail_end_time: float | None = None,
     ) -> tuple[np.ndarray, int, int, int, int]:
         """Render loop boundaries and seam processing for both audition and export."""
+        preserve_length = params.get("preserve_loop_length", True)
         # For loops, first nudge bounds to the cleanest local wraparound
         # seam — good boundary placement beats any crossfade.
         start_sample, end_sample = self._nudge_loop_seam(
-            y, start_sample, end_sample, params.get("seam_search_ms", 10.0), sr
+            y,
+            start_sample,
+            end_sample,
+            params.get("seam_search_ms", 10.0),
+            sr,
+            preserve_length=preserve_length,
         )
         # Optional imbricate tail: the exported file keeps the natural
         # decay past the musical boundary so the next chunk can overlap
@@ -286,11 +374,24 @@ class SlicingStage(AudioProcessingStage):
         tail_end_sample = end_sample
         if tail_end_time is not None:
             tail_end_sample = min(max(int(tail_end_time * sr), end_sample), len(y))
-        slice_audio = y[start_sample:end_sample]
         if params.get("apply_fades", True):  # pragma: no mutate
-            slice_audio = self._apply_loop_crossfade(
-                slice_audio, sr, params.get("loop_crossfade_ms", 10.0)
-            )
+            if preserve_length:
+                slice_audio, _ = self._apply_source_backed_crossfade(
+                    y,
+                    start_sample,
+                    end_sample,
+                    sr,
+                    params.get("loop_crossfade_ms", 10.0),
+                    prefer_post=tail_end_sample > end_sample,
+                )
+            else:
+                slice_audio = self._apply_loop_crossfade(
+                    y[start_sample:end_sample],
+                    sr,
+                    params.get("loop_crossfade_ms", 10.0),
+                )
+        else:
+            slice_audio = y[start_sample:end_sample]
         loop_frames = len(slice_audio)
         if tail_end_sample > end_sample:
             slice_audio = np.concatenate([slice_audio, y[end_sample:tail_end_sample]])
@@ -313,9 +414,23 @@ class SlicingStage(AudioProcessingStage):
             raise ValueError("Loop boundaries must lie inside the source")
         if end_time - start_time < settings["min_sample_length_ms"] / 1000:
             raise ValueError("Loop is shorter than the minimum sample length")
+        req_start = max(round(start_time * sr), 0)
+        req_end = min(req_start + round((end_time - start_time) * sr), len(y))
         audio, start, end, _, frames = self.render_loop_audio(
-            y, sr, int(start_time * sr), int(end_time * sr), settings
+            y, sr, req_start, req_end, settings
         )
+        crossfade_samples = 0
+        if settings.get("apply_fades", True):
+            if settings.get("preserve_loop_length", True):
+                _, crossfade_samples = self._source_crossfade_plan(
+                    len(y),
+                    start,
+                    end,
+                    sr,
+                    settings.get("loop_crossfade_ms", 10.0),
+                )
+            else:
+                crossfade_samples = max(0, end - start - frames)
         self._save_audio_slice(
             audio, sr, output_path, settings["bit_depth"], settings["normalize"]
         )
@@ -329,7 +444,8 @@ class SlicingStage(AudioProcessingStage):
             "bit_depth": settings["bit_depth"],
             "loop_start": 0,
             "loop_end": frames - 1,
-            "overlap_samples": end - start - frames,
+            "overlap_samples": max(0, end - start - frames),
+            "crossfade_samples": crossfade_samples,
             "render_settings": settings,
         }
 
@@ -486,22 +602,27 @@ class SlicingStage(AudioProcessingStage):
                 )
                 continue
 
-            start_sample = int(start_time * sr)
-            end_sample = int(end_time * sr)
-
-            start_sample = max(start_sample, 0)
-            end_sample = min(end_sample, len(y))
-            if start_sample >= end_sample:  # pragma: no mutate
-                logger.warning(
-                    f"Skipping invalid slice (start >= end): {start_time}s - {end_time}s"
-                )
-                continue
-
             # Determine sample type from slice metadata or params
             sample_type = slice_point.get(
                 "type",
                 merged_params.get("sample_type", "one_shot"),  # pragma: no mutate
             )
+
+            if sample_type == "loop":
+                start_sample = max(round(start_time * sr), 0)
+                end_sample = min(
+                    start_sample + round((end_time - start_time) * sr), len(y)
+                )
+            else:
+                start_sample = int(start_time * sr)
+                end_sample = int(end_time * sr)
+                start_sample = max(start_sample, 0)
+                end_sample = min(end_sample, len(y))
+            if start_sample >= end_sample:  # pragma: no mutate
+                logger.warning(
+                    f"Skipping invalid slice (start >= end): {start_time}s - {end_time}s"
+                )
+                continue
 
             # Check min/max sample length. Loops are exempt from the maximum:
             # they legitimately run to tens of seconds.
@@ -615,6 +736,22 @@ class SlicingStage(AudioProcessingStage):
                 ),
             }
             if loop_frames:
+                crossfade_samples = 0
+                if merged_params.get("apply_fades", True):
+                    if merged_params.get("preserve_loop_length", True):
+                        _, crossfade_samples = self._source_crossfade_plan(
+                            len(y),
+                            start_sample,
+                            end_sample,
+                            sr,
+                            merged_params.get("loop_crossfade_ms", 10.0),
+                            prefer_post=tail_end_sample > end_sample,
+                        )
+                    else:
+                        crossfade_samples = max(
+                            0, end_sample - start_sample - loop_frames
+                        )
+                slice_metadata["crossfade_samples"] = crossfade_samples
                 # File-relative loop region in sample frames, excluding any
                 # appended decay tail; consumers that support loops (e.g.
                 # Decent Sampler) use these directly.

@@ -1260,3 +1260,48 @@ class TestRealFixtures:
             assert c.start_time >= 0.0
             assert c.end_time <= result.duration + 0.05
             assert c.start_time < c.end_time
+
+    def test_clamp_to_bars_snaps_jittery_beats(self):
+        sr = 8000
+        # 120 BPM => 2.0s per bar; jitter beat times slightly off exact grid.
+        beats = np.array([0.0, 0.51, 1.02, 1.49, 2.03, 2.51, 3.02, 3.48, 3.97])
+        y = np.zeros(sr * 5, dtype=np.float32)
+
+        ev_clamped = LoopEvaluator(clamp_to_bars=True)
+        with patch.object(ev_clamped, "_get_beat_times", return_value=beats):
+            clamped = ev_clamped.detect_candidates(y, sr, 120.0)
+        assert clamped
+        assert all(
+            round(c.duration_bars, 6) in {1.0, 2.0, 4.0, 8.0, 16.0} for c in clamped
+        )
+
+        ev_raw = LoopEvaluator(clamp_to_bars=False)
+        with patch.object(ev_raw, "_get_beat_times", return_value=beats):
+            raw = ev_raw.detect_candidates(y, sr, 120.0)
+        assert any(abs(c.duration_bars - 1.0) > 0.005 for c in raw)
+
+    def test_real_harmonic_loop_exact_bar_length_after_render(self, tmp_path):
+        from src.core.stages.slicing_stage import SlicingStage
+
+        ev = LoopEvaluator(silence_top_db=40.0, clamp_to_bars=True)
+        result = ev.evaluate(HARMONIC_LOOP, n=3)
+        assert result.selected_candidates
+        stage = SlicingStage()
+        for scored in result.selected_candidates:
+            c = scored.candidate
+            n_bars = round(c.duration_bars)
+            assert n_bars in {1, 2, 4, 8, 16}
+            assert c.duration_bars == pytest.approx(n_bars, abs=1e-4)
+            expected_samples = round(n_bars * 240.0 / result.detected_bpm * 44100)
+            for crossfade_ms in (0.0, 10.0, 30.0):
+                out_path = str(tmp_path / f"loop_{scored.rank}_{crossfade_ms}.wav")
+                meta = stage.render_loop_file(
+                    HARMONIC_LOOP,
+                    out_path,
+                    c.start_time,
+                    c.end_time,
+                    {"loop_crossfade_ms": crossfade_ms},
+                )
+                rendered_samples = sf.info(out_path).frames
+                assert abs(rendered_samples - expected_samples) <= 1
+                assert meta["overlap_samples"] == 0

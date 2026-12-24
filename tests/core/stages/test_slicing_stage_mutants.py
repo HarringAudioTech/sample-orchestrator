@@ -70,6 +70,7 @@ class TestDefaultsAndProperties:
             "apply_fades": True,
             "loop_crossfade_ms": 10.0,
             "seam_search_ms": 10.0,
+            "preserve_loop_length": True,
             "write_smpl_metadata": True,
             "fade_in_ms": 2,
             "fade_out_ms": 2,

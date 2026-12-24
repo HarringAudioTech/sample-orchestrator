@@ -58,6 +58,7 @@ class SlicePlanningStage(AudioProcessingStage):
                 "max_raw_candidates": 200,
                 "recurrence_similarity": 0.97,
                 "silence_top_db": 40.0,
+                "clamp_to_bars": True,
             },
         }
 
@@ -141,6 +142,7 @@ class SlicePlanningStage(AudioProcessingStage):
                     max_raw_candidates=loop_params["max_raw_candidates"],
                     recurrence_similarity=loop_params["recurrence_similarity"],
                     silence_top_db=loop_params.get("silence_top_db"),
+                    clamp_to_bars=loop_params.get("clamp_to_bars", True),
                 )
                 result = evaluator.evaluate(
                     file_path,
@@ -162,6 +164,7 @@ class SlicePlanningStage(AudioProcessingStage):
                                 "duration_bars": sc.candidate.duration_bars,
                                 "bpm": sc.candidate.bpm,
                                 "loop_scores": dataclasses.asdict(sc.scores),
+                                "musical_scores": dict(sc.musical_scores),
                                 "issues": list(sc.issues),
                                 "loop_relationships": result.relationship_metadata(
                                     sc.candidate

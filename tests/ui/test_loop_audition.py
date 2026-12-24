@@ -73,6 +73,7 @@ def test_audition_is_production_output_and_export_is_identical(
         "param_4_seam_search_ms": "10",
         "param_4_min_sample_length_ms": "20",
         "param_4_apply_fades": "on",
+        "param_4_preserve_loop_length": "on",
         "param_4_write_smpl_metadata": "on",
     }
     if normalize:
@@ -100,10 +101,12 @@ def test_audition_is_production_output_and_export_is_identical(
     )
     assert Path(production[0]["file_path"]).read_bytes() == audio.content
     metadata = result["metadata"]
-    assert metadata["overlap_samples"] == round(crossfade * 44100 / 1000)
+    assert metadata["overlap_samples"] == 0
+    assert metadata["crossfade_samples"] == (
+        int(crossfade * 44100 / 1000) if crossfade else 0
+    )
     assert metadata["duration"] == pytest.approx(
         metadata["source_end_time"] - metadata["source_start_time"]
-        - metadata["overlap_samples"] / 44100
     )
     assert metadata["loop_end"] + 1 == round(metadata["duration"] * 44100)
     accepted = client.post(
@@ -184,24 +187,36 @@ def test_recording_ownership_and_stale_source(
 
 
 def test_plan_provenance_survives_export_without_stale_edit_scores(
-    client: TestClient, loop_recording: RecordingModel, monkeypatch: Any,
+    client: TestClient,
+    loop_recording: RecordingModel,
+    monkeypatch: Any,
 ) -> None:
     """Preserve server-owned relationship JSON, but never present old scores as edited scores."""
     from src.ui import routes
 
     analysis = {
-        "confidence": 0.8, "bpm": 120.0,
-        "loop_relationships": {"schema_version": 1, "candidate_id": "loop:123:456", "interval_basis": "analysis_source"},
+        "confidence": 0.8,
+        "bpm": 120.0,
+        "loop_relationships": {
+            "schema_version": 1,
+            "candidate_id": "loop:123:456",
+            "interval_basis": "analysis_source",
+        },
     }
     monkeypatch.setattr(routes, "_source_overview", lambda path: {"bpm": 120.0})
-    monkeypatch.setattr(routes, "_preview_loop_plan", lambda *args: [
-        {"start_time": 0.131, "end_time": 1.739, "metadata": analysis}
-    ])
+    monkeypatch.setattr(
+        routes,
+        "_preview_loop_plan",
+        lambda *args: [{"start_time": 0.131, "end_time": 1.739, "metadata": analysis}],
+    )
     plan = client.post(f"{_base(loop_recording)}/plan").json()
     body = {"start": "0.131", "end": "1.739", "plan_token": plan["plan_token"]}
     unedited = client.post(f"{_base(loop_recording)}/audition", data=body)
     assert unedited.status_code == 200
-    assert unedited.json()["metadata"]["loop_relationships"] == analysis["loop_relationships"]
+    assert (
+        unedited.json()["metadata"]["loop_relationships"]
+        == analysis["loop_relationships"]
+    )
     body["start"] = "0.132"
     edited = client.post(f"{_base(loop_recording)}/audition", data=body)
     assert edited.status_code == 200
@@ -211,7 +226,9 @@ def test_plan_provenance_survives_export_without_stale_edit_scores(
     assert "loop_relationships" not in metadata
     assert metadata["planned_candidate"] == analysis
     body["candidate_index"] = "99"
-    assert client.post(f"{_base(loop_recording)}/audition", data=body).status_code == 422
+    assert (
+        client.post(f"{_base(loop_recording)}/audition", data=body).status_code == 422
+    )
 
 
 def test_zoom_returns_new_source_detail(
@@ -259,3 +276,42 @@ def test_automatic_silence_regions_use_planner_detection(
         assert overview["regions"][name][-1][1] < 2.1
     sf.write(loop_recording.file_path, np.zeros(sr), sr)
     assert _source_overview(loop_recording.file_path)["regions"]["balanced"] == []
+
+
+def test_plan_attaches_preview_waveform_without_polluting_stored_plan(
+    client: TestClient,
+    loop_recording: RecordingModel,
+    monkeypatch: Any,
+) -> None:
+    """/plan returns downsampled preview bins while .plan.json keeps clean metadata."""
+    import json
+
+    from src.ui import routes
+
+    analysis = {"confidence": 0.82, "bpm": 120.0}
+    monkeypatch.setattr(routes, "_source_overview", lambda path: {"bpm": 120.0})
+    monkeypatch.setattr(
+        routes,
+        "_preview_loop_plan",
+        lambda *args: [{"start_time": 0.25, "end_time": 1.25, "metadata": analysis}],
+    )
+    response = client.post(f"{_base(loop_recording)}/plan")
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert len(payload["slices"]) == 1
+    preview = payload["slices"][0]["preview_waveform"]
+    assert 1 <= len(preview) <= 240
+    source, sr = sf.read(loop_recording.file_path)
+    segment = source[int(0.25 * sr) : int(1.25 * sr)].mean(axis=1)
+    assert min(pair[0] for pair in preview) == pytest.approx(
+        float(segment.min()), abs=1e-5
+    )
+    assert max(pair[1] for pair in preview) == pytest.approx(
+        float(segment.max()), abs=1e-5
+    )
+    plan_path = loop_audition._asset_path(
+        loop_recording.project_id, loop_recording.id, payload["plan_token"]
+    ).with_suffix(".plan.json")
+    stored = json.loads(plan_path.read_text())
+    assert "preview_waveform" not in stored["slices"][0]
+    assert stored["slices"][0]["metadata"] == analysis

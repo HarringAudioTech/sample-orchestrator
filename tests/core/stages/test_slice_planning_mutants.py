@@ -120,6 +120,7 @@ class TestLoopPlanning:
             overall_score=0.9,
             rank=1,
             scores=scores,
+            musical_scores={"seam_interval_resolution": 0.85},
             issues=["wobble"],
         )
         result_mock = MagicMock(selected_candidates=[scored])
@@ -141,6 +142,7 @@ class TestLoopPlanning:
             "duration_bars": 4,
             "bpm": 120.0,
             "loop_scores": dataclasses.asdict(scores),
+            "musical_scores": {"seam_interval_resolution": 0.85},
             "issues": ["wobble"],
             "loop_relationships": relationships,
         }
@@ -206,6 +208,7 @@ class TestParamsAndProperties:
                 "max_raw_candidates": 200,
                 "recurrence_similarity": 0.97,
                 "silence_top_db": 40.0,
+                "clamp_to_bars": True,
             },
         }
 
