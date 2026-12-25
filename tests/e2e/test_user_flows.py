@@ -241,6 +241,62 @@ class TestProcessingFlow:
         page.wait_for_url("**/recordings/*", timeout=60000)
         assert page.locator("td").count() >= 1
 
+    def test_submillisecond_boundaries_submit_without_invalidating_score(
+        self, page: Page, live_server, created_project, uploaded_recording
+    ):
+        """6-decimal planned bounds pass native validation and keep scores on no-op change."""
+        base = (
+            f"{live_server}/projects/{created_project}/recordings/{uploaded_recording}"
+        )
+        page.route(
+            "**/plan",
+            lambda route: route.fulfill(
+                json={
+                    "slices": [
+                        {
+                            "start_time": 0.021347,
+                            "end_time": 0.201893,
+                            "metadata": {"confidence": 0.8},
+                        }
+                    ]
+                }
+            ),
+        )
+        page.goto(f"{base}/process")
+        expect(page.locator("#preview-plan")).to_be_enabled(timeout=60000)
+        page.click("#preview-plan")
+        page.get_by_role("button", name="Audition loop 1").click()
+        transport = page.locator("#loop-transport")
+        expect(transport).to_have_attribute("data-looping", "true", timeout=30000)
+        validity = page.evaluate("""
+            () => ['loop-start', 'loop-end'].map(id => {
+                const el = document.getElementById(id);
+                return {valid: el.checkValidity(), stepMismatch: el.validity.stepMismatch};
+            })
+        """)
+        assert validity == [
+            {"valid": True, "stepMismatch": False},
+            {"valid": True, "stepMismatch": False},
+        ]
+        # Re-dispatching change with the displayed 6-decimal value must not edit/invalidate.
+        page.locator("#loop-start").dispatch_event("change")
+        expect(page.locator("#planned-slices")).to_contain_text("heuristic score 80%")
+        expect(page.locator("#planned-slices")).not_to_contain_text("boundaries edited")
+        with page.expect_response("**/accept-loops") as accepted:
+            page.get_by_role("button", name="Create selected loops for review").click()
+        assert accepted.value.status == 200
+        page.wait_for_url("**/recordings/*")
+        # Also verify an actual boundary move (+1 ms) still invalidates scores.
+        page.goto(f"{base}/process")
+        expect(page.locator("#preview-plan")).to_be_enabled(timeout=60000)
+        page.click("#preview-plan")
+        page.get_by_role("button", name="Audition loop 1").click()
+        expect(transport).to_have_attribute("data-looping", "true", timeout=30000)
+        start = page.get_by_role("slider", name="Loop start", exact=True)
+        start.focus()
+        start.press("ArrowRight")
+        expect(page.locator("#planned-slices")).to_contain_text("boundaries edited")
+
 
 class TestConditionalUI:
     def test_dspreset_button_only_for_virtual_instrument(

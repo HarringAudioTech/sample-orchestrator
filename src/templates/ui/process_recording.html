@@ -65,8 +65,8 @@
                     <div id="loop-editor" hidden><div class="space-y-4 border border-base-300 rounded-box p-4">
                         <h3 id="selected-loop-heading">Selected loop</h3>
                         <div class="grid gap-3 sm:grid-cols-3">
-                            <div class="field"><label for="loop-start">Source start (seconds)</label><input id="loop-start" type="number" min="0" step="0.001"></div>
-                            <div class="field"><label for="loop-end">Source end (seconds)</label><input id="loop-end" type="number" min="0" step="0.001"></div>
+                            <div class="field"><label for="loop-start">Source start (seconds)</label><input id="loop-start" type="number" min="0" step="any"></div>
+                            <div class="field"><label for="loop-end">Source end (seconds)</label><input id="loop-end" type="number" min="0" step="any"></div>
                             <div class="field"><label for="loop-seam">Seam treatment</label><select id="loop-seam" name="loop_seam"><option value="natural">Natural — boundary alignment only</option><option value="smooth" selected>Smooth — short crossfade</option><option value="soft">Softer — longer crossfade</option></select></div>
                         </div>
                         <div class="flex flex-wrap gap-2">

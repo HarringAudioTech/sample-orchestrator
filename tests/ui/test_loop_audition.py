@@ -217,6 +217,24 @@ def test_plan_provenance_survives_export_without_stale_edit_scores(
         unedited.json()["metadata"]["loop_relationships"]
         == analysis["loop_relationships"]
     )
+    # Sub-microsecond rounding noise preserves candidate metadata/scores.
+    body["start"] = str(0.131 + 4e-7)
+    rounded = client.post(f"{_base(loop_recording)}/audition", data=body)
+    assert rounded.status_code == 200
+    assert "boundary_edited" not in rounded.json()["metadata"]
+    assert rounded.json()["metadata"]["confidence"] == analysis["confidence"]
+    assert (
+        rounded.json()["metadata"]["loop_relationships"]
+        == analysis["loop_relationships"]
+    )
+    # A real single-sample shift (~2.27e-5 s at 44.1 kHz) invalidates scores.
+    body["start"] = str(0.131 + 1 / 44100)
+    one_sample = client.post(f"{_base(loop_recording)}/audition", data=body)
+    assert one_sample.status_code == 200
+    one_sample_meta = one_sample.json()["metadata"]
+    assert one_sample_meta["boundary_edited"] is True
+    assert "confidence" not in one_sample_meta
+    assert one_sample_meta["planned_candidate"] == analysis
     body["start"] = "0.132"
     edited = client.post(f"{_base(loop_recording)}/audition", data=body)
     assert edited.status_code == 200

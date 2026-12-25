@@ -381,8 +381,17 @@ document.addEventListener('DOMContentLoaded', () => {
         const slice = slices[selected];
         if (boundary === 'start') value = Math.max(0, Math.min(value, slice.end_time - 0.02));
         else value = Math.min(overview.duration, Math.max(value, slice.start_time + 0.02));
+        if (Math.abs(value - slice[`${boundary}_time`]) < 1e-6) return;
         slice[`${boundary}_time`] = value;
-        slice.edited = true;
+        const plannedStart = slice.planned_start_time ?? slice.start_time;
+        const plannedEnd = slice.planned_end_time ?? slice.end_time;
+        if (Math.abs(slice.start_time - plannedStart) < 1e-6 && Math.abs(slice.end_time - plannedEnd) < 1e-6) {
+            slice.start_time = plannedStart;
+            slice.end_time = plannedEnd;
+            slice.edited = false;
+        } else {
+            slice.edited = true;
+        }
         slice.asset = null;
         slice.renderedWaveform = null;
         stop();
@@ -480,7 +489,12 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const result = await json(await fetch(bench.dataset.planUrl, {method: 'POST', body: new FormData(form)}));
             if (request !== revision) return;
-            slices = result.slices.map(slice => ({...slice, included: true}));
+            slices = result.slices.map(slice => ({
+                ...slice,
+                included: true,
+                planned_start_time: slice.start_time,
+                planned_end_time: slice.end_time,
+            }));
             planToken = result.plan_token;
             drawList();
             draw();

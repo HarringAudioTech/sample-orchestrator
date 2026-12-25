@@ -37,15 +37,26 @@ def _asset_path(project_id: int, recording_id: int, token: str) -> Path:
 def store_plan(recording: RecordingModel, slices: list[dict[str, Any]]) -> str:
     """Retain server-owned candidate provenance for unedited and edited loops."""
     token = uuid4().hex
-    path = _asset_path(recording.project_id, recording.id, token).with_suffix(".plan.json")
+    path = _asset_path(recording.project_id, recording.id, token).with_suffix(
+        ".plan.json"
+    )
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"source_version": _source_version(recording.file_path), "slices": slices}))
+    path.write_text(
+        json.dumps(
+            {"source_version": _source_version(recording.file_path), "slices": slices}
+        )
+    )
     return token
 
 
 def _candidate_metadata(
-    file_path: str, project_id: int, recording_id: int, plan_token: str | None,
-    candidate_index: int, start: float, end: float,
+    file_path: str,
+    project_id: int,
+    recording_id: int,
+    plan_token: str | None,
+    candidate_index: int,
+    start: float,
+    end: float,
 ) -> dict[str, Any]:
     """Use only stored analysis metadata, never scores supplied by the browser."""
     if not plan_token:
@@ -58,7 +69,9 @@ def _candidate_metadata(
         raise ValueError("Unknown loop candidate")
     candidate = plan["slices"][candidate_index]
     metadata = candidate.get("metadata", {})
-    if start == candidate["start_time"] and end == candidate["end_time"]:
+    if math.isclose(
+        start, candidate["start_time"], rel_tol=0.0, abs_tol=1e-6
+    ) and math.isclose(end, candidate["end_time"], rel_tol=0.0, abs_tol=1e-6):
         return metadata
     return {"boundary_edited": True, "planned_candidate": metadata}
 
