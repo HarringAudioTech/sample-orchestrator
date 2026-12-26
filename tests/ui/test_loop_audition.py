@@ -333,3 +333,111 @@ def test_plan_attaches_preview_waveform_without_polluting_stored_plan(
     stored = json.loads(plan_path.read_text())
     assert "preview_waveform" not in stored["slices"][0]
     assert stored["slices"][0]["metadata"] == analysis
+
+
+def test_plan_fragments_excludes_pass1_and_exports_tiled_audio(
+    client: TestClient,
+    session: Session,
+    loop_recording: RecordingModel,
+    monkeypatch: Any,
+) -> None:
+    """Second-pass /plan-fragments honors pass-1 exclusions, appends slices, and tiles WAV."""
+    from src.core.fragment_finder import (
+        FragmentLoopCandidate,
+        FragmentLoopFinder,
+        FragmentLoopScores,
+        ScoredFragmentCandidate,
+    )
+    from src.ui import routes
+
+    pass1_slice = {
+        "start_time": 0.0,
+        "end_time": 2.0,
+        "type": "loop",
+        "metadata": {"confidence": 0.9, "source": "loop_detection", "bpm": 120.0},
+    }
+    monkeypatch.setattr(routes, "_source_overview", lambda path: {"bpm": 120.0})
+    monkeypatch.setattr(
+        routes,
+        "_preview_loop_plan",
+        lambda *args: routes._PlannedSlices([pass1_slice], [[0.0, 1.8]]),
+    )
+    plan_resp = client.post(
+        f"{_base(loop_recording)}/plan",
+        data={"loop_min_bars": "1", "loop_max_bars": "8"},
+    )
+    assert plan_resp.status_code == 200, plan_resp.text
+    plan_token = plan_resp.json()["plan_token"]
+
+    captured: dict[str, Any] = {}
+
+    def fake_evaluate(self, audio_path, bpm=None, excluded_zones=()):
+        captured["excluded_zones"] = list(excluded_zones)
+        captured["max_bars"] = self.max_bars
+        captured["allow_marginal_stretch"] = self.allow_marginal_stretch
+        cand = FragmentLoopCandidate(
+            start_sample=int(1.8 * 48000),
+            end_sample=int(2.9 * 48000),
+            start_time=1.8,
+            end_time=2.9,
+            fragment_duration=1.1,
+            target_bars=1,
+            target_duration=2.0,
+            repeat_count=2.0 / 1.1,
+            bpm=120.0,
+            stretch_factor=1.0,
+        )
+        return (
+            [
+                ScoredFragmentCandidate(
+                    candidate=cand,
+                    scores=FragmentLoopScores(internal_seam_continuity=0.8),
+                    overall_score=0.72,
+                    rank=1,
+                )
+            ],
+            120.0,
+        )
+
+    monkeypatch.setattr(FragmentLoopFinder, "evaluate_file", fake_evaluate)
+    frag_resp = client.post(
+        f"{_base(loop_recording)}/plan-fragments",
+        data={
+            "plan_token": plan_token,
+            "loop_min_bars": "1",
+            "loop_max_bars": "8",
+            "allow_marginal_stretch": "on",
+        },
+    )
+    assert frag_resp.status_code == 200, frag_resp.text
+    frag_payload = frag_resp.json()
+    assert captured["excluded_zones"] == [(0.0, 1.8)]
+    assert captured["max_bars"] == 8
+    assert captured["allow_marginal_stretch"] is True
+    assert len(frag_payload["fragments"]) == 1
+    frag = frag_payload["fragments"][0]
+    assert frag["metadata"]["source"] == "fractional_repeat"
+    assert len(frag["preview_waveform"]) == 240
+
+    # Combined plan preserves pass-1 index 0 and places fragment at index 1.
+    audition_resp = client.post(
+        f"{_base(loop_recording)}/audition",
+        data={
+            "start": str(frag["start_time"]),
+            "end": str(frag["end_time"]),
+            "plan_token": frag_payload["plan_token"],
+            "candidate_index": "1",
+        },
+    )
+    assert audition_resp.status_code == 200, audition_resp.text
+    aud = audition_resp.json()
+    assert aud["metadata"]["duration"] == pytest.approx(2.0, abs=1 / 44100)
+    wav_bytes = client.get(aud["audio_url"]).content
+
+    accepted = client.post(
+        f"{_base(loop_recording)}/accept-loops", data={"tokens": [aud["token"]]}
+    )
+    assert accepted.status_code == 200, accepted.text
+    sample = session.get(SampleModel, accepted.json()["sample_ids"][0])
+    assert Path(sample.file_path).read_bytes() == wav_bytes
+    assert sample.duration == pytest.approx(2.0, abs=1 / 44100)

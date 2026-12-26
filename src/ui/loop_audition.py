@@ -34,7 +34,11 @@ def _asset_path(project_id: int, recording_id: int, token: str) -> Path:
     return AUDITION_ROOT / str(project_id) / str(recording_id) / f"{token}.wav"
 
 
-def store_plan(recording: RecordingModel, slices: list[dict[str, Any]]) -> str:
+def store_plan(
+    recording: RecordingModel,
+    slices: list[dict[str, Any]],
+    excluded_start_zones: list[list[float]] | None = None,
+) -> str:
     """Retain server-owned candidate provenance for unedited and edited loops."""
     token = uuid4().hex
     path = _asset_path(recording.project_id, recording.id, token).with_suffix(
@@ -43,10 +47,25 @@ def store_plan(recording: RecordingModel, slices: list[dict[str, Any]]) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         json.dumps(
-            {"source_version": _source_version(recording.file_path), "slices": slices}
+            {
+                "source_version": _source_version(recording.file_path),
+                "slices": slices,
+                "excluded_start_zones": excluded_start_zones or [],
+            }
         )
     )
     return token
+
+
+def load_plan(recording: RecordingModel, plan_token: str) -> dict[str, Any]:
+    """Read a stored plan only when it belongs to this recording and source revision."""
+    path = _asset_path(recording.project_id, recording.id, plan_token).with_suffix(
+        ".plan.json"
+    )
+    plan = json.loads(path.read_text())
+    if plan["source_version"] != _source_version(recording.file_path):
+        raise ValueError("Source changed; find loops again")
+    return plan
 
 
 def _candidate_metadata(
@@ -106,12 +125,39 @@ def render_audition(
     provenance = _candidate_metadata(
         file_path, project_id, recording_id, plan_token, candidate_index, start, end
     )
+    render_settings = dict(settings)
+    if provenance.get("boundary_edited"):
+        planned = provenance.get("planned_candidate") or {}
+        if "target_duration" in planned:
+            render_settings["target_duration"] = planned["target_duration"]
+    else:
+        for key in ("target_duration", "stretch_factor", "seam_slide_source_end"):
+            if key in provenance and provenance[key] is not None:
+                render_settings[key] = provenance[key]
+    if "target_duration" in render_settings:
+        td = render_settings["target_duration"]
+        if (
+            not isinstance(td, (int, float))
+            or not math.isfinite(td)
+            or not (0.02 <= td <= 120)
+        ):
+            raise ValueError("target_duration must be between 0.02 and 120 seconds")
+    if "stretch_factor" in render_settings:
+        sf_val = render_settings["stretch_factor"]
+        if (
+            not isinstance(sf_val, (int, float))
+            or not math.isfinite(sf_val)
+            or not (0.85 <= sf_val <= 1.18)
+        ):
+            raise ValueError("stretch_factor must be between 0.85 and 1.18")
     token = uuid4().hex
     path = _asset_path(project_id, recording_id, token)
     version = _source_version(file_path)
     metadata = {
         **provenance,
-        **SlicingStage().render_loop_file(file_path, str(path), start, end, settings),
+        **SlicingStage().render_loop_file(
+            file_path, str(path), start, end, render_settings
+        ),
     }
     if _source_version(file_path) != version:
         raise ValueError("Source changed during rendering; reload the recording")

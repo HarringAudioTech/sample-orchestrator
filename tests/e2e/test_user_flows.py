@@ -297,6 +297,80 @@ class TestProcessingFlow:
         start.press("ArrowRight")
         expect(page.locator("#planned-slices")).to_contain_text("boundaries edited")
 
+    def test_eight_bar_option_and_fractional_repeat_second_pass(
+        self, page: Page, live_server, created_project, uploaded_recording
+    ):
+        """Guided mode offers 8 bars and appends second-pass fractional-repeat loops."""
+        base = (
+            f"{live_server}/projects/{created_project}/recordings/{uploaded_recording}"
+        )
+        page.route(
+            "**/plan",
+            lambda route: route.fulfill(
+                json={
+                    "plan_token": "0" * 32,
+                    "slices": [
+                        {
+                            "start_time": 0.02,
+                            "end_time": 0.12,
+                            "metadata": {
+                                "confidence": 0.85,
+                                "source": "loop_detection",
+                            },
+                        }
+                    ],
+                }
+            ),
+        )
+        page.route(
+            "**/plan-fragments",
+            lambda route: route.fulfill(
+                json={
+                    "plan_token": "1" * 32,
+                    "excluded_zone_count": 1,
+                    "fragments": [
+                        {
+                            "start_time": 0.12,
+                            "end_time": 0.22,
+                            "metadata": {
+                                "confidence": 0.72,
+                                "source": "fractional_repeat",
+                                "target_bars": 1,
+                                "target_duration": 0.2,
+                                "fragment_duration": 0.1,
+                                "repeat_count": 2.0,
+                                "stretch_factor": 1.03,
+                            },
+                        }
+                    ],
+                }
+            ),
+        )
+        page.goto(f"{base}/process")
+        expect(page.locator('#loop_max_bars option[value="8"]')).to_have_count(1)
+        page.select_option("#loop_max_bars", "8")
+        expect(page.locator("#loop_max_bars")).to_have_value("8")
+        expect(page.locator("#preview-plan")).to_be_enabled(timeout=60000)
+        expect(page.locator("#preview-fragments-wrap")).to_be_hidden()
+
+        page.click("#preview-plan")
+        expect(page.locator("#planned-slices > div")).to_have_count(1)
+        expect(page.locator("#preview-fragments-wrap")).to_be_visible()
+        expect(page.locator("#preview-fragments")).to_be_enabled()
+
+        # Toggling marginal stretch must not invalidate pass-1 results.
+        page.uncheck("#allow_marginal_stretch")
+        expect(page.locator("#planned-slices > div")).to_have_count(1)
+        page.check("#allow_marginal_stretch")
+
+        page.click("#preview-fragments")
+        expect(page.locator("#planned-slices > div")).to_have_count(2)
+        expect(page.locator("#planned-slices")).to_contain_text("fractional repeat")
+        expect(page.locator("#planned-slices")).to_contain_text("stretch +3.0%")
+        expect(
+            page.locator('#planned-slices [data-loop-preview="1"] path')
+        ).to_have_count(1)
+
 
 class TestConditionalUI:
     def test_dspreset_button_only_for_virtual_instrument(
