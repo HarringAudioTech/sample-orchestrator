@@ -8,6 +8,8 @@ document.addEventListener('DOMContentLoaded', () => {
     const waveform = $('source-waveform');
     const status = $('plan-status');
     const preview = $('preview-plan');
+    const previewFragmentsWrap = $('preview-fragments-wrap');
+    const previewFragments = $('preview-fragments');
     const list = $('planned-slices');
     const audio = $('source-audio');
     const transport = $('loop-transport');
@@ -322,9 +324,26 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
     function candidateLabel(slice, index) {
-        const bars = (slice.end_time - slice.start_time) * overview.bpm / 240;
-        const score = slice.edited ? 'boundaries edited; score needs reassessment' : `heuristic score ${Math.round((slice.metadata?.confidence || 0) * 100)}%`;
-        return `Loop ${index + 1} · ${bars.toFixed(2)} bars · ${seconds(slice.start_time)}–${seconds(slice.end_time)} · ${score}`;
+        const meta = slice.metadata || {};
+        const isFragment = meta.source === 'fractional_repeat';
+        const bars = isFragment && meta.target_duration
+            ? meta.target_duration * overview.bpm / 240
+            : (slice.end_time - slice.start_time) * overview.bpm / 240;
+        const score = slice.edited ? 'boundaries edited; score needs reassessment' : `heuristic score ${Math.round((meta.confidence || 0) * 100)}%`;
+        let detail = '';
+        if (isFragment) {
+            const fragDur = meta.fragment_duration ?? (slice.end_time - slice.start_time);
+            const reps = meta.repeat_count ?? ((meta.target_duration || fragDur) / fragDur);
+            detail = ` · fractional repeat (${fragDur.toFixed(2)}s × ${reps.toFixed(2)})`;
+            if (meta.stretch_factor && Math.abs(meta.stretch_factor - 1.0) > 0.003) {
+                const pct = ((meta.stretch_factor - 1.0) * 100).toFixed(1);
+                detail += ` · stretch ${pct > 0 ? '+' : ''}${pct}%`;
+            }
+            if (meta.seam_slide_source_end != null) {
+                detail += ' · seam slide';
+            }
+        }
+        return `Loop ${index + 1} · ${bars.toFixed(2)} bars · ${seconds(slice.start_time)}–${seconds(slice.end_time)}${detail} · ${score}`;
     }
     function drawList() {
         list.replaceChildren();
@@ -381,8 +400,17 @@ document.addEventListener('DOMContentLoaded', () => {
         const slice = slices[selected];
         if (boundary === 'start') value = Math.max(0, Math.min(value, slice.end_time - 0.02));
         else value = Math.min(overview.duration, Math.max(value, slice.start_time + 0.02));
+        if (Math.abs(value - slice[`${boundary}_time`]) < 1e-6) return;
         slice[`${boundary}_time`] = value;
-        slice.edited = true;
+        const plannedStart = slice.planned_start_time ?? slice.start_time;
+        const plannedEnd = slice.planned_end_time ?? slice.end_time;
+        if (Math.abs(slice.start_time - plannedStart) < 1e-6 && Math.abs(slice.end_time - plannedEnd) < 1e-6) {
+            slice.start_time = plannedStart;
+            slice.end_time = plannedEnd;
+            slice.edited = false;
+        } else {
+            slice.edited = true;
+        }
         slice.asset = null;
         slice.renderedWaveform = null;
         stop();
@@ -403,6 +431,11 @@ document.addEventListener('DOMContentLoaded', () => {
         section.querySelector('.advanced-params').open = !guided;
         $('loop-seam').disabled = !guided || section.hidden;
         preview.disabled = !overview || overview.silent || busy || section.hidden;
+        if (previewFragmentsWrap && previewFragments) {
+            const showFragments = guided && Boolean(planToken) && !section.hidden;
+            previewFragmentsWrap.hidden = !showFragments;
+            previewFragments.disabled = !showFragments || busy || !overview || overview.silent;
+        }
         bench.querySelectorAll('[aria-label="Timeline navigation"] button').forEach(button => { button.disabled = !overview; });
         $('zoom-selection').disabled = !overview || selected < 0;
         submit.textContent = !section.hidden && (guided || slices.length) ? 'Create selected loops for review' : 'Run Workflow';
@@ -433,6 +466,7 @@ document.addEventListener('DOMContentLoaded', () => {
     form.addEventListener('input', event => {
         const target = event.target;
         if (target.id === 'loop-seam' || target.name?.startsWith('param_4_')) renderSettingsChanged();
+        else if (target.id === 'allow_marginal_stretch') return;
         else if (target.closest('#guided-loop-controls, .advanced-params') || target === mode) {
             if (target === mode || target.name === 'param_2_loop_detection.silence_top_db') updateRegions();
             invalidate();
@@ -480,7 +514,12 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const result = await json(await fetch(bench.dataset.planUrl, {method: 'POST', body: new FormData(form)}));
             if (request !== revision) return;
-            slices = result.slices.map(slice => ({...slice, included: true}));
+            slices = result.slices.map(slice => ({
+                ...slice,
+                included: true,
+                planned_start_time: slice.start_time,
+                planned_end_time: slice.end_time,
+            }));
             planToken = result.plan_token;
             drawList();
             draw();
@@ -488,6 +527,39 @@ document.addEventListener('DOMContentLoaded', () => {
         } catch (error) { if (request === revision) status.textContent = error.message; }
         finally { busy = false; updateMode(); }
     });
+    if (previewFragments) {
+        previewFragments.addEventListener('click', async () => {
+            if (!form.reportValidity() || !planToken) return;
+            const request = revision;
+            busy = true;
+            updateMode();
+            status.textContent = 'Searching remaining passages for fractional-repeat loops…';
+            try {
+                const body = new FormData(form);
+                body.set('plan_token', planToken);
+                const result = await json(await fetch(bench.dataset.fragmentsUrl, {method: 'POST', body}));
+                if (request !== revision) return;
+                planToken = result.plan_token;
+                const incoming = (result.fragments || []).map(slice => ({
+                    ...slice,
+                    included: true,
+                    planned_start_time: slice.start_time,
+                    planned_end_time: slice.end_time,
+                }));
+                slices = slices.concat(incoming);
+                drawList();
+                draw();
+                status.textContent = incoming.length
+                    ? `Added ${incoming.length} fractional-repeat loop${incoming.length === 1 ? '' : 's'} outside pass-1 perfect loops.`
+                    : 'No additional fractional-repeat loops found outside pass-1 perfect loops.';
+            } catch (error) {
+                if (request === revision) status.textContent = error.message;
+            } finally {
+                busy = false;
+                updateMode();
+            }
+        });
+    }
     form.addEventListener('submit', async event => {
         if (section.hidden || (mode.value === 'advanced' && !slices.length)) return;
         event.preventDefault();

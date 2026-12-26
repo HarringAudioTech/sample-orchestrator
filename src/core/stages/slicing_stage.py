@@ -347,6 +347,197 @@ class SlicingStage(AudioProcessingStage):
             logger.error(f"Error saving audio slice to {output_path}: {e!s}")
             raise
 
+    @staticmethod
+    def _stretch_audio_exact(
+        audio: np.ndarray, sr: int, target_samples: int
+    ) -> np.ndarray:
+        """Time-stretch audio via pedalboard/librubberband to exact ``target_samples``."""
+        if target_samples <= 0 or len(audio) == 0:
+            return np.zeros(
+                (max(target_samples, 0),) + audio.shape[1:], dtype=audio.dtype
+            )
+        if len(audio) == target_samples:
+            return audio.copy()
+        speed_ratio = float(len(audio)) / float(target_samples)
+        stretched: np.ndarray | None = None
+        try:
+            import pedalboard
+
+            if hasattr(pedalboard, "time_stretch"):
+                inp = (
+                    audio.T.astype(np.float32, copy=False)
+                    if audio.ndim > 1
+                    else audio.astype(np.float32, copy=False)
+                )
+                raw = pedalboard.time_stretch(
+                    inp,
+                    float(sr),
+                    stretch_factor=speed_ratio,
+                    high_quality=True,
+                    transient_mode="crisp",
+                    preserve_formants=True,
+                )
+                stretched = raw.T if audio.ndim > 1 else raw[0]
+        except (ImportError, RuntimeError, ValueError):
+            stretched = None
+
+        if stretched is None or len(stretched) == 0:
+            x_old = np.linspace(0.0, 1.0, len(audio))
+            x_new = np.linspace(0.0, 1.0, target_samples)
+            if audio.ndim > 1:
+                stretched = np.column_stack(
+                    [
+                        np.interp(x_new, x_old, audio[:, ch])
+                        for ch in range(audio.shape[1])
+                    ]
+                )
+            else:
+                stretched = np.interp(x_new, x_old, audio)
+
+        out = np.asarray(stretched, dtype=audio.dtype)
+        if len(out) > target_samples:
+            out = out[:target_samples]
+        elif len(out) < target_samples:
+            pad = target_samples - len(out)
+            pad_width = ((0, pad), (0, 0)) if out.ndim > 1 else (0, pad)
+            out = np.pad(out, pad_width, mode="edge")
+        return out.copy()
+
+    @classmethod
+    def _slide_tail_to_exact_length(
+        cls,
+        audio: np.ndarray,
+        sr: int,
+        target_samples: int,
+        max_window_s: float = 0.25,
+    ) -> np.ndarray:
+        """Keep the body at 1.0x and locally stretch only the tail edge to fit."""
+        if len(audio) == target_samples or len(audio) == 0:
+            return audio[:target_samples].copy()
+        delta = target_samples - len(audio)
+        tail_in = min(max(int(max_window_s * sr), abs(delta) * 6), len(audio))
+        tail_out = tail_in + delta
+        if tail_in < 4 or tail_out < 4:
+            return cls._stretch_audio_exact(audio, sr, target_samples)
+        body_len = len(audio) - tail_in
+        body = audio[:body_len]
+        stretched_tail = cls._stretch_audio_exact(audio[body_len:], sr, tail_out)
+        if body_len == 0:
+            return stretched_tail
+        splice = min(max(int(0.003 * sr), 0), body_len, tail_out)
+        if splice >= 2:
+            g = np.linspace(0.0, 1.0, splice)
+            g = g * g * (3.0 - 2.0 * g)
+            if audio.ndim > 1:
+                g = g[:, None]
+            blend = body[-splice:] * (1.0 - g) + stretched_tail[:splice] * g
+            return np.concatenate([body[:-splice], blend, stretched_tail[splice:]])
+        return np.concatenate([body, stretched_tail])
+
+    def render_tiled_loop_audio(
+        self,
+        y: np.ndarray,
+        sr: int,
+        start_sample: int,
+        end_sample: int,
+        target_samples: int,
+        params: dict[str, Any],
+    ) -> tuple[np.ndarray, int, int, int, int]:
+        """Tile a fragment (with optional micro-stretch or seam slide) to exact length."""
+        stretch_factor = float(params.get("stretch_factor", 1.0))
+        seam_slide_source_end = params.get("seam_slide_source_end")
+        apply_fades = bool(params.get("apply_fades", True))
+        crossfade_ms = float(params.get("loop_crossfade_ms", 10.0))
+        is_unstretched = abs(stretch_factor - 1.0) <= 1e-4
+
+        if is_unstretched:
+            start_sample, end_sample = self._nudge_loop_seam(
+                y,
+                start_sample,
+                end_sample,
+                params.get("seam_search_ms", 10.0),
+                sr,
+                preserve_length=True,
+            )
+
+        raw_frag = y[start_sample:end_sample]
+        if len(raw_frag) < 2 or target_samples < 2:
+            out = self._stretch_audio_exact(raw_frag, sr, max(target_samples, 1))
+            return out, start_sample, end_sample, end_sample, len(out)
+
+        if is_unstretched:
+            frag = raw_frag.copy()
+        else:
+            eff_frag_len = max(2, round(len(raw_frag) / stretch_factor))
+            frag = self._stretch_audio_exact(raw_frag, sr, eff_frag_len)
+
+        frag_len = len(frag)
+        full_reps = target_samples // frag_len
+        rem_samples = target_samples - full_reps * frag_len
+
+        parts: list[np.ndarray] = []
+        rep_block = frag
+        if apply_fades and full_reps > 0:
+            ov = min(max(int(crossfade_ms * sr / 1000.0), 0), frag_len // 4)
+            if ov >= 2:
+                gain = np.linspace(0.0, 1.0, ov)
+                gain = gain * gain * (3.0 - 2.0 * gain)
+                if frag.ndim > 1:
+                    gain = gain[:, None]
+                lead_in = (
+                    y[start_sample - ov : start_sample]
+                    if (is_unstretched and start_sample >= ov)
+                    else frag[:ov]
+                )
+                transition = frag[-ov:] * (1.0 - gain) + lead_in * gain
+                rep_block = np.concatenate([frag[:-ov], transition])
+
+        for _ in range(full_reps):
+            parts.append(rep_block)
+
+        if rem_samples > 0:
+            slide_end_sample = (
+                round(float(seam_slide_source_end) * sr)
+                if seam_slide_source_end is not None
+                else None
+            )
+            if (
+                slide_end_sample is not None
+                and start_sample < slide_end_sample <= end_sample
+            ):
+                raw_rem = y[start_sample:slide_end_sample]
+                if not is_unstretched:
+                    scaled_len = max(2, round(len(raw_rem) / stretch_factor))
+                    raw_rem = self._stretch_audio_exact(raw_rem, sr, scaled_len)
+                rem_audio = self._slide_tail_to_exact_length(raw_rem, sr, rem_samples)
+            else:
+                rem_audio = frag[:rem_samples].copy()
+
+            if apply_fades and rem_samples >= 4:
+                ov = min(max(int(crossfade_ms * sr / 1000.0), 0), rem_samples // 3)
+                if ov >= 2:
+                    gain = np.linspace(0.0, 1.0, ov)
+                    gain = gain * gain * (3.0 - 2.0 * gain)
+                    if rem_audio.ndim > 1:
+                        gain = gain[:, None]
+                    lead_in = (
+                        y[start_sample - ov : start_sample]
+                        if (is_unstretched and start_sample >= ov)
+                        else frag[:ov]
+                    )
+                    transition = rem_audio[-ov:] * (1.0 - gain) + lead_in * gain
+                    rem_audio = np.concatenate([rem_audio[:-ov], transition])
+            parts.append(rem_audio)
+
+        out = np.concatenate(parts) if parts else frag[:target_samples].copy()
+        if len(out) > target_samples:
+            out = out[:target_samples]
+        elif len(out) < target_samples:
+            pad = target_samples - len(out)
+            pad_width = ((0, pad), (0, 0)) if out.ndim > 1 else (0, pad)
+            out = np.pad(out, pad_width, mode="edge")
+        return out, start_sample, end_sample, end_sample, target_samples
+
     def render_loop_audio(
         self,
         y: np.ndarray,
@@ -357,6 +548,16 @@ class SlicingStage(AudioProcessingStage):
         tail_end_time: float | None = None,
     ) -> tuple[np.ndarray, int, int, int, int]:
         """Render loop boundaries and seam processing for both audition and export."""
+        target_duration = params.get("target_duration")
+        if (
+            isinstance(target_duration, (int, float))
+            and np.isfinite(target_duration)
+            and target_duration > 0
+        ):
+            target_samples = max(2, round(float(target_duration) * sr))
+            return self.render_tiled_loop_audio(
+                y, sr, start_sample, end_sample, target_samples, params
+            )
         preserve_length = params.get("preserve_loop_length", True)
         # For loops, first nudge bounds to the cleanest local wraparound
         # seam — good boundary placement beats any crossfade.
@@ -419,9 +620,19 @@ class SlicingStage(AudioProcessingStage):
         audio, start, end, _, frames = self.render_loop_audio(
             y, sr, req_start, req_end, settings
         )
+        target_duration = settings.get("target_duration")
+        is_tiled = (
+            isinstance(target_duration, (int, float))
+            and np.isfinite(target_duration)
+            and target_duration > 0
+        )
         crossfade_samples = 0
         if settings.get("apply_fades", True):
-            if settings.get("preserve_loop_length", True):
+            if is_tiled:
+                crossfade_samples = max(
+                    int(settings.get("loop_crossfade_ms", 10.0) * sr / 1000.0), 0
+                )
+            elif settings.get("preserve_loop_length", True):
                 _, crossfade_samples = self._source_crossfade_plan(
                     len(y),
                     start,
@@ -444,7 +655,7 @@ class SlicingStage(AudioProcessingStage):
             "bit_depth": settings["bit_depth"],
             "loop_start": 0,
             "loop_end": frames - 1,
-            "overlap_samples": max(0, end - start - frames),
+            "overlap_samples": 0 if is_tiled else max(0, end - start - frames),
             "crossfade_samples": crossfade_samples,
             "render_settings": settings,
         }

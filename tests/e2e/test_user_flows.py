@@ -241,6 +241,136 @@ class TestProcessingFlow:
         page.wait_for_url("**/recordings/*", timeout=60000)
         assert page.locator("td").count() >= 1
 
+    def test_submillisecond_boundaries_submit_without_invalidating_score(
+        self, page: Page, live_server, created_project, uploaded_recording
+    ):
+        """6-decimal planned bounds pass native validation and keep scores on no-op change."""
+        base = (
+            f"{live_server}/projects/{created_project}/recordings/{uploaded_recording}"
+        )
+        page.route(
+            "**/plan",
+            lambda route: route.fulfill(
+                json={
+                    "slices": [
+                        {
+                            "start_time": 0.021347,
+                            "end_time": 0.201893,
+                            "metadata": {"confidence": 0.8},
+                        }
+                    ]
+                }
+            ),
+        )
+        page.goto(f"{base}/process")
+        expect(page.locator("#preview-plan")).to_be_enabled(timeout=60000)
+        page.click("#preview-plan")
+        page.get_by_role("button", name="Audition loop 1").click()
+        transport = page.locator("#loop-transport")
+        expect(transport).to_have_attribute("data-looping", "true", timeout=30000)
+        validity = page.evaluate("""
+            () => ['loop-start', 'loop-end'].map(id => {
+                const el = document.getElementById(id);
+                return {valid: el.checkValidity(), stepMismatch: el.validity.stepMismatch};
+            })
+        """)
+        assert validity == [
+            {"valid": True, "stepMismatch": False},
+            {"valid": True, "stepMismatch": False},
+        ]
+        # Re-dispatching change with the displayed 6-decimal value must not edit/invalidate.
+        page.locator("#loop-start").dispatch_event("change")
+        expect(page.locator("#planned-slices")).to_contain_text("heuristic score 80%")
+        expect(page.locator("#planned-slices")).not_to_contain_text("boundaries edited")
+        with page.expect_response("**/accept-loops") as accepted:
+            page.get_by_role("button", name="Create selected loops for review").click()
+        assert accepted.value.status == 200
+        page.wait_for_url("**/recordings/*")
+        # Also verify an actual boundary move (+1 ms) still invalidates scores.
+        page.goto(f"{base}/process")
+        expect(page.locator("#preview-plan")).to_be_enabled(timeout=60000)
+        page.click("#preview-plan")
+        page.get_by_role("button", name="Audition loop 1").click()
+        expect(transport).to_have_attribute("data-looping", "true", timeout=30000)
+        start = page.get_by_role("slider", name="Loop start", exact=True)
+        start.focus()
+        start.press("ArrowRight")
+        expect(page.locator("#planned-slices")).to_contain_text("boundaries edited")
+
+    def test_eight_bar_option_and_fractional_repeat_second_pass(
+        self, page: Page, live_server, created_project, uploaded_recording
+    ):
+        """Guided mode offers 8 bars and appends second-pass fractional-repeat loops."""
+        base = (
+            f"{live_server}/projects/{created_project}/recordings/{uploaded_recording}"
+        )
+        page.route(
+            "**/plan",
+            lambda route: route.fulfill(
+                json={
+                    "plan_token": "0" * 32,
+                    "slices": [
+                        {
+                            "start_time": 0.02,
+                            "end_time": 0.12,
+                            "metadata": {
+                                "confidence": 0.85,
+                                "source": "loop_detection",
+                            },
+                        }
+                    ],
+                }
+            ),
+        )
+        page.route(
+            "**/plan-fragments",
+            lambda route: route.fulfill(
+                json={
+                    "plan_token": "1" * 32,
+                    "excluded_zone_count": 1,
+                    "fragments": [
+                        {
+                            "start_time": 0.12,
+                            "end_time": 0.22,
+                            "metadata": {
+                                "confidence": 0.72,
+                                "source": "fractional_repeat",
+                                "target_bars": 1,
+                                "target_duration": 0.2,
+                                "fragment_duration": 0.1,
+                                "repeat_count": 2.0,
+                                "stretch_factor": 1.03,
+                            },
+                        }
+                    ],
+                }
+            ),
+        )
+        page.goto(f"{base}/process")
+        expect(page.locator('#loop_max_bars option[value="8"]')).to_have_count(1)
+        page.select_option("#loop_max_bars", "8")
+        expect(page.locator("#loop_max_bars")).to_have_value("8")
+        expect(page.locator("#preview-plan")).to_be_enabled(timeout=60000)
+        expect(page.locator("#preview-fragments-wrap")).to_be_hidden()
+
+        page.click("#preview-plan")
+        expect(page.locator("#planned-slices > div")).to_have_count(1)
+        expect(page.locator("#preview-fragments-wrap")).to_be_visible()
+        expect(page.locator("#preview-fragments")).to_be_enabled()
+
+        # Toggling marginal stretch must not invalidate pass-1 results.
+        page.uncheck("#allow_marginal_stretch")
+        expect(page.locator("#planned-slices > div")).to_have_count(1)
+        page.check("#allow_marginal_stretch")
+
+        page.click("#preview-fragments")
+        expect(page.locator("#planned-slices > div")).to_have_count(2)
+        expect(page.locator("#planned-slices")).to_contain_text("fractional repeat")
+        expect(page.locator("#planned-slices")).to_contain_text("stretch +3.0%")
+        expect(
+            page.locator('#planned-slices [data-loop-preview="1"] path')
+        ).to_have_count(1)
+
 
 class TestConditionalUI:
     def test_dspreset_button_only_for_virtual_instrument(

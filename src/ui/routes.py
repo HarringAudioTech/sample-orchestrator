@@ -698,7 +698,7 @@ def _guided_loop_params(form: Any, bpm: float) -> dict[str, Any]:
         silence = {"keep": 60.0, "balanced": 40.0, "strong": 25.0}[
             form.get("loop_silence", "balanced")
         ]
-        if minimum not in (1, 2, 4) or maximum not in (1, 2, 4):
+        if minimum not in (1, 2, 4, 8) or maximum not in (1, 2, 4, 8):
             raise ValueError
         if minimum > maximum or not 1 <= count <= 50:
             raise ValueError
@@ -779,16 +779,49 @@ def _source_overview(file_path: str) -> dict[str, Any]:
         raise HTTPException(status_code=422, detail="Unable to analyze source audio")
 
 
+class _PlannedSlices(list):
+    """List subclass carrying pass-1 exclusion zones for optional fragment search."""
+
+    def __init__(
+        self, items: list[dict[str, Any]], excluded_start_zones: list[list[float]]
+    ) -> None:
+        super().__init__(items)
+        self.excluded_start_zones = excluded_start_zones
+
+
 def _preview_loop_plan(file_path: str, params: dict[str, Any]) -> list[dict]:
     """Run only the planner, without rendering audio or creating samples."""
+    from src.core.fragment_finder import perfect_loop_exclusion_zones
     from src.core.stages.slice_planning_stage import SlicePlanningStage
 
-    slices = SlicePlanningStage().process([], params, {"file_path": file_path})
-    return [
+    context: dict[str, Any] = {"file_path": file_path}
+    slices = SlicePlanningStage().process([], params, context)
+    filtered = [
         segment
         for segment in slices
         if segment.get("metadata", {}).get("source") == "loop_detection"
     ]
+    result = context.get("loop_detection_result")
+    min_score = float(params.get("loop_detection", {}).get("min_score", 0.3))
+    excluded_zones = (
+        [
+            [lo, hi]
+            for lo, hi in perfect_loop_exclusion_zones(result.all_candidates, min_score)
+        ]
+        if result is not None
+        else [
+            [
+                float(seg["start_time"]),
+                float(seg["start_time"])
+                + 0.90 * (float(seg["end_time"]) - float(seg["start_time"])),
+            ]
+            for seg in filtered
+            if "start_time" in seg
+            and "end_time" in seg
+            and float(seg["end_time"]) > float(seg["start_time"])
+        ]
+    )
+    return _PlannedSlices(filtered, excluded_zones)
 
 
 def _attach_loop_waveforms(
@@ -815,6 +848,21 @@ def _attach_loop_waveforms(
         start_idx = max(0, min(round(float(item["start_time"]) * sr), len(audio)))
         end_idx = max(start_idx, min(round(float(item["end_time"]) * sr), len(audio)))
         segment = audio[start_idx:end_idx]
+        meta = item.get("metadata") or {}
+        if (
+            meta.get("source") == "fractional_repeat"
+            and meta.get("target_duration")
+            and len(segment) > 0
+        ):
+            target_samples = max(1, round(float(meta["target_duration"]) * sr))
+            stretch = float(meta.get("stretch_factor", 1.0))
+            if abs(stretch - 1.0) > 1e-4:
+                eff_len = max(1, round(len(segment) / stretch))
+                x_old = np.linspace(0.0, 1.0, len(segment))
+                x_new = np.linspace(0.0, 1.0, eff_len)
+                segment = np.interp(x_new, x_old, segment)
+            reps = (target_samples + len(segment) - 1) // len(segment)
+            segment = np.tile(segment, reps)[:target_samples]
         if len(segment) == 0:
             waveform: list[list[float]] = []
         else:
@@ -883,8 +931,25 @@ async def preview_recording_plan(
         if not overview.get("silent")
         else []
     )
+    excluded_zones = getattr(slices, "excluded_start_zones", None)
+    if excluded_zones is None:
+        excluded_zones = [
+            [
+                float(seg["start_time"]),
+                float(seg["start_time"])
+                + 0.90 * (float(seg["end_time"]) - float(seg["start_time"])),
+            ]
+            for seg in slices
+            if "start_time" in seg
+            and "end_time" in seg
+            and float(seg["end_time"]) > float(seg["start_time"])
+        ]
     plan_token = (
-        await asyncio.to_thread(store_plan, recording, slices) if slices else None
+        await asyncio.to_thread(
+            store_plan, recording, slices, excluded_start_zones=excluded_zones
+        )
+        if not overview.get("silent")
+        else None
     )
     response_slices = (
         await asyncio.to_thread(_attach_loop_waveforms, recording.file_path, slices)
@@ -896,6 +961,109 @@ async def preview_recording_plan(
         "plan_token": plan_token,
         "bpm": overview["bpm"],
         "silent": overview.get("silent", False),
+    }
+
+
+@ui_router.post("/projects/{project_id}/recordings/{recording_id}/plan-fragments")
+async def preview_recording_fragments(
+    project_id: int,
+    recording_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Run second-pass fractional-repeat search outside pass-1 perfect loops."""
+    import dataclasses
+
+    from src.core.fragment_finder import FragmentLoopFinder
+    from src.ui.loop_audition import load_plan, store_plan
+
+    recording = _preview_recording(db, project_id, recording_id)
+    form = await request.form()
+    plan_token = str(form.get("plan_token") or "")
+    if not plan_token:
+        raise HTTPException(
+            status_code=422, detail="Run Find loops before searching for fragments"
+        )
+    try:
+        plan = await asyncio.to_thread(load_plan, recording, plan_token)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+    overview = await asyncio.to_thread(_source_overview, recording.file_path)
+    if overview.get("silent"):
+        return {"fragments": [], "plan_token": plan_token, "excluded_zone_count": 0}
+
+    guided = _guided_loop_params(form, overview["bpm"])
+    loop_cfg = guided["loop_detection"]
+    min_bars = int(form.get("loop_min_bars", "1"))
+    max_bars = int(form.get("loop_max_bars", "4"))
+    allow_stretch = form.get("allow_marginal_stretch") is not None
+    excluded_zones = [
+        (float(zone[0]), float(zone[1]))
+        for zone in plan.get("excluded_start_zones", [])
+    ]
+
+    finder = FragmentLoopFinder(
+        min_bars=min_bars,
+        max_bars=max_bars,
+        max_candidates=min(loop_cfg["max_candidates"], 12),
+        min_score=loop_cfg["min_score"],
+        allow_marginal_stretch=allow_stretch,
+        silence_top_db=loop_cfg["silence_top_db"],
+    )
+    found, _ = await asyncio.to_thread(
+        finder.evaluate_file,
+        recording.file_path,
+        overview["bpm"],
+        excluded_zones,
+    )
+
+    fragment_slices: list[dict[str, Any]] = []
+    for sc in found:
+        c = sc.candidate
+        fragment_slices.append(
+            {
+                "start_time": c.start_time,
+                "end_time": c.end_time,
+                "type": "loop",
+                "metadata": {
+                    "confidence": sc.overall_score,
+                    "source": "fractional_repeat",
+                    "rank": sc.rank,
+                    "bpm": c.bpm,
+                    "duration_bars": float(c.target_bars),
+                    "target_bars": c.target_bars,
+                    "target_duration": c.target_duration,
+                    "fragment_duration": c.fragment_duration,
+                    "repeat_count": c.repeat_count,
+                    "stretch_factor": c.stretch_factor,
+                    "seam_slide_source_end": c.seam_slide_source_end,
+                    "seam_slide_ratio": c.seam_slide_ratio,
+                    "loop_scores": dataclasses.asdict(sc.scores),
+                    "musical_scores": dict(sc.musical_scores),
+                    "issues": list(sc.issues),
+                },
+            }
+        )
+
+    combined = [*plan["slices"], *fragment_slices]
+    new_plan_token = await asyncio.to_thread(
+        store_plan,
+        recording,
+        combined,
+        excluded_start_zones=[list(z) for z in excluded_zones],
+    )
+    response_fragments = (
+        await asyncio.to_thread(
+            _attach_loop_waveforms, recording.file_path, fragment_slices
+        )
+        if fragment_slices
+        else []
+    )
+    return {
+        "fragments": response_fragments,
+        "plan_token": new_plan_token,
+        "excluded_zone_count": len(excluded_zones),
     }
 
 

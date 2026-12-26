@@ -201,8 +201,15 @@ class TestGuidedLoopPlanning:
         assert params["one_shot_detection"] == {"enabled": False}
         assert params["loop_detection"]["min_loop_length"] == 2.0
         assert params["loop_detection"]["max_loop_length"] == 8.0
+        eight_bar = _guided_loop_params(
+            {"loop_min_bars": "1", "loop_max_bars": "8"}, 120.0
+        )
+        assert eight_bar["loop_detection"]["max_loop_length"] == 16.0
         for form in (
             {"loop_min_bars": "4", "loop_max_bars": "1"},
+            {"loop_min_bars": "8", "loop_max_bars": "4"},
+            {"loop_max_bars": "3"},
+            {"loop_max_bars": "16"},
             {"loop_max_bars": "nan"},
             {"loop_selectivity": "unknown"},
         ):
