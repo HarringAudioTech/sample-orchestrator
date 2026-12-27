@@ -70,16 +70,20 @@ def test_enqueue_chunking_job_provenance_and_preserve_sampled_chunks(
     ).all()
     assert len(chunks) == 2
     assert chunks[0].recording_role == "passage_chunk"
+    assert chunks[0].is_materialized is False
+    assert chunks[0].is_virtual_span is True
+    assert chunks[0].file_path == ""
+    assert chunks[0].padded_start_time is not None
+    assert chunks[0].padded_end_time is not None
     assert chunks[0].chunk_index == 1
     assert chunks[0].source_start_time is not None
     assert chunks[0].source_end_time is not None
     assert chunks[0].meta_data["provenance"]["parent_recording_id"] == parent.id
-    assert Path(chunks[0].file_path).is_file()
+    assert not (tmp_path / "chunks").exists()
 
     # Attach a saved sample to chunk 1, then re-chunk: chunk 1 must be preserved, chunk 2 replaced.
     chunk1_id = chunks[0].id
     chunk2_id = chunks[1].id
-    chunk2_path = Path(chunks[1].file_path)
     sample = SampleModel(
         recording_id=chunk1_id,
         name="Keep Me",
@@ -98,7 +102,6 @@ def test_enqueue_chunking_job_provenance_and_preserve_sampled_chunks(
     assert job2.result["preserved_count"] == 1
     assert session.get(RecordingModel, chunk1_id) is not None
     assert session.get(RecordingModel, chunk2_id) is None
-    assert not chunk2_path.exists()
 
 
 def test_chunk_routes_and_dashboard_filtering(
@@ -120,10 +123,9 @@ def test_chunk_routes_and_dashboard_filtering(
     session.commit()
 
     # Run job synchronously inside the test route call by patching executor.
-    def sync_enqueue(db, recording, config, replace_existing=True, run_sync=False):
-        return orig_enqueue(
-            db, recording, config, replace_existing=replace_existing, run_sync=True
-        )
+    def sync_enqueue(db, recording, config, **kwargs):
+        kwargs["run_sync"] = True
+        return orig_enqueue(db, recording, config, **kwargs)
 
     orig_enqueue = chunking_jobs.enqueue_chunking_job
     with patch.object(chunking_jobs, "enqueue_chunking_job", side_effect=sync_enqueue):
@@ -387,7 +389,8 @@ def test_chunking_worker_subprocess_wal_and_timeline(tmp_path: Path) -> None:
             select(RecordingModel).where(RecordingModel.parent_recording_id == rec_id)
         ).all()
         assert len(children) == 2
-        assert all(Path(c.file_path).is_file() for c in children)
+        assert all(not c.is_materialized and c.file_path == "" for c in children)
+        assert not chunk_root.exists()
         mode = s.execute(text("PRAGMA journal_mode")).fetchone()[0]
         assert mode.lower() == "wal"
     engine.dispose()
@@ -438,3 +441,111 @@ def test_view_recording_server_renders_timeline_delta_and_nocache(
     js_resp = client.get("/static/chunking-monitor.js")
     assert js_resp.status_code == 200
     assert js_resp.headers.get("cache-control") == "no-cache"
+
+
+def test_virtual_passage_streaming_materialization_and_409_guard(
+    client: TestClient, session: Session, tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Virtual passages stream WAV ranges, materialize on demand, and guard destructive re-chunk."""
+    from src.database.models import LoopCandidateModel
+
+    monkeypatch.setattr(chunking_jobs, "CHUNK_ROOT", tmp_path / "chunks")
+    src = _multi_passage_wav(tmp_path / "virtual_src.wav")
+    project = ProjectModel(name="VirtualRoutes", project_type="sample_pack")
+    session.add(project)
+    session.flush()
+    parent = RecordingModel(
+        project_id=project.id, name="Virtual Upload", file_path=str(src)
+    )
+    session.add(parent)
+    session.commit()
+
+    cfg = ChunkingConfig(
+        min_silence_seconds=2.0, min_chunk_seconds=1.5, pad_seconds=0.2
+    )
+    chunking_jobs.enqueue_chunking_job(session, parent, cfg, run_sync=True)
+    chunks = session.exec(
+        select(RecordingModel)
+        .where(RecordingModel.parent_recording_id == parent.id)
+        .order_by(RecordingModel.chunk_index)
+    ).all()
+    assert len(chunks) == 2
+    p1 = chunks[0]
+    assert p1.is_virtual_span is True
+
+    # Virtual WAV streaming (full 200 and partial 206 Range)
+    full_resp = client.get(f"/projects/{project.id}/recordings/{p1.id}/source")
+    assert full_resp.status_code == 200
+    assert full_resp.headers["content-type"] == "audio/wav"
+    assert full_resp.headers["accept-ranges"] == "bytes"
+    wav_data, sr = sf.read(io.BytesIO(full_resp.content), dtype="float32")
+    assert sr == 22050
+    assert len(wav_data) > 0
+
+    range_resp = client.get(
+        f"/projects/{project.id}/recordings/{p1.id}/source",
+        headers={"Range": "bytes=0-1023"},
+    )
+    assert range_resp.status_code == 206
+    assert len(range_resp.content) == 1024
+    assert range_resp.headers["content-range"].startswith("bytes 0-1023/")
+
+    # Mark a protected candidate on p1 and verify 409 destructive guardrail
+    cand = LoopCandidateModel(
+        project_id=project.id,
+        upload_recording_id=parent.id,
+        passage_recording_id=p1.id,
+        start_time=0.0,
+        end_time=1.0,
+        source_start_time=1.0,
+        source_end_time=2.0,
+        duration=1.0,
+        duration_bars=0.5,
+        bpm=120.0,
+        triage_status="starred",
+        seam_customized=True,
+    )
+    session.add(cand)
+    session.commit()
+
+    # Safe re-chunk preserves passage with starred candidate even with no SampleModel
+    chunking_jobs.enqueue_chunking_job(session, parent, cfg, run_sync=True)
+    session.expire_all()
+    assert session.get(RecordingModel, p1.id) is not None
+
+    # Destructive force_replace_all without token returns 409 with itemized breakdown
+    conflict = client.post(
+        f"/projects/{project.id}/recordings/{parent.id}/chunk",
+        data={
+            "min_silence_seconds": "2.0",
+            "min_chunk_seconds": "1.5",
+            "force_replace_all": "true",
+        },
+        headers={"Accept": "application/json"},
+    )
+    assert conflict.status_code == 409
+    impact = conflict.json()["impact"]
+    assert impact["starred_count"] == 1
+    assert impact["customized_seam_count"] == 1
+    assert "1 starred loop(s)" in conflict.json()["detail"]
+
+    # Preflight endpoint produces the matching confirmation token
+    pre = client.post(
+        f"/projects/{project.id}/recordings/{parent.id}/preflight-impact",
+        data={"action": "rechunk", "force_replace_all": "true"},
+    )
+    assert pre.status_code == 200
+    token = pre.json()["confirmation_token"]
+    assert token == impact["confirmation_token"]
+
+    # Explicit materialization writes WAVs on disk
+    mat = client.post(
+        f"/projects/{project.id}/recordings/{parent.id}/materialize-passages",
+        headers={"Accept": "application/json"},
+    )
+    assert mat.status_code == 200
+    assert mat.json()["materialized_count"] >= 2
+    session.expire_all()
+    p1_after = session.get(RecordingModel, p1.id)
+    assert p1_after.is_materialized is True
+    assert Path(p1_after.file_path).is_file()

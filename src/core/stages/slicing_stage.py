@@ -924,10 +924,23 @@ class SlicingStage(AudioProcessingStage):
         start_time: float,
         end_time: float,
         params: dict[str, Any] | None = None,
+        span_offset_sec: float = 0.0,
+        span_end_sec: float | None = None,
     ) -> dict[str, Any]:
         """Write an audition artifact through the production loop renderer and writer."""
         settings = {**self.default_params, **(params or {})}
-        y, sr = self._load_audio_file(file_path, target_sr=44100)
+        if span_offset_sec > 0.0 or span_end_sec is not None:
+            from src.core.audio_span import read_audio_span
+
+            y, sr = read_audio_span(
+                file_path,
+                start_sec=span_offset_sec,
+                end_sec=span_end_sec,
+                target_sr=44100,
+                mono=True,
+            )
+        else:
+            y, sr = self._load_audio_file(file_path, target_sr=44100)
         if not np.isfinite([start_time, end_time]).all() or not (
             0 <= start_time < end_time <= len(y) / sr
         ):
