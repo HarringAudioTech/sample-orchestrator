@@ -7,7 +7,7 @@
     <title>{% block title %}Sample Orchestrator{% endblock %}</title>
 
     <!-- Tailwind CSS + DaisyUI Output -->
-    <link rel="stylesheet" href="{{ url_for('static', path='css/output.css') }}?v={{ asset_v('css/output.css') }}">
+    <link rel="stylesheet" href="{{ url_for('static', path='css/output.css') }}{% if asset_v is defined %}?v={{ asset_v('css/output.css') }}{% endif %}">
 
     <!-- Bootstrap Icons (still useful for UI iconography) -->
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.1/font/bootstrap-icons.css">
@@ -106,7 +106,7 @@
             });
         });
     </script>
-    <script src="{{ url_for('static', path='jobs-indicator.js') }}?v={{ asset_v('jobs-indicator.js') }}"></script>
+    <script src="{{ url_for('static', path='jobs-indicator.js') }}{% if asset_v is defined %}?v={{ asset_v('jobs-indicator.js') }}{% endif %}"></script>
     {% block scripts %}{% endblock %}
 </body>
 </html>

@@ -301,5 +301,5 @@
 
 {% block scripts %}
 {{ super() }}
-<script src="{{ url_for('static', path='chunking-monitor.js') }}?v={{ asset_v('chunking-monitor.js') }}"></script>
+<script src="{{ url_for('static', path='chunking-monitor.js') }}{% if asset_v is defined %}?v={{ asset_v('chunking-monitor.js') }}{% endif %}"></script>
 {% endblock %}

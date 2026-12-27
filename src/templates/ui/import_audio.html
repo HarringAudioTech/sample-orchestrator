@@ -63,5 +63,5 @@
 
 {% block scripts %}
 {{ super() }}
-<script src="{{ url_for('static', path='upload-progress.js') }}?v={{ asset_v('upload-progress.js') }}"></script>
+<script src="{{ url_for('static', path='upload-progress.js') }}{% if asset_v is defined %}?v={{ asset_v('upload-progress.js') }}{% endif %}"></script>
 {% endblock %}

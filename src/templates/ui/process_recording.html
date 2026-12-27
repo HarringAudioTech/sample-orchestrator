@@ -346,5 +346,5 @@
         workflowSelect.addEventListener('change', toggleWorkflowConfig);
     });
 </script>
-<script src="{{ url_for('static', path='loop-workbench.js') }}?v={{ asset_v('loop-workbench.js') }}"></script>
+<script src="{{ url_for('static', path='loop-workbench.js') }}{% if asset_v is defined %}?v={{ asset_v('loop-workbench.js') }}{% endif %}"></script>
 {% endblock %}
