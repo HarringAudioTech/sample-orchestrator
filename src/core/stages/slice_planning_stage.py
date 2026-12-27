@@ -59,6 +59,7 @@ class SlicePlanningStage(AudioProcessingStage):
                 "recurrence_similarity": 0.97,
                 "silence_top_db": 40.0,
                 "clamp_to_bars": True,
+                "bpm_override": None,
             },
         }
 
@@ -148,6 +149,7 @@ class SlicePlanningStage(AudioProcessingStage):
                     file_path,
                     n=max_candidates,
                     min_score=min_score,
+                    bpm_override=loop_params.get("bpm_override"),
                 )
                 if result.selected_candidates:
                     if context is not None:

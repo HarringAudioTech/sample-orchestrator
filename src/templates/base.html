@@ -7,7 +7,7 @@
     <title>{% block title %}Sample Orchestrator{% endblock %}</title>
 
     <!-- Tailwind CSS + DaisyUI Output -->
-    <link rel="stylesheet" href="{{ url_for('static', path='css/output.css') }}">
+    <link rel="stylesheet" href="{{ url_for('static', path='css/output.css') }}{% if asset_v is defined %}?v={{ asset_v('css/output.css') }}{% endif %}">
 
     <!-- Bootstrap Icons (still useful for UI iconography) -->
     <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.1/font/bootstrap-icons.css">
@@ -67,6 +67,12 @@
         {% endif %}
     </header>
 
+    <div id="global-jobs-bar" data-active-jobs-url="{{ url_for('active_jobs_status') }}" hidden>
+        <div class="border-b border-base-300 bg-primary/10 px-4 py-2">
+            <div id="global-jobs-list" class="mx-auto max-w-6xl flex flex-col gap-2" role="status" aria-live="polite"></div>
+        </div>
+    </div>
+
     <main id="main-content" tabindex="-1" class="app-main flex-grow">
         <!-- Flash Messages -->
         {% if get_flashed_messages is defined %}
@@ -100,6 +106,7 @@
             });
         });
     </script>
+    <script src="{{ url_for('static', path='jobs-indicator.js') }}{% if asset_v is defined %}?v={{ asset_v('jobs-indicator.js') }}{% endif %}"></script>
     {% block scripts %}{% endblock %}
 </body>
 </html>

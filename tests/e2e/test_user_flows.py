@@ -88,7 +88,7 @@ class TestAudioImport:
         page.set_input_files('input[name="file"]', str(SNARE))
         page.click('button[type="submit"]')
 
-        page.wait_for_load_state()
+        page.wait_for_url("**/ui/projects/*/recordings/*", timeout=30000)
         # Dashboard should now list the recording
         page.goto(live_server + f"/projects/{created_project}")
         assert page.locator("text=Form Uploaded Snare").count() >= 1
@@ -296,6 +296,165 @@ class TestProcessingFlow:
         start.focus()
         start.press("ArrowRight")
         expect(page.locator("#planned-slices")).to_contain_text("boundaries edited")
+
+    def test_per_loop_seam_isolation_zoom_and_score_breakdown(
+        self, page: Page, live_server, created_project, uploaded_recording
+    ):
+        """Granular seam controls stay scoped to one loop; zoom, full waveform, BPM, and scores work."""
+        base = (
+            f"{live_server}/projects/{created_project}/recordings/{uploaded_recording}"
+        )
+        page.route(
+            "**/plan",
+            lambda route: route.fulfill(
+                json={
+                    "slices": [
+                        {
+                            "start_time": 0.02,
+                            "end_time": 0.25,
+                            "metadata": {
+                                "confidence": 0.72,
+                                "loop_scores": {
+                                    "beat_alignment": 0.9,
+                                    "rms_energy_consistency": 0.4,
+                                    "harmonic_similarity": 0.8,
+                                },
+                                "musical_scores": {
+                                    "seam_interval_resolution": 0.85,
+                                },
+                            },
+                        },
+                        {
+                            "start_time": 0.25,
+                            "end_time": 0.50,
+                            "metadata": {
+                                "confidence": 0.65,
+                                "loop_scores": {
+                                    "beat_alignment": 0.6,
+                                    "rms_energy_consistency": 0.7,
+                                },
+                            },
+                        },
+                    ]
+                }
+            ),
+        )
+        page.goto(f"{base}/process")
+        expect(page.locator("#preview-plan")).to_be_enabled(timeout=60000)
+        expect(page.locator("#loop_bpm")).to_be_visible()
+        page.click("#preview-plan")
+        expect(page.locator("#planned-slices [data-seam-badge]")).to_have_count(2)
+
+        # Audition Loop 1 and change its seam to natural (raw exact, 0ms, no nudge).
+        page.get_by_role("button", name="Audition loop 1").click()
+        transport = page.locator("#loop-transport")
+        expect(transport).to_have_attribute("data-looping", "true", timeout=30000)
+        expect(page.locator("#full-loop-waveform path")).to_have_count(1)
+        page.select_option("#loop-seam", "natural")
+        expect(page.locator('[data-seam-badge="0"]')).to_contain_text("Raw")
+        expect(page.locator('[data-seam-badge="1"]')).to_contain_text("10ms")
+
+        # Seam zoom updates magnifier mode attribute.
+        page.locator('[data-seam-zoom="5"]').click()
+        expect(page.locator("#rendered-seam")).to_have_attribute("data-zoom-ms", "5")
+        expect(page.locator("#rendered-seam")).to_have_attribute(
+            "data-render-mode", "samples"
+        )
+        page.locator('[data-seam-zoom="100"]').click()
+        expect(page.locator("#rendered-seam")).to_have_attribute("data-zoom-ms", "100")
+        expect(page.locator("#rendered-seam")).to_have_attribute(
+            "data-render-mode", "envelope"
+        )
+
+        # Score breakdown displays per-heuristic rows.
+        page.locator("#score-breakdown summary").click()
+        expect(
+            page.locator("#score-breakdown-body [data-heuristic-row]")
+        ).to_have_count(3)
+
+        # Switching to Loop 2 keeps Loop 2's own default seam settings.
+        page.get_by_role("button", name="Audition loop 2").click()
+        expect(transport).to_have_attribute("data-looping", "true", timeout=30000)
+        expect(page.locator("#loop-seam")).to_have_value("smooth")
+        expect(page.locator("#per-loop-seam-badge")).to_contain_text("Loop 2 only")
+
+        # BPM override button doubles tempo and invalidates current plan.
+        before_bpm = float(page.locator("#loop_bpm").input_value())
+        page.click("#bpm-double")
+        after_bpm = float(page.locator("#loop_bpm").input_value())
+        assert after_bpm == pytest.approx(min(300.0, before_bpm * 2.0), abs=0.05)
+        expect(page.locator("#plan-status")).to_contain_text("Search settings changed")
+
+    def test_async_silence_chunking_and_passage_navigation(
+        self, page: Page, live_server, created_project, tmp_path
+    ):
+        """Upload multi-passage WAV, split async on silence, and navigate passages in /process."""
+        import numpy as np
+        import soundfile as sf
+
+        sr = 22050
+        rng = np.random.default_rng(11)
+
+        def noise(d: float) -> np.ndarray:
+            return rng.normal(0.0, 10.0 ** (-60.0 / 20.0), int(d * sr)).astype(
+                np.float32
+            )
+
+        def tone(d: float, f: float) -> np.ndarray:
+            return (0.3 * np.sin(2 * np.pi * f * np.arange(int(d * sr)) / sr)).astype(
+                np.float32
+            )
+
+        wav_path = tmp_path / "multi_passage.wav"
+        sf.write(
+            wav_path,
+            np.concatenate(
+                [noise(1.0), tone(2.2, 220.0), noise(2.4), tone(2.2, 330.0), noise(1.0)]
+            ),
+            sr,
+        )
+
+        page.goto(f"{live_server}/projects/{created_project}/import_audio")
+        page.fill("#recording_name", "Multi Passage Session")
+        page.set_input_files("#audio_file", str(wav_path))
+        expect(page.locator("#auto_chunk")).to_be_checked()
+        page.click('button[type="submit"]:has-text("Upload Audio")')
+        page.wait_for_url("**/ui/projects/*/recordings/*", timeout=30000)
+
+        expect(page.locator("#chunk-job-status-badge")).to_have_text(
+            "Completed", timeout=30000
+        )
+        expect(page.locator("#passage-chunks-body tr")).to_have_count(2, timeout=30000)
+        expect(page.locator("#passage-count-badge")).to_have_text("2 passages")
+        # Visual timeline shows discarded silence gaps, ready passages, and loudness thresholds.
+        expect(page.locator("#chunk-timeline-panel")).to_be_visible()
+        expect(
+            page.locator('#chunk-timeline-svg [data-silence-gap="true"]')
+        ).to_have_count(3)
+        expect(
+            page.locator('#chunk-timeline-svg [data-passage-status="ready"]')
+        ).to_have_count(2)
+        expect(page.locator("#chunk-level-svg [data-floor-db]")).to_have_count(1)
+        expect(page.locator("#chunk-level-svg [data-enter-db]")).to_have_count(1)
+        expect(page.locator("#chunk-level-svg [data-exit-db]")).to_have_count(1)
+        # Zoom in updates window label and zoom all resets to full recording.
+        full_label = page.locator("#tl-window-label").inner_text()
+        page.click("#tl-zoom-in")
+        expect(page.locator("#tl-window-label")).not_to_have_text(full_label)
+        page.click("#tl-zoom-all")
+        expect(page.locator("#tl-window-label")).to_have_text(full_label)
+        assert page.evaluate(
+            "document.documentElement.scrollWidth <= window.innerWidth"
+        )
+
+        page.locator(
+            '#passage-chunks-body tr:first-child a:has-text("Find Loops")'
+        ).click()
+        page.wait_for_url("**/process", timeout=30000)
+        expect(page.locator("body")).to_contain_text("Passage #1")
+        page.locator('a:has-text("Next Passage")').click()
+        page.wait_for_url("**/process", timeout=30000)
+        expect(page.locator("body")).to_contain_text("Passage #2")
 
     def test_eight_bar_option_and_fractional_repeat_second_pass(
         self, page: Page, live_server, created_project, uploaded_recording

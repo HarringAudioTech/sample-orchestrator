@@ -931,6 +931,7 @@ class LoopEvaluator:
         n: int = 5,
         min_score: float = 0.3,
         overlap_threshold: float = 0.5,
+        bpm_override: float | None = None,
     ) -> LoopDetectionResult:
         """Full pipeline: load → detect → score → select."""
         issues: list[str] = []
@@ -949,11 +950,14 @@ class LoopEvaluator:
         sr = int(sr_loaded)
         audio_duration = len(y) / sr
 
-        # Detect BPM
-        bpm = self._detect_bpm(y, sr)
-        if bpm <= 0:
-            issues.append("BPM detection failed; using 120 BPM fallback")
-            bpm = 120.0
+        # Detect BPM (or honor explicit override)
+        if bpm_override is not None and np.isfinite(bpm_override) and bpm_override > 0:
+            bpm = float(bpm_override)
+        else:
+            bpm = self._detect_bpm(y, sr)
+            if bpm <= 0:
+                issues.append("BPM detection failed; using 120 BPM fallback")
+                bpm = 120.0
 
         # Detect candidates
         candidates = self.detect_candidates(y, sr, bpm)
@@ -1249,22 +1253,110 @@ class LoopEvaluator:
             return np.array([])
 
     @staticmethod
-    def _detect_bpm(y: np.ndarray, sr: int) -> float:
-        """Detect BPM with heuristic tempo correction."""
+    def _refine_bpm_to_integer(
+        y: np.ndarray, sr: int, raw_bpm: float
+    ) -> tuple[float, bool]:
+        """Refine a librosa BPM estimate to the best-fitting integer BPM via autocorrelation comb."""
+        if (
+            not np.isfinite(raw_bpm)
+            or raw_bpm <= 0
+            or sr <= 0
+            or len(y) < int(sr * 1.5)
+            or float(np.max(np.abs(y))) < 1e-6
+        ):
+            return raw_bpm, False
+        try:
+            hop = max(64, int(round(sr / 200.0)))
+            env = librosa.onset.onset_strength(y=y, sr=sr, hop_length=hop)
+            env_sr = sr / hop
+        except (RuntimeError, ValueError, librosa.ParameterError):
+            return raw_bpm, False
+        if len(env) < 16 or float(np.std(env)) < 1e-8:
+            return raw_bpm, False
+
+        x = np.asarray(env, dtype=np.float64) - float(np.mean(env))
+        n = len(x)
+        fft_size = 1 << (2 * n - 1).bit_length()
+        ac = np.fft.irfft(np.abs(np.fft.rfft(x, n=fft_size)) ** 2, n=fft_size)[:n]
+        ac = ac / np.arange(n, 0, -1, dtype=np.float64)
+        if ac[0] <= 1e-12:
+            return raw_bpm, False
+        ac = ac / ac[0]
+
+        max_lag = 0.75 * (n - 1)
+        multiples = (
+            (1, 1.0),
+            (2, 1.0),
+            (3, 0.7),
+            (4, 1.2),
+            (6, 0.7),
+            (8, 1.2),
+            (12, 0.7),
+            (16, 1.0),
+        )
+
+        def comb_score(bpm: float) -> float:
+            period = 60.0 * env_sr / bpm
+            weighted_sum = 0.0
+            weight_total = 0.0
+            for m, w in multiples:
+                lag = m * period
+                if 1.0 <= lag <= max_lag:
+                    lo = int(lag)
+                    frac = lag - lo
+                    val = float(ac[lo] * (1.0 - frac) + ac[lo + 1] * frac)
+                    weighted_sum += w * val
+                    weight_total += w
+            return weighted_sum / weight_total if weight_total > 0 else 0.0
+
+        lo_int = max(40, round(raw_bpm) - 6)
+        hi_int = min(200, round(raw_bpm) + 6)
+        best_int = max(
+            range(lo_int, hi_int + 1),
+            key=lambda b: (comb_score(float(b)), -abs(b - raw_bpm)),
+        )
+        int_score = comb_score(float(best_int))
+        if int_score <= 0:
+            return raw_bpm, False
+
+        frac_candidates = [raw_bpm] + [
+            best_int + d / 10.0 for d in range(-5, 6) if d != 0
+        ]
+        best_frac = max(frac_candidates, key=comb_score)
+        frac_score = comb_score(best_frac)
+        if frac_score > int_score * 1.15:
+            return float(best_frac), False
+        return float(best_int), abs(float(best_int) - raw_bpm) > 1e-6
+
+    @staticmethod
+    def _detect_bpm_info(y: np.ndarray, sr: int) -> dict[str, Any]:
+        """Detect BPM with octave folding and integer-BPM autocorrelation refinement."""
         try:
             tempo, _ = librosa.beat.beat_track(y=y, sr=sr)
-            tempo = (
+            raw_bpm = (
                 float(np.atleast_1d(tempo)[0])
                 if hasattr(tempo, "__iter__")
                 else float(tempo)
             )
-            if tempo < 40:
-                tempo *= 2
-            elif tempo > 200:
-                tempo /= 2
-            return tempo
+            if raw_bpm < 40:
+                raw_bpm *= 2
+            elif raw_bpm > 200:
+                raw_bpm /= 2
+            if not np.isfinite(raw_bpm) or raw_bpm <= 0:
+                return {"bpm": 0.0, "raw_bpm": 0.0, "snapped": False}
+            snapped_bpm, snapped = LoopEvaluator._refine_bpm_to_integer(y, sr, raw_bpm)
+            return {
+                "bpm": snapped_bpm,
+                "raw_bpm": raw_bpm,
+                "snapped": snapped,
+            }
         except (RuntimeError, ValueError, librosa.ParameterError):
-            return 0.0
+            return {"bpm": 0.0, "raw_bpm": 0.0, "snapped": False}
+
+    @staticmethod
+    def _detect_bpm(y: np.ndarray, sr: int) -> float:
+        """Detect BPM with heuristic tempo correction and integer snapping."""
+        return float(LoopEvaluator._detect_bpm_info(y, sr)["bpm"])
 
     @staticmethod
     def _make_candidate(

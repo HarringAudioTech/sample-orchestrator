@@ -1,7 +1,7 @@
 """
 Core project management logic for the Sample Orchestrator.
 
-This module provides the Project class, which coordinates audio and MIDI 
+This module provides the Project class, which coordinates audio and MIDI
 operations for a specific project.
 """
 
@@ -33,12 +33,14 @@ from src.database.utils import session_scope
 # Configure basic logging
 # In a larger application, this would likely be configured in a central place.
 logging.basicConfig(
-    level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"  # pragma: no mutate
+    level=logging.INFO,
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",  # pragma: no mutate
 )
 logger = logging.getLogger(__name__)
 
 
 # pylint: disable=no-member
+
 
 class Project:
     """
@@ -80,7 +82,9 @@ class Project:
                              (e.g., while querying for the project).
         """
         logger.info(f"Initializing Project core for project_id: {project_id}")
-        self.db: Session | None = db_session  # Store the provided session, if any  # pragma: no mutate
+        self.db: Session | None = (
+            db_session  # Store the provided session, if any  # pragma: no mutate
+        )
         self.project_id: int = project_id
         self.project_model: ProjectModel
 
@@ -96,14 +100,16 @@ class Project:
             # Use get_db as a context manager
             with session_scope() as session:
                 _db_to_use = session
-                
+
                 # Fetch the project within the context manager
                 self.project_model = _db_to_use.get(ProjectModel, project_id)
-                
+
                 if not self.project_model:
                     raise ValueError(f"No project found with ID {project_id}")
-                
-                logger.info(f"Successfully loaded project: {self.project_model.name} (ID: {project_id})")
+
+                logger.info(
+                    f"Successfully loaded project: {self.project_model.name} (ID: {project_id})"
+                )
                 return  # Exit the method early as we've completed our work within the context manager
 
         # This code only runs if we're using a provided session (not our own context manager)
@@ -162,12 +168,18 @@ class Project:
         )
 
         if self.db:
-            return self._do_add_recording(self.db, file_path, name, manage_session=False)
+            return self._do_add_recording(
+                self.db, file_path, name, manage_session=False
+            )
         else:
             with session_scope() as session:
-                return self._do_add_recording(session, file_path, name, manage_session=True)
+                return self._do_add_recording(
+                    session, file_path, name, manage_session=True
+                )
 
-    def _do_add_recording(self, session: Session, file_path: str, name: str, manage_session: bool) -> RecordingModel:
+    def _do_add_recording(
+        self, session: Session, file_path: str, name: str, manage_session: bool
+    ) -> RecordingModel:
         """Internal method to add a recording within a given session."""
         try:
             if not os.path.exists(file_path):
@@ -179,18 +191,26 @@ class Project:
             channels: int | None = None  # pragma: no mutate
 
             try:
-                # Load the full audio primarily to get its properties.
-                y: np.ndarray
-                sr_librosa: int
-                y, sr_librosa = librosa.load(file_path, sr=None, mono=False)
+                # Prefer fast header probe so 400 MB+ WAV uploads don't load into RAM.
+                try:
+                    import soundfile as sf
 
-                samplerate = sr_librosa
-                duration_seconds = librosa.get_duration(y=y, sr=samplerate)
+                    info = sf.info(file_path)
+                    samplerate = int(info.samplerate)
+                    duration_seconds = float(info.duration)
+                    channels = int(info.channels)
+                except (OSError, RuntimeError, ValueError, sf.SoundFileError):
+                    y: np.ndarray
+                    sr_librosa: int
+                    y, sr_librosa = librosa.load(file_path, sr=None, mono=False)
 
-                if y.ndim == 1:
-                    channels = 1
-                else:
-                    channels = y.shape[0]
+                    samplerate = sr_librosa
+                    duration_seconds = librosa.get_duration(y=y, sr=samplerate)
+
+                    if y.ndim == 1:
+                        channels = 1
+                    else:
+                        channels = y.shape[0]
 
                 logger.info(
                     f"Extracted metadata using librosa for {file_path}: SR={samplerate}, Duration={duration_seconds}s, Channels={channels}"
@@ -200,14 +220,18 @@ class Project:
                 logger.exception(
                     f"Error getting audio properties for {file_path} using librosa"
                 )
-                raise ValueError(f"Invalid audio file or unsupported format: {file_path}")
+                raise ValueError(
+                    f"Invalid audio file or unsupported format: {file_path}"
+                )
 
             filesize: int | None = None  # pragma: no mutate
             try:
                 filesize = os.path.getsize(file_path)
                 logger.info(f"Retrieved file size for {file_path}: {filesize} bytes")
             except OSError:
-                logger.exception(f"Could not get file size for {file_path}. Recording will be added without filesize.")
+                logger.exception(
+                    f"Could not get file size for {file_path}. Recording will be added without filesize."
+                )
 
             new_recording: RecordingModel = RecordingModel(
                 name=name,
@@ -221,7 +245,7 @@ class Project:
             )
             # Add the recording to the database
             session.add(new_recording)
-            
+
             if manage_session:
                 session.commit()
                 session.refresh(new_recording)
@@ -229,8 +253,8 @@ class Project:
                 # closes — its loaded attributes remain accessible.
                 session.expunge(new_recording)
             else:
-                session.flush() # Flush to get the ID without committing
-                
+                session.flush()  # Flush to get the ID without committing
+
             logger.info(
                 f"Successfully added recording '{new_recording.name}' with ID {new_recording.id}."
             )
@@ -242,7 +266,6 @@ class Project:
         except Exception:
             session.rollback()
             raise
-
 
     def get_recording(self, recording_id: int) -> RecordingModel | None:
         """Retrieves a specific recording by its ID, ensuring it belongs to this project.
@@ -276,12 +299,16 @@ class Project:
             with session_scope() as session:
                 return self._do_get_recording(session, recording_id)
 
-    def _do_get_recording(self, session: Session, recording_id: int) -> RecordingModel | None:
+    def _do_get_recording(
+        self, session: Session, recording_id: int
+    ) -> RecordingModel | None:
         """Internal method to retrieve a recording within a given session."""
         try:
             # Query for the recording by ID first using session.get (SQLModel)
-            recording: RecordingModel | None = session.get(RecordingModel, recording_id)  # pragma: no mutate
-            
+            recording: RecordingModel | None = session.get(
+                RecordingModel, recording_id
+            )  # pragma: no mutate
+
             # Check if the recording belongs to this project
             if recording and recording.project_id != self.project_id:
                 logger.debug(
@@ -331,9 +358,11 @@ class Project:
             # Explicitly query for recordings belonging to this project
             # instead of relying on self.project_model.recordings to avoid lazy loading issues
             recordings: list[RecordingModel] = session.exec(
-                select(RecordingModel).where(RecordingModel.project_id == self.project_id)
+                select(RecordingModel).where(
+                    RecordingModel.project_id == self.project_id
+                )
             ).all()
-            
+
             logger.debug(
                 f"Found {len(recordings)} recordings for project ID {self.project_id}."
             )
@@ -344,8 +373,12 @@ class Project:
             )
             raise
 
-
-    def process_recording(self, recording_id: int, output_sample_dir: str, process_params: dict | None = None):
+    def process_recording(
+        self,
+        recording_id: int,
+        output_sample_dir: str,
+        process_params: dict | None = None,
+    ):
         """Initiates audio processing for a specific recording using the IntelligentSlicingStage.
 
         This method handles the full pipeline: onset detection, slice planning,
@@ -386,19 +419,25 @@ class Project:
                     db_session, recording_id, output_sample_dir, process_params
                 )
 
-    def _do_process_recording(self, db_session: Session, recording_id: int, output_sample_dir: str, process_params: dict | None = None):
+    def _do_process_recording(
+        self,
+        db_session: Session,
+        recording_id: int,
+        output_sample_dir: str,
+        process_params: dict | None = None,
+    ):
         """Internal method to perform processing within a database session."""
-        recording = (
-            db_session.exec(
-                select(RecordingModel).where(
-                    RecordingModel.id == recording_id,
-                    RecordingModel.project_id == self.project_id,
-                )
-            ).first()
-        )
+        recording = db_session.exec(
+            select(RecordingModel).where(
+                RecordingModel.id == recording_id,
+                RecordingModel.project_id == self.project_id,
+            )
+        ).first()
 
         if not recording:
-            error_msg = f"Recording ID {recording_id} not found for project {self.project_id}."
+            error_msg = (
+                f"Recording ID {recording_id} not found for project {self.project_id}."
+            )
             logger.error(error_msg)
             raise ValueError(error_msg)
 
@@ -437,9 +476,11 @@ class Project:
                 initial_data=recording.file_path,
                 initial_data_type="file_path",
                 chain_definition=chain_definition,
-                context=context
+                context=context,
             )
-            logger.info(f"Successfully processed recording {recording_id}. Created {len(results)} samples.")
+            logger.info(
+                f"Successfully processed recording {recording_id}. Created {len(results)} samples."
+            )
             return results
         except Exception:
             logger.exception(f"Failed to process recording {recording_id}")
@@ -505,11 +546,8 @@ class Project:
             logger.info(f"Found {len(devices)} MIDI devices.")
             return devices
         except Exception:
-            logger.exception(
-                "Error listing MIDI devices in Project.list_midi_devices"
-            )
+            logger.exception("Error listing MIDI devices in Project.list_midi_devices")
             raise
-
 
     def create_midi_capture_session(
         self, session_name: str, selected_device_names: list[str]
@@ -561,12 +599,18 @@ class Project:
         )
 
         if self.db:
-            return self._do_create_midi_capture_session(self.db, session_name, selected_device_names)
+            return self._do_create_midi_capture_session(
+                self.db, session_name, selected_device_names
+            )
         else:
             with session_scope() as session:
-                return self._do_create_midi_capture_session(session, session_name, selected_device_names)
+                return self._do_create_midi_capture_session(
+                    session, session_name, selected_device_names
+                )
 
-    def _do_create_midi_capture_session(self, session: Session, session_name: str, selected_device_names: list[str]) -> MidiRecorder:
+    def _do_create_midi_capture_session(
+        self, session: Session, session_name: str, selected_device_names: list[str]
+    ) -> MidiRecorder:
         """Internal method to create a MIDI capture session within a given session."""
         try:
             # MidiRecorder's constructor creates a DB entry.
@@ -577,14 +621,15 @@ class Project:
                 session_name=session_name,
                 db=session,  # Pass the resolved session to MidiRecorder
             )
-            logger.info(f"Successfully initialized MidiRecorder for session '{session_name}'.")
+            logger.info(
+                f"Successfully initialized MidiRecorder for session '{session_name}'."
+            )
             return recorder
         except Exception:
             logger.exception(
                 f"Error creating MIDI capture session '{session_name}' in Project"
             )
             raise
-
 
     def list_midi_capture_sessions(self) -> list[MidiCaptureSessionModel]:
         """Lists all MIDI capture sessions associated with the current project.
@@ -614,16 +659,16 @@ class Project:
             with session_scope() as session:
                 return self._do_list_midi_capture_sessions(session)
 
-    def _do_list_midi_capture_sessions(self, session: Session) -> list[MidiCaptureSessionModel]:
+    def _do_list_midi_capture_sessions(
+        self, session: Session
+    ) -> list[MidiCaptureSessionModel]:
         """Internal method to list MIDI capture sessions within a given session."""
         try:
-            sessions: list[MidiCaptureSessionModel] = (
-                session.exec(
-                    select(MidiCaptureSessionModel)
-                    .where(MidiCaptureSessionModel.project_id == self.project_id)
-                    .order_by(MidiCaptureSessionModel.created_at.desc())
-                ).all()
-            )
+            sessions: list[MidiCaptureSessionModel] = session.exec(
+                select(MidiCaptureSessionModel)
+                .where(MidiCaptureSessionModel.project_id == self.project_id)
+                .order_by(MidiCaptureSessionModel.created_at.desc())
+            ).all()
             logger.debug(
                 f"Found {len(sessions)} MIDI capture sessions for project ID {self.project_id}."
             )
@@ -634,7 +679,9 @@ class Project:
             )
             raise
 
-    def get_midi_capture_session(self, session_id: int) -> MidiCaptureSessionModel | None:
+    def get_midi_capture_session(
+        self, session_id: int
+    ) -> MidiCaptureSessionModel | None:
         """Retrieves a specific MIDI capture session by ID, ensuring it belongs to this project.
 
         This method queries the database for a `MidiCaptureSessionModel` that
@@ -667,7 +714,9 @@ class Project:
             with session_scope() as session:
                 return self._do_get_midi_capture_session(session, session_id)
 
-    def _do_get_midi_capture_session(self, session: Session, session_id: int) -> MidiCaptureSessionModel | None:
+    def _do_get_midi_capture_session(
+        self, session: Session, session_id: int
+    ) -> MidiCaptureSessionModel | None:
         """Internal method to retrieve a MIDI capture session within a given session."""
         try:
             capture_session: MidiCaptureSessionModel | None = (  # pragma: no mutate
@@ -690,7 +739,6 @@ class Project:
                 f"Database error retrieving MIDI capture session ID {session_id}: {e}"
             )
             raise
-
 
     def get_midi_files_for_session(self, session_id: int) -> list[MidiFileModel]:
         """Retrieves all MIDI data files associated with a specific MIDI capture session.
@@ -735,7 +783,9 @@ class Project:
             with session_scope() as session:
                 return self._do_get_midi_files_for_session(session, session_id)
 
-    def _do_get_midi_files_for_session(self, session: Session, session_id: int) -> list[MidiFileModel]:
+    def _do_get_midi_files_for_session(
+        self, session: Session, session_id: int
+    ) -> list[MidiFileModel]:
         """Internal method to retrieve MIDI files for a session within a given session."""
         try:
             capture_session: MidiCaptureSessionModel | None = (  # pragma: no mutate
@@ -753,18 +803,17 @@ class Project:
                 )
                 return []
 
-            midi_files: list[MidiFileModel] = (
-                session.exec(
-                    select(MidiFileModel)
-                    .where(MidiFileModel.capture_session_id == session_id)
-                    .order_by(MidiFileModel.created_at.asc())
-                ).all()
+            midi_files: list[MidiFileModel] = session.exec(
+                select(MidiFileModel)
+                .where(MidiFileModel.capture_session_id == session_id)
+                .order_by(MidiFileModel.created_at.asc())
+            ).all()
+            logger.debug(
+                f"Found {len(midi_files)} MIDI files for session ID {session_id}."
             )
-            logger.debug(f"Found {len(midi_files)} MIDI files for session ID {session_id}.")
             return midi_files
         except SQLAlchemyError as e:
             logger.error(
                 f"Database error retrieving MIDI files for session ID {session_id}: {e}"
             )
             raise
-

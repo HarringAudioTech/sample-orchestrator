@@ -13,7 +13,7 @@
         </div>
     </div>
     {% call ui.card(title="Recording details", subtitle="Choose a WAV or AIFF file from your device.") %}
-    <form method="post" enctype="multipart/form-data" action="{{ url_for('import_project_audio_submit', project_id=project_id) }}" class="space-y-5">
+    <form id="import-audio-form" method="post" enctype="multipart/form-data" action="{{ url_for('import_project_audio_submit', project_id=project_id) }}" class="space-y-5">
         <input type="hidden" name="project_id" value="{{ project_id }}">
         <div class="field">
             <label for="recording_name">Recording Name</label>
@@ -24,6 +24,34 @@
             <input type="file" id="audio_file" name="file" accept=".wav,.aiff,.wave,.aif" aria-describedby="audio-help" required>
             <p id="audio-help" class="form-help">Select an uncompressed recording for sample processing.</p>
         </div>
+        <fieldset class="border border-base-300 rounded-box p-4 space-y-3">
+            <legend class="text-sm font-semibold px-1">Automatic Passage Chunking</legend>
+            <label class="label cursor-pointer justify-start gap-3 py-0" for="auto_chunk">
+                <input id="auto_chunk" name="auto_chunk" type="checkbox" class="checkbox checkbox-sm" checked>
+                <span class="text-sm">Split into passages by extended silence in the background</span>
+            </label>
+            <div class="grid gap-3 sm:grid-cols-3">
+                <div class="field">
+                    <label for="min_silence_seconds">Min silence (s)</label>
+                    <input id="min_silence_seconds" name="min_silence_seconds" type="number" min="0.2" max="60" step="0.1" value="2.0">
+                    <p class="form-help text-xs">1 bar @ 120 BPM = 2.0 s · @ 140 BPM = 1.7 s</p>
+                </div>
+                <div class="field">
+                    <label for="min_chunk_seconds">Min passage (s)</label>
+                    <input id="min_chunk_seconds" name="min_chunk_seconds" type="number" min="0.2" max="60" step="0.1" value="1.5">
+                </div>
+                <div class="field">
+                    <label for="fixed_threshold_db">Threshold dBFS (opt.)</label>
+                    <input id="fixed_threshold_db" name="fixed_threshold_db" type="number" min="-100" max="-1" step="1" placeholder="Auto floor">
+                </div>
+            </div>
+        </fieldset>
+        <div id="upload-progress-panel" hidden>
+            <div class="border border-base-300 rounded-box p-3 space-y-2 bg-base-200/40">
+                <progress id="upload-progress-bar" class="progress progress-primary w-full" value="0" max="100" aria-label="Audio upload progress"></progress>
+                <p id="upload-progress-text" role="status" aria-live="polite" class="text-sm text-base-content/80"></p>
+            </div>
+        </div>
         <div class="form-actions">
             {{ ui.button("Back to Project", href=url_for('dashboard', project_id=project_id), class="btn-ghost") }}
             {{ ui.button("Upload Audio", type="submit", icon="bi-upload") }}
@@ -31,4 +59,9 @@
     </form>
     {% endcall %}
 </div>
+{% endblock %}
+
+{% block scripts %}
+{{ super() }}
+<script src="{{ url_for('static', path='upload-progress.js') }}{% if asset_v is defined %}?v={{ asset_v('upload-progress.js') }}{% endif %}"></script>
 {% endblock %}

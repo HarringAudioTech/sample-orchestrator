@@ -4,6 +4,7 @@ Database models for sample-orchestrator using SQLModel.
 This module defines SQLModel classes for projects, recordings, and samples.
 SQLModel unifies Pydantic models and SQLAlchemy models.
 """
+
 # pylint: disable=no-member,not-callable
 from __future__ import annotations
 
@@ -38,8 +39,10 @@ def _json_list_field(value: str | None) -> List[Dict[str, Any]]:
         return parsed if isinstance(parsed, list) else []
     return []
 
+
 class ProjectType(str, enum.Enum):
     """Enum for project types."""
+
     SAMPLE_PACK = "sample_pack"
     VIRTUAL_INSTRUMENT = "virtual_instrument"
     CONSTRUCTION_KIT = "construction_kit"
@@ -47,6 +50,7 @@ class ProjectType(str, enum.Enum):
 
 class SamplePackStatus(str, enum.Enum):
     """Status of a sample pack."""
+
     PENDING = "pending"
     PROCESSING = "processing"
     COMPLETED = "completed"
@@ -55,6 +59,7 @@ class SamplePackStatus(str, enum.Enum):
 
 class SampleStatus(str, enum.Enum):
     """Processing status of an audio sample."""
+
     PENDING = "pending"
     PROCESSING = "processing"
     PROCESSED = "processed"
@@ -63,6 +68,7 @@ class SampleStatus(str, enum.Enum):
 
 class SampleType(str, enum.Enum):
     """Type classification for audio samples."""
+
     ONE_SHOT = "one_shot"
     LOOP = "loop"
     AMBIENT = "ambient"
@@ -75,14 +81,15 @@ class ProjectBase(SQLModel):
     description: Optional[str] = Field(default=None, sa_column=Column(Text))
     project_type: ProjectType = Field(sa_column=Column(String(50), nullable=False))
     metadata_json: Optional[str] = Field(default=None, sa_column=Column(Text))
-    
+
     # Optional fields for VirtualInstrument (Single Table Inheritance)
     base_note: Optional[int] = None
     round_robins: Optional[int] = None
 
+
 class ProjectModel(ProjectBase, table=True):
     __tablename__ = "projects"
-    
+
     id: Optional[int] = Field(default=None, primary_key=True)
     created_at: datetime.datetime = Field(
         sa_column=Column(DateTime, server_default=func.now())
@@ -93,15 +100,39 @@ class ProjectModel(ProjectBase, table=True):
 
     # Relationships
     recordings: List["RecordingModel"] = Relationship(
-        sa_relationship=relationship("RecordingModel", back_populates="project", cascade="all, delete-orphan", uselist=True)
+        sa_relationship=relationship(
+            "RecordingModel",
+            back_populates="project",
+            cascade="all, delete-orphan",
+            uselist=True,
+        )
     )
-    
+
     velocity_groups: List["VelocityGroupModel"] = Relationship(
-        sa_relationship=relationship("VelocityGroupModel", back_populates="project", cascade="all, delete-orphan", uselist=True)
+        sa_relationship=relationship(
+            "VelocityGroupModel",
+            back_populates="project",
+            cascade="all, delete-orphan",
+            uselist=True,
+        )
     )
-    
+
     manifest: Optional[ManifestModel] = Relationship(
-        sa_relationship=relationship("ManifestModel", back_populates="project", cascade="all, delete-orphan", uselist=False)
+        sa_relationship=relationship(
+            "ManifestModel",
+            back_populates="project",
+            cascade="all, delete-orphan",
+            uselist=False,
+        )
+    )
+
+    processing_jobs: List["ProcessingJobModel"] = Relationship(
+        sa_relationship=relationship(
+            "ProcessingJobModel",
+            back_populates="project",
+            cascade="all, delete-orphan",
+            uselist=True,
+        )
     )
 
     @property
@@ -118,6 +149,13 @@ SamplePackModel = ProjectModel
 
 class RecordingBase(SQLModel):
     project_id: int = Field(foreign_key="projects.id")
+    parent_recording_id: Optional[int] = Field(
+        default=None, foreign_key="recordings.id"
+    )
+    chunk_index: Optional[int] = Field(default=None)
+    source_start_time: Optional[float] = Field(default=None)
+    source_end_time: Optional[float] = Field(default=None)
+    recording_role: str = Field(default="upload", max_length=32)
     name: str = Field(max_length=255)
     file_path: str = Field(max_length=512)
     file_size_bytes: Optional[int] = None
@@ -128,9 +166,10 @@ class RecordingBase(SQLModel):
     file_format: Optional[str] = Field(default=None, max_length=10)
     metadata_json: Optional[str] = Field(default=None, sa_column=Column(Text))
 
+
 class RecordingModel(RecordingBase, table=True):
     __tablename__ = "recordings"
-    
+
     id: Optional[int] = Field(default=None, primary_key=True)
     created_at: datetime.datetime = Field(
         sa_column=Column(DateTime, server_default=func.now())
@@ -141,8 +180,23 @@ class RecordingModel(RecordingBase, table=True):
         sa_relationship=relationship("ProjectModel", back_populates="recordings")
     )
     samples: List["SampleModel"] = Relationship(
-        sa_relationship=relationship("SampleModel", back_populates="recording", cascade="all, delete-orphan", uselist=True)
+        sa_relationship=relationship(
+            "SampleModel",
+            back_populates="recording",
+            cascade="all, delete-orphan",
+            uselist=True,
+        )
     )
+
+    @property
+    def duration_seconds(self) -> Optional[float]:
+        """Compatibility alias for templates displaying recording duration."""
+        return self.duration
+
+    @property
+    def is_passage_chunk(self) -> bool:
+        """Return True when this recording is a derived silence-split passage."""
+        return self.recording_role == "passage_chunk"
 
     @property
     def meta_data(self) -> Dict[str, Any]:
@@ -160,9 +214,10 @@ class SampleBase(SQLModel):
     status: Optional[str] = Field(default=SampleStatus.PENDING.value, max_length=50)
     metadata_json: Optional[str] = Field(default=None, sa_column=Column(Text))
 
+
 class SampleModel(SampleBase, table=True):
     __tablename__ = "samples"
-    
+
     id: Optional[int] = Field(default=None, primary_key=True)
     created_at: datetime.datetime = Field(
         sa_column=Column(DateTime, server_default=func.now())
@@ -173,7 +228,12 @@ class SampleModel(SampleBase, table=True):
         sa_relationship=relationship("RecordingModel", back_populates="samples")
     )
     sample_mapping_items: List["SampleMappingItemModel"] = Relationship(
-        sa_relationship=relationship("SampleMappingItemModel", back_populates="sample", cascade="all, delete-orphan", uselist=True)
+        sa_relationship=relationship(
+            "SampleMappingItemModel",
+            back_populates="sample",
+            cascade="all, delete-orphan",
+            uselist=True,
+        )
     )
 
     @property
@@ -196,16 +256,20 @@ class VelocityGroupModel(SQLModel, table=True):
         sa_relationship=relationship("ProjectModel", back_populates="velocity_groups")
     )
     sample_mapping_items: List[SampleMappingItemModel] = Relationship(
-        sa_relationship=relationship("SampleMappingItemModel", back_populates="velocity_group")
+        sa_relationship=relationship(
+            "SampleMappingItemModel", back_populates="velocity_group"
+        )
     )
 
 
 class SampleMappingItemModel(SQLModel, table=True):
     __tablename__ = "sample_mapping_items"
-    
+
     id: Optional[int] = Field(default=None, primary_key=True)
     sample_id: int = Field(foreign_key="samples.id")
-    velocity_group_id: Optional[int] = Field(default=None, foreign_key="velocity_groups.id")
+    velocity_group_id: Optional[int] = Field(
+        default=None, foreign_key="velocity_groups.id"
+    )
 
     key_range_start: Optional[int] = None
     key_range_end: Optional[int] = None
@@ -213,21 +277,27 @@ class SampleMappingItemModel(SQLModel, table=True):
     created_at: datetime.datetime = Field(
         sa_column=Column(DateTime, server_default=func.now())
     )
-    
+
     # Relationships
     sample: SampleModel = Relationship(
-        sa_relationship=relationship("SampleModel", back_populates="sample_mapping_items")
+        sa_relationship=relationship(
+            "SampleModel", back_populates="sample_mapping_items"
+        )
     )
     velocity_group: Optional[VelocityGroupModel] = Relationship(
-        sa_relationship=relationship("VelocityGroupModel", back_populates="sample_mapping_items")
+        sa_relationship=relationship(
+            "VelocityGroupModel", back_populates="sample_mapping_items"
+        )
     )
 
 
 class MidiDeviceModel(SQLModel, table=True):
     __tablename__ = "midi_devices"
-    
+
     id: Optional[int] = Field(default=None, primary_key=True)
-    name: str = Field(max_length=255, sa_column=Column(String(255), unique=True, nullable=False))
+    name: str = Field(
+        max_length=255, sa_column=Column(String(255), unique=True, nullable=False)
+    )
     description: Optional[str] = Field(default=None, sa_column=Column(Text))
     is_available: bool = Field(default=True)
     created_at: datetime.datetime = Field(
@@ -237,7 +307,7 @@ class MidiDeviceModel(SQLModel, table=True):
         sa_column=Column(DateTime, server_default=func.now(), onupdate=func.now())
     )
     metadata_json: Optional[str] = Field(default=None, sa_column=Column(Text))
-    
+
     @property
     def meta_data(self) -> Dict[str, Any]:
         """Parse and return metadata JSON as a dictionary."""
@@ -246,11 +316,13 @@ class MidiDeviceModel(SQLModel, table=True):
 
 class MidiCaptureSessionModel(SQLModel, table=True):
     __tablename__ = "midi_capture_sessions"
-    
+
     id: Optional[int] = Field(default=None, primary_key=True)
     project_id: int = Field(foreign_key="projects.id")
     name: str = Field(max_length=255)
-    status: str = Field(max_length=50)  # pending, recording, completed, failed, completed_empty
+    status: str = Field(
+        max_length=50
+    )  # pending, recording, completed, failed, completed_empty
     start_time: Optional[datetime.datetime] = None
     end_time: Optional[datetime.datetime] = None
     created_at: datetime.datetime = Field(
@@ -259,10 +331,15 @@ class MidiCaptureSessionModel(SQLModel, table=True):
     updated_at: datetime.datetime = Field(
         sa_column=Column(DateTime, server_default=func.now(), onupdate=func.now())
     )
-    
+
     # Relationships
     midi_files: List["MidiFileModel"] = Relationship(
-        sa_relationship=relationship("MidiFileModel", back_populates="capture_session", cascade="all, delete-orphan", uselist=True)
+        sa_relationship=relationship(
+            "MidiFileModel",
+            back_populates="capture_session",
+            cascade="all, delete-orphan",
+            uselist=True,
+        )
     )
 
 
@@ -273,14 +350,16 @@ class MidiFileModel(SQLModel, table=True):
     capture_session_id: int = Field(foreign_key="midi_capture_sessions.id")
     device_id: int = Field(foreign_key="midi_devices.id")
     channel: int = Field()  # -1 for system messages, 0-15 for MIDI channels
-    file_data: str = Field(sa_column=Column(Text, nullable=False)) # base64 encoded
+    file_data: str = Field(sa_column=Column(Text, nullable=False))  # base64 encoded
     created_at: datetime.datetime = Field(
         sa_column=Column(DateTime, server_default=func.now())
     )
 
     # Relationships
     capture_session: MidiCaptureSessionModel = Relationship(
-        sa_relationship=relationship("MidiCaptureSessionModel", back_populates="midi_files")
+        sa_relationship=relationship(
+            "MidiCaptureSessionModel", back_populates="midi_files"
+        )
     )
     device: "MidiDeviceModel" = Relationship(
         sa_relationship=relationship("MidiDeviceModel")
@@ -354,7 +433,12 @@ class ManifestModel(SQLModel, table=True):
         sa_relationship=relationship("ProjectModel", back_populates="manifest")
     )
     rules: List["ManifestRuleModel"] = Relationship(
-        sa_relationship=relationship("ManifestRuleModel", back_populates="manifest", cascade="all, delete-orphan", uselist=True)
+        sa_relationship=relationship(
+            "ManifestRuleModel",
+            back_populates="manifest",
+            cascade="all, delete-orphan",
+            uselist=True,
+        )
     )
 
 
@@ -383,3 +467,39 @@ class ManifestRuleModel(SQLModel, table=True):
     def required_tags(self) -> Dict[str, Any]:
         """Parse and return required tags JSON as a dictionary."""
         return _json_dict_field(self.required_tags_json)
+
+
+class ProcessingJobModel(SQLModel, table=True):
+    __tablename__ = "processing_jobs"
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    project_id: int = Field(foreign_key="projects.id")
+    recording_id: Optional[int] = Field(default=None, foreign_key="recordings.id")
+    job_type: str = Field(max_length=64)
+    status: str = Field(default="queued", max_length=32)
+    progress: float = Field(default=0.0)
+    message: Optional[str] = Field(default=None, sa_column=Column(Text))
+    params_json: Optional[str] = Field(default=None, sa_column=Column(Text))
+    result_json: Optional[str] = Field(default=None, sa_column=Column(Text))
+    error_message: Optional[str] = Field(default=None, sa_column=Column(Text))
+    created_at: datetime.datetime = Field(
+        sa_column=Column(DateTime, server_default=func.now())
+    )
+    updated_at: datetime.datetime = Field(
+        sa_column=Column(DateTime, server_default=func.now(), onupdate=func.now())
+    )
+
+    # Relationships
+    project: ProjectModel = Relationship(
+        sa_relationship=relationship("ProjectModel", back_populates="processing_jobs")
+    )
+
+    @property
+    def params(self) -> Dict[str, Any]:
+        """Parse and return job parameters JSON as a dictionary."""
+        return _json_dict_field(self.params_json)
+
+    @property
+    def result(self) -> Dict[str, Any]:
+        """Parse and return job result JSON as a dictionary."""
+        return _json_dict_field(self.result_json)

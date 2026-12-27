@@ -58,7 +58,15 @@
                 <tbody>
                     {% for recording in recordings %}
                     <tr class="hover">
-                        <td><a href="{{ url_for('view_recording', project_id=project.id, recording_id=recording.id) }}" class="font-medium text-primary underline">{{ recording.name }}</a><p class="mt-1 text-xs text-base-content/80">{{ recording.file_format or 'Audio recording' }}</p></td>
+                        <td>
+                            <div class="flex flex-wrap items-center gap-2">
+                                <a href="{{ url_for('view_recording', project_id=project.id, recording_id=recording.id) }}" class="font-medium text-primary underline">{{ recording.name }}</a>
+                                {% if chunk_counts and chunk_counts.get(recording.id, 0) > 0 %}
+                                <span class="badge badge-sm badge-accent">{{ chunk_counts.get(recording.id) }} passages</span>
+                                {% endif %}
+                            </div>
+                            <p class="mt-1 text-xs text-base-content/80">{{ recording.file_format or 'Audio recording' }}</p>
+                        </td>
                         <td class="font-mono">{{ (recording.file_size_bytes / 1024 / 1024)|round(2) if recording.file_size_bytes is not none else 'N/A' }} MB</td>
                         <td class="font-mono">{% if recording.duration_seconds %}{{ "%d:%02d"|format(recording.duration_seconds // 60, recording.duration_seconds % 60) }}{% else %}N/A{% endif %}</td>
                         <td><span class="badge {{ 'badge-success' if (recording.status.value|default(recording.status)) == 'processed' else 'badge-ghost' }}">{{ (recording.status.value|default(recording.status))|replace('_', ' ')|title }}</span></td>

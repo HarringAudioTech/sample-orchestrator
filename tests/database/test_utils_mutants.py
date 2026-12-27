@@ -1,4 +1,5 @@
 """Mutation-focused tests for src.database.utils."""
+
 import logging
 from unittest.mock import MagicMock
 
@@ -72,7 +73,10 @@ class TestGetEngine:
         monkeypatch.setenv("DATABASE_URL", "sqlite:///:memory:")
         ce = mocker.patch.object(utils, "create_engine", return_value=MagicMock())
         utils.get_engine()
-        assert ce.call_args.kwargs["connect_args"] == {"check_same_thread": False}
+        assert ce.call_args.kwargs["connect_args"] == {
+            "check_same_thread": False,
+            "timeout": 30,
+        }
 
     def test_bare_filename_sqlite_url(self, monkeypatch, tmp_path):
         """sqlite:///file.db (no dir component) must not crash on makedirs('')."""
@@ -134,9 +138,7 @@ class TestGetDb:
             with pytest.raises(ValueError, match="commit boom"):
                 next(gen)
         session.rollback.assert_called_once()
-        assert any(
-            r.message == "Database session error" for r in caplog.records
-        )
+        assert any(r.message == "Database session error" for r in caplog.records)
 
     def test_rolls_back_when_body_raises(self, mocker):
         session = MagicMock(spec=Session)
@@ -178,6 +180,5 @@ class TestInitDb:
         with caplog.at_level(logging.INFO, logger="src.database.utils"):
             utils.init_db()
         assert any(
-            r.message == "Database tables created or verified"
-            for r in caplog.records
+            r.message == "Database tables created or verified" for r in caplog.records
         )

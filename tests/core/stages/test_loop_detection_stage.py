@@ -241,6 +241,7 @@ class TestExactParamsAndMetadata:
             "recurrence_similarity": 0.97,
             "silence_top_db": 40.0,
             "clamp_to_bars": True,
+            "bpm_override": None,
         }
 
     def test_weights_forwarded_to_evaluator(self, stage):
