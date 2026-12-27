@@ -450,3 +450,177 @@ def test_nudge_loop_seam_preserve_length_vs_independent() -> None:
     assert abs(ind_s - start) <= int(0.010 * sr)
     assert abs(ind_e - end) <= int(0.010 * sr)
     assert evaluator._score_zero_crossings(y, ind_s, ind_e, sr) >= before
+
+
+def test_crossfade_gain_curves() -> None:
+    """All crossfade curves have valid endpoints and equal-power keeps unit energy."""
+    for curve in ("equal_power", "smoothstep", "linear", "exponential"):
+        fade_out, fade_in = SlicingStage._crossfade_gains(101, curve=curve)
+        assert fade_out[0] == pytest.approx(1.0)
+        assert fade_out[-1] == pytest.approx(0.0)
+        assert fade_in[0] == pytest.approx(0.0)
+        assert fade_in[-1] == pytest.approx(1.0)
+        if curve == "equal_power":
+            np.testing.assert_allclose(fade_out**2 + fade_in**2, 1.0, atol=1e-6)
+        elif curve in ("smoothstep", "linear", "exponential"):
+            np.testing.assert_allclose(fade_out + fade_in, 1.0, atol=1e-6)
+    with pytest.raises(ValueError, match="Unknown crossfade curve"):
+        SlicingStage._crossfade_gains(10, curve="bogus")
+
+
+def test_source_crossfade_centered_preserves_length_and_handles_edges() -> None:
+    """Centered mode splits overlap across seam and keeps exact loop length."""
+    stage = SlicingStage()
+    sr = 1000
+    y = np.linspace(-0.8, 0.8, 2000)
+    mode, ov = stage._source_crossfade_plan(
+        len(y), 500, 1500, sr, 40.0, mode_preference="centered"
+    )
+    assert mode == "centered"
+    assert ov == 40
+    out, actual_ov = stage._apply_source_backed_crossfade(
+        y, 500, 1500, sr, 40.0, mode_preference="centered", curve="equal_power"
+    )
+    assert actual_ov == 40
+    assert len(out) == 1000
+    # Asymmetric post-edge: pre gets half (20), post gets capped at 10.
+    asym_mode, asym_ov = stage._source_crossfade_plan(
+        1010, 500, 1000, sr, 40.0, mode_preference="centered"
+    )
+    assert asym_mode == "centered"
+    assert asym_ov == 30
+    asym_out, asym_actual = stage._apply_source_backed_crossfade(
+        y[:1010], 500, 1000, sr, 40.0, mode_preference="centered", curve="linear"
+    )
+    assert asym_actual == 30
+    assert len(asym_out) == 500
+
+
+def test_render_loop_audio_nudge_off_and_internal_mode() -> None:
+    """seam_nudge_mode='off' preserves exact requested bounds even with search radius > 0."""
+    stage = SlicingStage()
+    sr = 44100
+    t = np.arange(sr) / sr
+    y = 0.5 * np.sin(2 * np.pi * 437.3 * t).astype(np.float32)
+    out, s, e, _, frames = stage.render_loop_audio(
+        y,
+        sr,
+        1234,
+        40000,
+        {
+            "seam_nudge_mode": "off",
+            "seam_search_ms": 20.0,
+            "loop_crossfade_ms": 0.0,
+        },
+    )
+    assert (s, e) == (1234, 40000)
+    assert frames == 40000 - 1234
+    np.testing.assert_array_equal(out, y[1234:40000])
+
+    # Explicit internal mode consumes overlap even when preserve_loop_length=True.
+    int_out, int_s, int_e, _, int_frames = stage.render_loop_audio(
+        y,
+        sr,
+        5000,
+        40000,
+        {
+            "seam_nudge_mode": "off",
+            "preserve_loop_length": True,
+            "crossfade_mode": "internal",
+            "crossfade_curve": "equal_power",
+            "loop_crossfade_ms": 10.0,
+        },
+    )
+    expected_ov = int(10.0 * sr / 1000.0)
+    assert (int_s, int_e) == (5000, 40000)
+    assert int_frames == (40000 - 5000) - expected_ov
+    assert len(int_out) == int_frames
+
+
+def test_compute_seam_diagnostics_reports_jump_and_nudge() -> None:
+    """Diagnostics accurately record raw vs rendered jump dB, overlap split, and nudge."""
+    sr = 1000
+    y = np.concatenate([np.full(200, -0.5), np.full(200, 0.5), np.full(200, -0.5)])
+    diag = SlicingStage.compute_seam_diagnostics(
+        y=y,
+        sr=sr,
+        req_start=150,
+        req_end=350,
+        actual_start=152,
+        actual_end=352,
+        rendered_audio=np.zeros(200),
+        crossfade_mode_used="centered",
+        crossfade_samples=20,
+        pre_overlap_samples=12,
+        post_overlap_samples=8,
+    )
+    assert diag["nudge_delta_start_ms"] == pytest.approx(2.0)
+    assert diag["nudge_delta_end_ms"] == pytest.approx(2.0)
+    assert diag["crossfade_mode_used"] == "centered"
+    assert diag["pre_overlap_samples"] == 12
+    assert diag["post_overlap_samples"] == 8
+    assert diag["raw_jump_db"] > diag["rendered_jump_db"]
+    assert "seam_phase_corr" in diag
+    assert "crossfade_rms_dip_db" in diag
+    assert "crossfade_rms_peak_db" in diag
+
+
+def test_seam_diagnostics_detects_out_of_phase_dip_and_equal_power_swell() -> None:
+    """Out-of-phase tones report negative correlation and dip; equal_power swells in-phase."""
+    stage = SlicingStage()
+    sr = 44100
+    t = np.arange(sr * 2) / sr
+    # 50 Hz sine: 1.01s offset gives ~180° phase flip (0.01s = half period at 50 Hz).
+    y = 0.5 * np.sin(2 * np.pi * 50.0 * t).astype(np.float32)
+    req_start = int(0.50 * sr)
+    req_end = int(1.51 * sr)  # 50.5 cycles -> out of phase
+    oop_params = {
+        "seam_nudge_mode": "off",
+        "seam_search_ms": 0.0,
+        "loop_crossfade_ms": 20.0,
+        "crossfade_curve": "smoothstep",
+        "crossfade_mode": "pre",
+    }
+    oop_audio, s, e, _, _ = stage.render_loop_audio(
+        y, sr, req_start, req_end, oop_params
+    )
+    mode_used, ov = stage._source_crossfade_plan(
+        len(y), s, e, sr, 20.0, mode_preference="pre"
+    )
+    oop_diag = stage.compute_seam_diagnostics(
+        y, sr, req_start, req_end, s, e, oop_audio, mode_used, ov
+    )
+    assert oop_diag["seam_phase_corr"] is not None
+    assert oop_diag["seam_phase_corr"] < -0.5
+    assert oop_diag["crossfade_rms_dip_db"] < -5.0
+
+    # In-phase 50 Hz sine (exact 50 cycles = 1.00s).
+    req_end_in = int(1.50 * sr)
+    ep_audio, s_ep, e_ep, _, _ = stage.render_loop_audio(
+        y,
+        sr,
+        req_start,
+        req_end_in,
+        {**oop_params, "crossfade_curve": "equal_power"},
+    )
+    mode_ep, ov_ep = stage._source_crossfade_plan(
+        len(y), s_ep, e_ep, sr, 20.0, mode_preference="pre"
+    )
+    ep_diag = stage.compute_seam_diagnostics(
+        y, sr, req_start, req_end_in, s_ep, e_ep, ep_audio, mode_ep, ov_ep
+    )
+    ss_audio, s_ss, e_ss, _, _ = stage.render_loop_audio(
+        y,
+        sr,
+        req_start,
+        req_end_in,
+        {**oop_params, "crossfade_curve": "smoothstep"},
+    )
+    mode_ss, ov_ss = stage._source_crossfade_plan(
+        len(y), s_ss, e_ss, sr, 20.0, mode_preference="pre"
+    )
+    ss_diag = stage.compute_seam_diagnostics(
+        y, sr, req_start, req_end_in, s_ss, e_ss, ss_audio, mode_ss, ov_ss
+    )
+    assert ep_diag["crossfade_rms_peak_db"] > 1.5
+    assert abs(ss_diag["crossfade_rms_peak_db"]) < 0.5

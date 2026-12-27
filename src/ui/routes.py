@@ -32,6 +32,7 @@ from src.core.workflows import WORKFLOW_REGISTRY
 from src.database.models import (
     LoopGenerationConfigModel,
     LoopRenderingConfigModel,
+    ProcessingJobModel,
     ProjectModel,
     ProjectType,
     RecordingModel,
@@ -40,6 +41,7 @@ from src.database.models import (
     VelocityGroupModel,
 )
 from src.database.utils import get_db
+from src.ui.template_helpers import asset_version
 
 # pylint: disable=no-member
 
@@ -56,6 +58,7 @@ def _parse_int(raw: str, field: str) -> int:
 
 # Initialize templates
 templates = Jinja2Templates(directory="src/templates")
+templates.env.globals["asset_v"] = asset_version
 
 # Custom filters for Jinja2 (matching Flask's behavior if needed)
 templates.env.filters["replace"] = lambda s, old, new: s.replace(old, new)
@@ -129,9 +132,22 @@ async def dashboard(project_id: int, request: Request, db: Session = Depends(get
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
 
-    # Explicitly query for recordings to ensure we get a list
-    statement = select(RecordingModel).where(RecordingModel.project_id == project_id)
+    # Show top-level uploaded recordings; derived passage chunks appear inside their parent.
+    statement = select(RecordingModel).where(
+        RecordingModel.project_id == project_id,
+        RecordingModel.parent_recording_id.is_(None),
+    )
     recordings = db.exec(statement).all()
+    chunk_rows = db.exec(
+        select(RecordingModel.parent_recording_id).where(
+            RecordingModel.project_id == project_id,
+            RecordingModel.parent_recording_id.is_not(None),
+        )
+    ).all()
+    chunk_counts: dict[int, int] = {}
+    for parent_id in chunk_rows:
+        if parent_id is not None:
+            chunk_counts[parent_id] = chunk_counts.get(parent_id, 0) + 1
 
     return templates.TemplateResponse(
         request=request,
@@ -139,6 +155,7 @@ async def dashboard(project_id: int, request: Request, db: Session = Depends(get
         context={
             "project": project,
             "recordings": recordings,
+            "chunk_counts": chunk_counts,
             "now": datetime.now(UTC),
         },
     )
@@ -172,24 +189,79 @@ async def import_project_audio_ui(
     )
 
 
+def _parse_chunking_config(
+    min_silence_seconds: float,
+    min_chunk_seconds: float,
+    pad_seconds: float = 0.25,
+    fixed_threshold_db: str | None = None,
+):
+    """Build and validate a ChunkingConfig from form fields."""
+    from src.core.passage_chunker import ChunkingConfig
+
+    threshold: float | None = None
+    if fixed_threshold_db is not None and str(fixed_threshold_db).strip() != "":
+        try:
+            threshold = float(str(fixed_threshold_db).strip())
+        except ValueError:
+            raise HTTPException(
+                status_code=422, detail="Invalid fixed_threshold_db value"
+            )
+    try:
+        return ChunkingConfig(
+            min_silence_seconds=float(min_silence_seconds),
+            min_chunk_seconds=float(min_chunk_seconds),
+            pad_seconds=float(pad_seconds),
+            fixed_threshold_db=threshold,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
 @ui_router.post("/projects/{project_id}/import_audio")
 async def import_project_audio_submit(
     project_id: int,
     request: Request,
     name: str = Form(...),
     file: UploadFile = FastAPIFile(...),
+    auto_chunk: str | None = Form(None),
+    min_silence_seconds: float = Form(2.0),
+    min_chunk_seconds: float = Form(1.5),
+    fixed_threshold_db: str | None = Form(None),
     db: Session = Depends(get_db),
 ):
-    """Handles the audio import form: saves the upload and redirects back."""
+    """Handles the audio import form: saves the upload and optionally queues chunking."""
+    from src.core.chunking_jobs import enqueue_chunking_job
+
     project = db.get(ProjectModel, project_id)
     if not project:
         raise HTTPException(status_code=404, detail="Project not found")
+
+    should_chunk = auto_chunk is not None and auto_chunk.lower() not in (
+        "",
+        "false",
+        "0",
+        "off",
+    )
+    chunk_config = (
+        _parse_chunking_config(
+            min_silence_seconds=min_silence_seconds,
+            min_chunk_seconds=min_chunk_seconds,
+            fixed_threshold_db=fixed_threshold_db,
+        )
+        if should_chunk
+        else None
+    )
 
     project_upload_dir = Path(f"data/uploads/project_{project_id}")
     project_upload_dir.mkdir(parents=True, exist_ok=True)
 
     file_path = project_upload_dir / Path(file.filename).name
-    file_path.write_bytes(await file.read())
+    out_file = await asyncio.to_thread(file_path.open, "wb")
+    try:
+        while chunk := await file.read(1024 * 1024):
+            await asyncio.to_thread(out_file.write, chunk)
+    finally:
+        await asyncio.to_thread(out_file.close)
 
     try:
         core_proj = CoreProject(project_id=project_id, db_session=db)
@@ -201,16 +273,215 @@ async def import_project_audio_submit(
         file_path.unlink(missing_ok=True)
         raise
 
+    job = None
+    if should_chunk and chunk_config is not None:
+        db.commit()
+        db.refresh(recording)
+        job = enqueue_chunking_job(db, recording, chunk_config)
+
+    redirect_url = str(
+        request.url_for(
+            "view_recording",
+            project_id=project_id,
+            recording_id=recording.id,
+        )
+    )
+    accept = request.headers.get("accept", "")
+    if (
+        accept.startswith("application/json")
+        or request.headers.get("x-requested-with") == "fetch"
+    ):
+        return {
+            "recording_id": recording.id,
+            "job_id": job.id if job is not None else None,
+            "redirect_url": redirect_url,
+        }
+
+    return RedirectResponse(
+        url=redirect_url,
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@ui_router.post("/projects/{project_id}/recordings/{recording_id}/chunk")
+async def chunk_recording_submit(
+    project_id: int,
+    recording_id: int,
+    request: Request,
+    min_silence_seconds: float = Form(2.0),
+    min_chunk_seconds: float = Form(1.5),
+    pad_seconds: float = Form(0.25),
+    fixed_threshold_db: str | None = Form(None),
+    replace_existing: bool = Form(True),
+    db: Session = Depends(get_db),
+):
+    """Queue an async silence-based passage chunking job for an uploaded recording."""
+    from src.core.chunking_jobs import enqueue_chunking_job
+
+    recording = _preview_recording(db, project_id, recording_id)
+    config = _parse_chunking_config(
+        min_silence_seconds=min_silence_seconds,
+        min_chunk_seconds=min_chunk_seconds,
+        pad_seconds=pad_seconds,
+        fixed_threshold_db=fixed_threshold_db,
+    )
+    try:
+        job = enqueue_chunking_job(
+            db, recording, config, replace_existing=replace_existing
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+    accept = request.headers.get("accept", "")
+    if (
+        accept.startswith("application/json")
+        or request.headers.get("x-requested-with") == "fetch"
+    ):
+        return {
+            "job_id": job.id,
+            "status": job.status,
+            "status_url": str(
+                request.url_for(
+                    "project_job_status",
+                    project_id=project_id,
+                    job_id=job.id,
+                )
+            ),
+        }
+
     return RedirectResponse(
         url=str(
             request.url_for(
                 "view_recording",
                 project_id=project_id,
-                recording_id=recording.id,
+                recording_id=recording_id,
             )
         ),
         status_code=status.HTTP_303_SEE_OTHER,
     )
+
+
+@ui_router.get("/jobs/active", name="active_jobs_status")
+def active_jobs_status(
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Return all queued or running background jobs for the global progress bar."""
+    active_jobs = db.exec(
+        select(ProcessingJobModel)
+        .where(ProcessingJobModel.status.in_(("queued", "running")))
+        .order_by(ProcessingJobModel.created_at.desc())
+    ).all()
+    payload = []
+    for job in active_jobs:
+        rec = (
+            db.get(RecordingModel, job.recording_id)
+            if job.recording_id is not None
+            else None
+        )
+        view_url = (
+            str(
+                request.url_for(
+                    "view_recording",
+                    project_id=job.project_id,
+                    recording_id=job.recording_id,
+                )
+            )
+            if job.recording_id is not None
+            else str(request.url_for("dashboard", project_id=job.project_id))
+        )
+        payload.append(
+            {
+                "job_id": job.id,
+                "project_id": job.project_id,
+                "recording_id": job.recording_id,
+                "recording_name": (
+                    rec.name if rec is not None else f"Recording #{job.recording_id}"
+                ),
+                "job_type": job.job_type,
+                "status": job.status,
+                "progress": job.progress,
+                "message": job.message,
+                "view_url": view_url,
+            }
+        )
+    return {"jobs": payload}
+
+
+@ui_router.get("/projects/{project_id}/jobs/{job_id}", name="project_job_status")
+def project_job_status(
+    project_id: int,
+    job_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Return live progress and extracted passage chunks for a background job."""
+    job = db.get(ProcessingJobModel, job_id)
+    if job is None or job.project_id != project_id:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    chunks_payload: list[dict[str, Any]] = []
+    if job.recording_id is not None:
+        chunks = db.exec(
+            select(RecordingModel)
+            .where(RecordingModel.parent_recording_id == job.recording_id)
+            .order_by(RecordingModel.chunk_index)
+        ).all()
+        for chunk in chunks:
+            sample_count = len(
+                db.exec(
+                    select(SampleModel.id).where(SampleModel.recording_id == chunk.id)
+                ).all()
+            )
+            meta = chunk.meta_data
+            chunks_payload.append(
+                {
+                    "id": chunk.id,
+                    "chunk_index": chunk.chunk_index,
+                    "name": chunk.name,
+                    "source_start_time": chunk.source_start_time,
+                    "source_end_time": chunk.source_end_time,
+                    "duration": chunk.duration,
+                    "bpm": meta.get("detected_bpm"),
+                    "rms_db": meta.get("rms_db"),
+                    "sample_count": sample_count,
+                    "view_url": str(
+                        request.url_for(
+                            "view_recording",
+                            project_id=project_id,
+                            recording_id=chunk.id,
+                        )
+                    ),
+                    "process_url": str(
+                        request.url_for(
+                            "process_recording_ui",
+                            project_id=project_id,
+                            recording_id=chunk.id,
+                        )
+                    ),
+                    "audio_url": str(
+                        request.url_for(
+                            "recording_source_audio",
+                            project_id=project_id,
+                            recording_id=chunk.id,
+                        )
+                    ),
+                }
+            )
+
+    return {
+        "job_id": job.id,
+        "recording_id": job.recording_id,
+        "job_type": job.job_type,
+        "status": job.status,
+        "progress": job.progress,
+        "message": job.message,
+        "result": job.result,
+        "error_message": job.error_message,
+        "chunks": chunks_payload,
+    }
 
 
 @ui_router.get("/projects/{project_id}/loop_generation", response_class=HTMLResponse)
@@ -686,8 +957,24 @@ def _parse_param_overrides(form, workflow) -> dict[str, dict]:
     return overrides
 
 
+def _parse_bpm_override(form: Any) -> float | None:
+    """Parse optional guided BPM override, rejecting invalid or out-of-range values."""
+    raw = form.get("loop_bpm")
+    if raw is None or str(raw).strip() == "":
+        return None
+    try:
+        value = float(str(raw).strip())
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid BPM value")
+    if not math.isfinite(value) or not (20.0 <= value <= 300.0):
+        raise HTTPException(status_code=422, detail="BPM must be between 20 and 300")
+    return value
+
+
 def _guided_loop_params(form: Any, bpm: float) -> dict[str, Any]:
     """Translate musical intent into the existing planner's second-based settings."""
+    bpm_override = _parse_bpm_override(form)
+    effective_bpm = bpm_override if bpm_override is not None else bpm
     try:
         minimum = int(form.get("loop_min_bars", "1"))
         maximum = int(form.get("loop_max_bars", "4"))
@@ -702,11 +989,11 @@ def _guided_loop_params(form: Any, bpm: float) -> dict[str, Any]:
             raise ValueError
         if minimum > maximum or not 1 <= count <= 50:
             raise ValueError
-        if not math.isfinite(bpm) or bpm <= 0:
+        if not math.isfinite(effective_bpm) or effective_bpm <= 0:
             raise ValueError
     except (KeyError, TypeError, ValueError):
         raise HTTPException(status_code=422, detail="Invalid guided loop settings")
-    bar_seconds = 240.0 / bpm
+    bar_seconds = 240.0 / effective_bpm
     return {
         "one_shot_detection": {"enabled": False},
         "loop_detection": {
@@ -716,6 +1003,7 @@ def _guided_loop_params(form: Any, bpm: float) -> dict[str, Any]:
             "max_candidates": count,
             "min_score": score,
             "silence_top_db": silence,
+            "bpm_override": effective_bpm,
         },
     }
 
@@ -735,12 +1023,17 @@ def _source_overview(file_path: str) -> dict[str, Any]:
         rms = librosa.feature.rms(y=audio)[0]
         peak = float(np.max(np.abs(audio)))
         reference = float(np.max(rms))
-        bpm = float(LoopEvaluator._detect_bpm(audio, int(sr)))
+        bpm_info = LoopEvaluator._detect_bpm_info(audio, int(sr))
+        bpm = float(bpm_info["bpm"])
+        raw_bpm = float(bpm_info["raw_bpm"])
+        bpm_snapped = bool(bpm_info["snapped"])
         fallback = not math.isfinite(bpm) or bpm <= 0
         return {
             "duration": len(audio) / sr,
             "sample_rate": int(sr),
             "bpm": 120.0 if fallback else bpm,
+            "raw_bpm": 120.0 if fallback else raw_bpm,
+            "bpm_snapped": False if fallback else bpm_snapped,
             "tempo_fallback": fallback,
             "peak": peak,
             "rms_reference": reference,
@@ -924,8 +1217,10 @@ async def preview_recording_plan(
         workflow = workflow_cls(db)
         overrides = _parse_param_overrides(form, workflow)
         params = overrides.get("2", {})
+        effective_bpm = overview["bpm"]
     else:
         params = _guided_loop_params(form, overview["bpm"])
+        effective_bpm = params["loop_detection"]["bpm_override"]
     slices = (
         await asyncio.to_thread(_preview_loop_plan, recording.file_path, params)
         if not overview.get("silent")
@@ -959,7 +1254,7 @@ async def preview_recording_plan(
     return {
         "slices": response_slices,
         "plan_token": plan_token,
-        "bpm": overview["bpm"],
+        "bpm": effective_bpm,
         "silent": overview.get("silent", False),
     }
 
@@ -995,6 +1290,7 @@ async def preview_recording_fragments(
 
     guided = _guided_loop_params(form, overview["bpm"])
     loop_cfg = guided["loop_detection"]
+    effective_bpm = loop_cfg["bpm_override"]
     min_bars = int(form.get("loop_min_bars", "1"))
     max_bars = int(form.get("loop_max_bars", "4"))
     allow_stretch = form.get("allow_marginal_stretch") is not None
@@ -1014,7 +1310,7 @@ async def preview_recording_fragments(
     found, _ = await asyncio.to_thread(
         finder.evaluate_file,
         recording.file_path,
-        overview["bpm"],
+        effective_bpm,
         excluded_zones,
     )
 
@@ -1153,12 +1449,55 @@ def _audition_settings(form: Any, db: Session) -> dict[str, Any]:
     if form.get("processing_mode") == "advanced":
         workflow = WORKFLOW_REGISTRY["sample_pack_workflow"](db)
         return _parse_param_overrides(form, workflow).get("4", {})
-    treatments = {"natural": 0.0, "smooth": 10.0, "soft": 30.0}
+    presets: dict[str, dict[str, Any]] = {
+        "natural": {
+            "loop_crossfade_ms": 0.0,
+            "crossfade_curve": "smoothstep",
+            "crossfade_mode": "auto",
+            "seam_nudge_mode": "off",
+            "seam_search_ms": 0.0,
+        },
+        "smooth": {
+            "loop_crossfade_ms": 10.0,
+            "crossfade_curve": "smoothstep",
+            "crossfade_mode": "auto",
+            "seam_nudge_mode": "rigid",
+            "seam_search_ms": 10.0,
+        },
+        "soft": {
+            "loop_crossfade_ms": 30.0,
+            "crossfade_curve": "smoothstep",
+            "crossfade_mode": "auto",
+            "seam_nudge_mode": "rigid",
+            "seam_search_ms": 10.0,
+        },
+        "custom": {
+            "loop_crossfade_ms": 10.0,
+            "crossfade_curve": "smoothstep",
+            "crossfade_mode": "auto",
+            "seam_nudge_mode": "rigid",
+            "seam_search_ms": 10.0,
+        },
+    }
+    preset_name = str(form.get("loop_seam", "smooth"))
     try:
-        crossfade = treatments[form.get("loop_seam", "smooth")]
+        settings = dict(presets[preset_name])
     except KeyError:
         raise HTTPException(status_code=422, detail="Unknown seam treatment")
-    return {"loop_crossfade_ms": crossfade}
+    try:
+        if form.get("loop_crossfade_ms") not in (None, ""):
+            settings["loop_crossfade_ms"] = float(str(form.get("loop_crossfade_ms")))
+        if form.get("loop_seam_search_ms") not in (None, ""):
+            settings["seam_search_ms"] = float(str(form.get("loop_seam_search_ms")))
+    except ValueError:
+        raise HTTPException(status_code=422, detail="Invalid seam numeric setting")
+    if form.get("loop_crossfade_curve") not in (None, ""):
+        settings["crossfade_curve"] = str(form.get("loop_crossfade_curve"))
+    if form.get("loop_crossfade_mode") not in (None, ""):
+        settings["crossfade_mode"] = str(form.get("loop_crossfade_mode"))
+    if form.get("loop_seam_nudge_mode") not in (None, ""):
+        settings["seam_nudge_mode"] = str(form.get("loop_seam_nudge_mode"))
+    return settings
 
 
 @ui_router.post("/projects/{project_id}/recordings/{recording_id}/audition")
@@ -1222,6 +1561,32 @@ def recording_audition_audio(
     return FileResponse(str(path), media_type="audio/wav")
 
 
+@ui_router.get(
+    "/projects/{project_id}/recordings/{recording_id}/audition/{token}/seam-data"
+)
+async def recording_audition_seam_data(
+    project_id: int,
+    recording_id: int,
+    token: str,
+    half_ms: float = 25.0,
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Return raw vs rendered seam waveform data and diagnostics for one audition."""
+    from src.ui.loop_audition import seam_comparison_data
+
+    recording = _preview_recording(db, project_id, recording_id)
+    try:
+        return await asyncio.to_thread(seam_comparison_data, recording, token, half_ms)
+    except FileNotFoundError:
+        raise HTTPException(
+            status_code=404, detail="Audition unavailable; render it again"
+        )
+    except (OSError, ValueError) as exc:
+        if "Invalid audition id" in str(exc) or "Source changed" in str(exc):
+            raise HTTPException(status_code=404, detail=str(exc))
+        raise HTTPException(status_code=422, detail=str(exc))
+
+
 @ui_router.post("/projects/{project_id}/recordings/{recording_id}/accept-loops")
 def accept_recording_loops(
     project_id: int,
@@ -1266,6 +1631,24 @@ async def process_recording_ui(
     if not project or not recording or recording.project_id != project_id:
         raise HTTPException(status_code=404, detail="Recording not found")
 
+    parent_recording = None
+    prev_chunk = None
+    next_chunk = None
+    if recording.parent_recording_id is not None:
+        parent_recording = db.get(RecordingModel, recording.parent_recording_id)
+        siblings = db.exec(
+            select(RecordingModel)
+            .where(RecordingModel.parent_recording_id == recording.parent_recording_id)
+            .order_by(RecordingModel.chunk_index)
+        ).all()
+        for idx, sib in enumerate(siblings):
+            if sib.id == recording.id:
+                if idx > 0:
+                    prev_chunk = siblings[idx - 1]
+                if idx + 1 < len(siblings):
+                    next_chunk = siblings[idx + 1]
+                break
+
     workflows = {
         key: cls(db) if _takes_session(cls) else cls()
         for key, cls in WORKFLOW_REGISTRY.items()
@@ -1277,6 +1660,9 @@ async def process_recording_ui(
         context={
             "project": project,
             "recording": recording,
+            "parent_recording": parent_recording,
+            "prev_chunk": prev_chunk,
+            "next_chunk": next_chunk,
             "workflows": workflows,
             "workflow_configs": {
                 key: _workflow_config(w) for key, w in workflows.items()

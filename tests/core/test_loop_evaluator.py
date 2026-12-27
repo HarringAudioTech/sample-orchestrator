@@ -1305,3 +1305,27 @@ class TestRealFixtures:
                 rendered_samples = sf.info(out_path).frames
                 assert abs(rendered_samples - expected_samples) <= 1
                 assert meta["overlap_samples"] == 0
+
+
+class TestIntegerBpmSnappingAndOverride:
+    @pytest.mark.parametrize("sr", [22050, 44100])
+    @pytest.mark.parametrize("target_bpm", [120, 140])
+    def test_detect_bpm_snaps_exact_integer_tempo(self, sr, target_bpm):
+        y = _click_track(float(target_bpm), 12.0, sr=sr)
+        info = LoopEvaluator._detect_bpm_info(y, sr)
+        assert info["bpm"] == float(target_bpm)
+        assert LoopEvaluator._detect_bpm(y, sr) == float(target_bpm)
+
+    def test_detect_bpm_preserves_clearly_fractional_tempo(self):
+        y = _click_track(123.5, 24.0, sr=22050)
+        info = LoopEvaluator._detect_bpm_info(y, 22050)
+        assert info["bpm"] == pytest.approx(123.5, abs=0.25)
+
+    def test_evaluate_honors_bpm_override(self):
+        ev = LoopEvaluator()
+        y = _click_track(120.0, 8.0, sr=SR)
+        with patch.object(ev, "_detect_bpm") as mock_detect:
+            with patch("src.core.loop_evaluator.librosa.load", return_value=(y, SR)):
+                result = ev.evaluate("dummy.wav", bpm_override=128.0)
+        mock_detect.assert_not_called()
+        assert result.detected_bpm == 128.0

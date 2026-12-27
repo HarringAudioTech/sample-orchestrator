@@ -441,3 +441,120 @@ def test_plan_fragments_excludes_pass1_and_exports_tiled_audio(
     sample = session.get(SampleModel, accepted.json()["sample_ids"][0])
     assert Path(sample.file_path).read_bytes() == wav_bytes
     assert sample.duration == pytest.approx(2.0, abs=1 / 44100)
+
+
+def test_granular_seam_audition_parity_and_seam_data_endpoint(
+    client: TestClient,
+    session: Session,
+    loop_recording: RecordingModel,
+    tmp_path: Path,
+) -> None:
+    """Granular seam controls match SlicingStage byte-for-byte and expose seam-data."""
+    recording = loop_recording
+    form = {
+        "processing_mode": "guided",
+        "start": "0.25",
+        "end": "1.25",
+        "loop_seam": "custom",
+        "loop_crossfade_ms": "15",
+        "loop_crossfade_curve": "equal_power",
+        "loop_crossfade_mode": "centered",
+        "loop_seam_nudge_mode": "off",
+        "loop_seam_search_ms": "0",
+    }
+    resp = client.post(f"{_base(recording)}/audition", data=form)
+    assert resp.status_code == 200, resp.text
+    result = resp.json()
+    audio_bytes = client.get(result["audio_url"]).content
+    diag = result["metadata"]["seam_diagnostics"]
+    assert diag["crossfade_mode_used"] == "centered"
+    assert diag["nudge_delta_start_ms"] == 0.0
+    assert diag["nudge_delta_end_ms"] == 0.0
+    assert diag["pre_overlap_samples"] > 0
+    assert diag["post_overlap_samples"] > 0
+
+    pipeline = SlicingStage().process(
+        [{"start_time": 0.25, "end_time": 1.25, "type": "loop"}],
+        {
+            "loop_crossfade_ms": 15.0,
+            "crossfade_curve": "equal_power",
+            "crossfade_mode": "centered",
+            "seam_nudge_mode": "off",
+            "seam_search_ms": 0.0,
+        },
+        {
+            "db_session": session,
+            "recording_id": recording.id,
+            "project_id": recording.project_id,
+            "output_sample_dir": str(tmp_path / "pipeline_granular"),
+            "file_path": recording.file_path,
+        },
+    )
+    assert Path(pipeline[0]["file_path"]).read_bytes() == audio_bytes
+
+    # Sample-accurate mode at ±5 ms (220 samples) and ±25 ms (1102 samples <= 1200).
+    small = client.get(f"{result['audio_url']}/seam-data?half_ms=5")
+    assert small.status_code == 200, small.text
+    small_data = small.json()
+    assert small_data["rendered_tail"]["mode"] == "samples"
+    assert small_data["raw_head"]["mode"] == "samples"
+    assert small_data["half_samples"] == len(small_data["rendered_tail"]["values"])
+
+    default_zoom = client.get(f"{result['audio_url']}/seam-data?half_ms=25")
+    assert default_zoom.status_code == 200, default_zoom.text
+    assert default_zoom.json()["rendered_tail"]["mode"] == "samples"
+
+    # Envelope mode at ±100 ms (4410 samples > 1200).
+    large = client.get(f"{result['audio_url']}/seam-data?half_ms=100")
+    assert large.status_code == 200, large.text
+    large_data = large.json()
+    assert large_data["rendered_tail"]["mode"] == "envelope"
+    assert len(large_data["rendered_tail"]["bins"]) == 1200
+
+    # Validation & ownership.
+    assert client.get(f"{result['audio_url']}/seam-data?half_ms=999").status_code == 422
+    other = RecordingModel(
+        project_id=recording.project_id, name="Other", file_path=recording.file_path
+    )
+    session.add(other)
+    session.commit()
+    assert (
+        client.get(
+            f"{_base(other)}/audition/{result['token']}/seam-data?half_ms=5"
+        ).status_code
+        == 404
+    )
+    Path(recording.file_path).touch()
+    assert client.get(f"{result['audio_url']}/seam-data?half_ms=5").status_code == 404
+
+
+def test_overview_bpm_snap_and_plan_bpm_override(
+    client: TestClient,
+    loop_recording: RecordingModel,
+    monkeypatch: Any,
+) -> None:
+    """Overview reports raw/snapped BPM and /plan forwards loop_bpm override."""
+    from src.ui import routes
+
+    overview = _source_overview(loop_recording.file_path)
+    assert "raw_bpm" in overview
+    assert "bpm_snapped" in overview
+
+    captured: dict[str, Any] = {}
+
+    def fake_preview(file_path, params):
+        captured["bpm_override"] = params["loop_detection"]["bpm_override"]
+        return []
+
+    monkeypatch.setattr(routes, "_source_overview", lambda path: {"bpm": 120.0})
+    monkeypatch.setattr(routes, "_preview_loop_plan", fake_preview)
+    resp = client.post(
+        f"{_base(loop_recording)}/plan",
+        data={"loop_bpm": "140", "loop_min_bars": "1", "loop_max_bars": "4"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["bpm"] == 140.0
+    assert captured["bpm_override"] == 140.0
+
+    bad = client.post(f"{_base(loop_recording)}/plan", data={"loop_bpm": "5"})
+    assert bad.status_code == 422

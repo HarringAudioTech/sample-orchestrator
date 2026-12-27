@@ -7,9 +7,16 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
+import numpy as np
+import soundfile as sf
 from sqlmodel import Session, select
 
-from src.core.stages.slicing_stage import SlicingStage
+from src.core.stages.slicing_stage import (
+    VALID_CROSSFADE_CURVES,
+    VALID_CROSSFADE_MODES,
+    VALID_SEAM_NUDGE_MODES,
+    SlicingStage,
+)
 from src.database.models import RecordingModel, SampleModel, SampleStatus
 
 AUDITION_ROOT = Path("data/loop_auditions")
@@ -122,6 +129,24 @@ def render_audition(
         raise ValueError("Processed loop audition and creation use WAV output")
     if settings.get("bit_depth", 24) not in (16, 24, 32):
         raise ValueError("Choose 16, 24 or 32 bit WAV audio")
+    if "crossfade_curve" in settings and settings["crossfade_curve"] not in (
+        VALID_CROSSFADE_CURVES
+    ):
+        raise ValueError(
+            f"crossfade_curve must be one of {', '.join(VALID_CROSSFADE_CURVES)}"
+        )
+    if "crossfade_mode" in settings and settings["crossfade_mode"] not in (
+        VALID_CROSSFADE_MODES
+    ):
+        raise ValueError(
+            f"crossfade_mode must be one of {', '.join(VALID_CROSSFADE_MODES)}"
+        )
+    if "seam_nudge_mode" in settings and settings["seam_nudge_mode"] not in (
+        VALID_SEAM_NUDGE_MODES
+    ):
+        raise ValueError(
+            f"seam_nudge_mode must be one of {', '.join(VALID_SEAM_NUDGE_MODES)}"
+        )
     provenance = _candidate_metadata(
         file_path, project_id, recording_id, plan_token, candidate_index, start, end
     )
@@ -183,6 +208,89 @@ def audition_asset(
     if not path.is_file():
         raise FileNotFoundError("Audition audio is missing; render it again")
     return path, manifest
+
+
+def _pack_seam_segment(seg: np.ndarray, max_bins: int) -> dict[str, Any]:
+    """Return exact samples when short enough, or min/max envelope bins otherwise."""
+    if len(seg) <= max_bins:
+        return {"mode": "samples", "values": [float(v) for v in seg]}
+    return {
+        "mode": "envelope",
+        "bins": [
+            [float(np.min(chunk)), float(np.max(chunk))]
+            for chunk in np.array_split(seg, max_bins)
+        ],
+    }
+
+
+def seam_comparison_data(
+    recording: RecordingModel,
+    token: str,
+    half_ms: float = 25.0,
+    max_bins: int = 1200,
+) -> dict[str, Any]:
+    """Compare rendered seam audio against un-crossfaded, un-nudged raw source."""
+    if not math.isfinite(half_ms) or not (1.0 <= half_ms <= 500.0):
+        raise ValueError("half_ms must be between 1 and 500")
+    path, manifest = audition_asset(recording, token)
+    rendered, sr = sf.read(str(path), dtype="float32")
+    if rendered.ndim > 1:
+        rendered = rendered.mean(axis=1)
+    sr = int(sr)
+    stage = SlicingStage()
+    y, _ = stage._load_audio_file(recording.file_path, target_sr=sr)
+    req_start = max(round(float(manifest["requested_start"]) * sr), 0)
+    req_end = min(
+        req_start
+        + round(
+            (float(manifest["requested_end"]) - float(manifest["requested_start"])) * sr
+        ),
+        len(y),
+    )
+    render_settings = manifest["metadata"].get("render_settings") or {}
+    target_duration = render_settings.get("target_duration")
+    if (
+        isinstance(target_duration, (int, float))
+        and math.isfinite(target_duration)
+        and target_duration > 0
+    ):
+        raw_params = {
+            **render_settings,
+            "apply_fades": False,
+            "seam_nudge_mode": "off",
+            "seam_search_ms": 0.0,
+        }
+        raw_slice, _, _, _, _ = stage.render_tiled_loop_audio(
+            y,
+            sr,
+            req_start,
+            req_end,
+            max(2, round(float(target_duration) * sr)),
+            raw_params,
+        )
+    else:
+        raw_slice = y[req_start:req_end].copy()
+    if render_settings.get("normalize", True) and len(raw_slice) > 0:
+        peak = float(np.max(np.abs(raw_slice)))
+        if peak > 1e-12:
+            raw_slice = raw_slice * (0.98 / peak)
+    half_samples = min(
+        max(int(round(half_ms * sr / 1000.0)), 4),
+        len(rendered) // 2,
+        len(raw_slice) // 2,
+    )
+    if half_samples < 2:
+        raise ValueError("Rendered loop is too short for seam comparison")
+    return {
+        "sample_rate": sr,
+        "half_ms": half_samples / sr * 1000.0,
+        "half_samples": half_samples,
+        "rendered_tail": _pack_seam_segment(rendered[-half_samples:], max_bins),
+        "rendered_head": _pack_seam_segment(rendered[:half_samples], max_bins),
+        "raw_tail": _pack_seam_segment(raw_slice[-half_samples:], max_bins),
+        "raw_head": _pack_seam_segment(raw_slice[:half_samples], max_bins),
+        "seam_diagnostics": manifest["metadata"].get("seam_diagnostics") or {},
+    }
 
 
 def accept_auditions(

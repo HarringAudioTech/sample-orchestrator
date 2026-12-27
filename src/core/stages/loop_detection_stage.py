@@ -57,6 +57,7 @@ class LoopDetectionStage(AudioProcessingStage):
             "recurrence_similarity": 0.97,
             "silence_top_db": 40.0,
             "clamp_to_bars": True,
+            "bpm_override": None,
         }
 
     def process(
@@ -102,6 +103,7 @@ class LoopDetectionStage(AudioProcessingStage):
             n=merged["max_candidates"],
             min_score=merged["min_score"],
             overlap_threshold=merged["overlap_threshold"],
+            bpm_override=merged.get("bpm_override"),
         )
 
         # Stash the full result in context for downstream consumers

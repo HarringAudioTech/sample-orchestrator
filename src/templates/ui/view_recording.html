@@ -10,6 +10,32 @@
         <div><p class="eyebrow">Recording</p><h1>{{ title }}</h1><p class="page-description">Review recording details and the samples generated from it.</p></div>
         <a href="{{ url_for('process_recording_ui', project_id=recording.project_id, recording_id=recording.id) }}" class="btn btn-primary">Process recording</a>
     </div>
+    {% if parent_recording %}
+    <div class="alert border border-base-300 bg-base-200/50">
+        <div class="flex flex-wrap items-center justify-between gap-3 w-full">
+            <div class="text-sm space-y-0.5">
+                <p>
+                    <strong>Passage #{{ recording.chunk_index }}</strong> of
+                    <a href="{{ url_for('view_recording', project_id=recording.project_id, recording_id=parent_recording.id) }}" class="link link-primary font-medium">{{ parent_recording.name }}</a>
+                </p>
+                <p class="font-mono text-xs text-base-content/80">
+                    Source {{ '%.2f'|format(recording.source_start_time or 0) }} s–{{ '%.2f'|format(recording.source_end_time or 0) }} s
+                    {% if recording.meta_data.get('detected_bpm') %} · Est. {{ '%.0f'|format(recording.meta_data.get('detected_bpm')) }} BPM{% endif %}
+                    {% if recording.meta_data.get('rms_db') is not none %} · {{ '%.1f'|format(recording.meta_data.get('rms_db')) }} dBFS RMS{% endif %}
+                </p>
+            </div>
+            <div class="flex flex-wrap gap-2">
+                {% if prev_chunk %}
+                <a href="{{ url_for('view_recording', project_id=recording.project_id, recording_id=prev_chunk.id) }}" class="btn btn-xs btn-outline">← Prev Chunk</a>
+                {% endif %}
+                {% if next_chunk %}
+                <a href="{{ url_for('view_recording', project_id=recording.project_id, recording_id=next_chunk.id) }}" class="btn btn-xs btn-outline">Next Chunk →</a>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+    {% endif %}
+
     <section class="card">
         <div class="panel-heading"><h2 class="text-lg">Recording Details</h2></div>
         <div class="card-body">
@@ -22,6 +48,148 @@
             </dl>
         </div>
     </section>
+
+    {% if not recording.is_passage_chunk %}
+    <section id="passage-chunking-section" class="card"
+        {% if latest_chunk_job and latest_chunk_job.status in ('queued', 'running') %}
+        data-active-job-url="{{ url_for('project_job_status', project_id=recording.project_id, job_id=latest_chunk_job.id) }}"
+        {% endif %}>
+        <div class="panel-heading">
+            <h2 class="text-lg">Passage Chunks (Silence Splitting)</h2>
+            <span id="passage-count-badge" class="badge badge-ghost">{{ child_chunks|length }} passages</span>
+        </div>
+        <div class="card-body space-y-4">
+            <form id="chunk-form" method="post" action="{{ url_for('chunk_recording_submit', project_id=recording.project_id, recording_id=recording.id) }}" class="space-y-3">
+                <div class="grid gap-3 sm:grid-cols-4">
+                    <div class="field">
+                        <label for="chunk_min_silence">Min silence (s)</label>
+                        <input id="chunk_min_silence" name="min_silence_seconds" type="number" min="0.2" max="60" step="0.1" value="{{ chunk_form_defaults.min_silence_seconds }}">
+                    </div>
+                    <div class="field">
+                        <label for="chunk_min_duration">Min passage (s)</label>
+                        <input id="chunk_min_duration" name="min_chunk_seconds" type="number" min="0.2" max="60" step="0.1" value="{{ chunk_form_defaults.min_chunk_seconds }}">
+                    </div>
+                    <div class="field">
+                        <label for="chunk_pad_seconds">Edge pad (s)</label>
+                        <input id="chunk_pad_seconds" name="pad_seconds" type="number" min="0" max="5" step="0.05" value="{{ chunk_form_defaults.pad_seconds }}">
+                    </div>
+                    <div class="field">
+                        <label for="chunk_threshold_db">Threshold dBFS (opt.)</label>
+                        <input id="chunk_threshold_db" name="fixed_threshold_db" type="number" min="-100" max="-1" step="1" placeholder="Auto noise floor" value="{{ chunk_form_defaults.fixed_threshold_db }}">
+                    </div>
+                </div>
+                <div class="flex flex-wrap items-center gap-3">
+                    <button type="submit" id="chunk-submit-btn" class="btn btn-sm btn-secondary" {% if latest_chunk_job and latest_chunk_job.status in ('queued', 'running') %}disabled{% endif %}>
+                        {% if child_chunks %}Re-split passages{% else %}Split into passages by silence{% endif %}
+                    </button>
+                    <span class="text-xs text-base-content/70">1 bar @ 120 BPM = 2.0 s · @ 140 BPM = 1.7 s. Passages with saved samples are kept on re-split.</span>
+                </div>
+            </form>
+
+            <div id="chunk-job-panel" {% if not latest_chunk_job %}hidden{% endif %}>
+                <div class="border border-base-300 rounded-box p-3 space-y-2 bg-base-200/40">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <span id="chunk-job-message" class="text-sm" role="status" aria-live="polite">{{ latest_chunk_job.message if latest_chunk_job else '' }}</span>
+                        <span id="chunk-job-status-badge" class="badge badge-sm {% if latest_chunk_job and latest_chunk_job.status == 'completed' %}badge-success{% elif latest_chunk_job and latest_chunk_job.status == 'failed' %}badge-error{% else %}badge-primary{% endif %}">
+                            {{ (latest_chunk_job.status|title) if latest_chunk_job else '' }}
+                        </span>
+                    </div>
+                    <progress id="chunk-job-progress" class="progress progress-primary w-full" max="100" value="{{ ((latest_chunk_job.progress or 0) * 100)|round|int if latest_chunk_job else 0 }}" aria-label="Passage chunking progress"></progress>
+                    <p id="chunk-job-summary" class="text-xs text-base-content/70">
+                        {% if latest_chunk_job and latest_chunk_job.status == 'completed' and latest_chunk_job.result %}
+                            {% if latest_chunk_job.result.get('noise_floor_db') is not none %}Noise floor {{ '%.1f'|format(latest_chunk_job.result.get('noise_floor_db')) }} dBFS{% endif %}
+                            {% if latest_chunk_job.result.get('threshold_enter_db') is not none %} · Hysteresis {{ '%.1f'|format(latest_chunk_job.result.get('threshold_enter_db')) }} / {{ '%.1f'|format(latest_chunk_job.result.get('threshold_exit_db')) }} dBFS{% endif %}
+                            {% if latest_chunk_job.result.get('silence_removed_seconds') is not none %} · {{ '%.1f'|format(latest_chunk_job.result.get('silence_removed_seconds')) }} s silence removed{% endif %}
+                        {% endif %}
+                    </p>
+                    <p id="chunk-delta-note" class="text-xs text-base-content/80">
+                        {% if previous_chunk_job and latest_chunk_job and latest_chunk_job.status == 'completed' and previous_chunk_job.result and latest_chunk_job.result %}
+                            {% set prev_c = previous_chunk_job.result.get('chunk_count', 0) %}
+                            {% set new_c = latest_chunk_job.result.get('chunk_count', 0) %}
+                            {% set dc = new_c - prev_c %}
+                            {% set prev_s = previous_chunk_job.result.get('silence_removed_seconds', 0) or 0 %}
+                            {% set new_s = latest_chunk_job.result.get('silence_removed_seconds', 0) or 0 %}
+                            {% set ds = new_s - prev_s %}
+                            Change from previous split: {{ prev_c }} → {{ new_c }} passages ({{ '%+d'|format(dc) }}) · {{ '%.1f'|format(prev_s) }} s → {{ '%.1f'|format(new_s) }} s silence removed ({{ '%+.1f'|format(ds) }} s)
+                        {% endif %}
+                    </p>
+                </div>
+            </div>
+
+            <div id="chunk-timeline-panel" {% if not timeline_svg_inner %}hidden{% endif %}>
+                <div class="border border-base-300 rounded-box p-3 space-y-2 bg-base-100">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div class="flex flex-wrap items-center gap-2 text-xs">
+                            <span class="font-semibold uppercase tracking-wide text-base-content/70">Source Passage Map</span>
+                            <span class="badge badge-xs badge-success">Kept passage</span>
+                            <span class="badge badge-xs badge-warning">Extracting…</span>
+                            <span class="badge badge-xs badge-error">Discarded silence</span>
+                        </div>
+                        <span id="chunk-timeline-stats" class="text-xs font-mono text-base-content/70">
+                            {% if latest_chunk_job and latest_chunk_job.result and latest_chunk_job.result.get('planned_passages') %}
+                                Kept {{ child_chunks|length }}/{{ latest_chunk_job.result.get('planned_passages')|length }} passages ({{ '%.1f'|format(latest_chunk_job.result.get('total_active_seconds', 0) or 0) }} s) · Discarded {{ '%.1f'|format(latest_chunk_job.result.get('silence_removed_seconds', 0) or 0) }} s silence
+                            {% endif %}
+                        </span>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-2" aria-label="Passage map zoom and pan">
+                        <button type="button" id="tl-zoom-in" class="btn btn-xs btn-outline">Zoom in</button>
+                        <button type="button" id="tl-zoom-out" class="btn btn-xs btn-outline">Zoom out</button>
+                        <button type="button" id="tl-zoom-all" class="btn btn-xs btn-outline">Whole recording</button>
+                        <button type="button" id="tl-pan-left" class="btn btn-xs btn-outline">Earlier</button>
+                        <button type="button" id="tl-pan-right" class="btn btn-xs btn-outline">Later</button>
+                        <span id="tl-window-label" class="text-xs font-mono text-base-content/70"></span>
+                    </div>
+                    <svg id="chunk-timeline-svg" viewBox="0 0 1200 160" class="w-full border border-base-300 rounded-box bg-base-100" role="img" aria-label="Full recording timeline showing kept passages and discarded silence">{{ timeline_svg_inner | safe }}</svg>
+                    <svg id="chunk-level-svg" viewBox="0 0 1200 90" class="w-full border border-base-300 rounded-box bg-base-100" role="img" aria-label="Recording loudness profile with noise floor and hysteresis thresholds">{{ level_svg_inner | safe }}</svg>
+                </div>
+            </div>
+            {% if latest_chunk_job and latest_chunk_job.result and latest_chunk_job.result.get('timeline_peaks') %}
+            <script id="initial-chunk-timeline-data" type="application/json">{{ latest_chunk_job.result | tojson }}</script>
+            {% endif %}
+
+            <div id="passage-chunks-wrap" {% if not child_chunks %}hidden{% endif %}>
+                <div class="table-region" role="region" aria-label="Passage chunks" tabindex="0">
+                    <table id="passage-chunks-table" class="table table-sm">
+                        <thead>
+                            <tr>
+                                <th scope="col">#</th>
+                                <th scope="col">Name</th>
+                                <th scope="col">Source Range</th>
+                                <th scope="col">Duration</th>
+                                <th scope="col">BPM</th>
+                                <th scope="col">Level</th>
+                                <th scope="col">Samples</th>
+                                <th scope="col">Preview</th>
+                                <th scope="col">Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody id="passage-chunks-body">
+                            {% for chunk in child_chunks %}
+                            {% set cmeta = chunk.meta_data %}
+                            <tr data-chunk-row="{{ chunk.chunk_index }}">
+                                <td class="font-mono text-xs">#{{ chunk.chunk_index }}</td>
+                                <td><a href="{{ url_for('view_recording', project_id=recording.project_id, recording_id=chunk.id) }}" class="font-medium text-primary underline">{{ chunk.name }}</a></td>
+                                <td class="font-mono text-xs whitespace-nowrap">
+                                    {% set s0 = chunk.source_start_time or 0 %}
+                                    {% set s1 = chunk.source_end_time or 0 %}
+                                    {{ '%d:%04.1f'|format((s0 // 60)|int, s0 % 60) }}–{{ '%d:%04.1f'|format((s1 // 60)|int, s1 % 60) }}
+                                </td>
+                                <td class="font-mono text-xs whitespace-nowrap">{{ '%.1f'|format(chunk.duration or 0) }} s</td>
+                                <td class="font-mono text-xs whitespace-nowrap">{% if cmeta.get('detected_bpm') %}{{ '%.0f'|format(cmeta.get('detected_bpm')) }}{% else %}—{% endif %}</td>
+                                <td class="font-mono text-xs whitespace-nowrap">{% if cmeta.get('rms_db') is not none %}{{ '%.1f'|format(cmeta.get('rms_db')) }} dB{% else %}—{% endif %}</td>
+                                <td class="font-mono text-xs">{{ chunk_sample_counts.get(chunk.id, 0) }}</td>
+                                <td><audio controls preload="none" class="h-8 max-w-[180px]" src="{{ url_for('recording_source_audio', project_id=recording.project_id, recording_id=chunk.id) }}"></audio></td>
+                                <td><div class="flex flex-wrap gap-1"><button type="button" class="btn btn-xs btn-ghost whitespace-nowrap" data-locate-chunk="{{ chunk.chunk_index }}">Locate</button><a href="{{ url_for('process_recording_ui', project_id=recording.project_id, recording_id=chunk.id) }}" class="btn btn-xs btn-primary whitespace-nowrap">Find Loops</a></div></td>
+                            </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+            <p id="passage-chunks-empty" class="text-sm text-base-content/70" {% if child_chunks %}hidden{% endif %}>No passages extracted yet. Click “Split into passages by silence” to chunk this recording asynchronously.</p>
+        </div>
+    </section>
+    {% endif %}
 
     {% if loop_analysis %}
     <section class="card">
@@ -129,4 +297,9 @@
     {% endif %}
     <a href="{{ url_for('dashboard', project_id=recording.project_id) }}" class="btn btn-ghost">Back to Dashboard</a>
 </div>
+{% endblock %}
+
+{% block scripts %}
+{{ super() }}
+<script src="{{ url_for('static', path='chunking-monitor.js') }}?v={{ asset_v('chunking-monitor.js') }}"></script>
 {% endblock %}
