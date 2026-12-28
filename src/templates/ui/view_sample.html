@@ -14,7 +14,8 @@
         <div class="panel-heading"><h2 class="text-lg">Sample Details</h2></div>
         <div class="card-body">
             {% if audio_available %}
-            <audio controls preload="none" class="w-full mb-4"
+            <div id="sample-waveform" class="w-full max-w-full overflow-hidden border border-base-300 rounded-box bg-base-100 p-2 mb-3" role="region" aria-label="Sample waveform"></div>
+            <audio id="sample-audio" controls preload="metadata" class="w-full mb-4"
                    src="{{ url_for('sample_audio', project_id=request.path_params.project_id, sample_id=sample.id) }}">
             </audio>
             {% endif %}
@@ -155,4 +156,22 @@
 
     <a href="{{ url_for('view_recording', project_id=request.path_params.project_id, recording_id=sample.recording_id) }}" class="btn btn-ghost">Back to Recording</a>
 </div>
+{% endblock %}
+
+{% block scripts %}
+{{ super() }}
+{% if audio_available %}
+<script src="{{ url_for('static', path='vendor/wavesurfer/wavesurfer.min.js') }}{% if asset_v is defined %}?v={{ asset_v('vendor/wavesurfer/wavesurfer.min.js') }}{% endif %}"></script>
+<script src="{{ url_for('static', path='vendor/wavesurfer/timeline.min.js') }}{% if asset_v is defined %}?v={{ asset_v('vendor/wavesurfer/timeline.min.js') }}{% endif %}"></script>
+<script src="{{ url_for('static', path='wavesurfer-helpers.js') }}{% if asset_v is defined %}?v={{ asset_v('wavesurfer-helpers.js') }}{% endif %}"></script>
+<script>
+    document.addEventListener('DOMContentLoaded', () => {
+        const container = document.getElementById('sample-waveform');
+        const media = document.getElementById('sample-audio');
+        if (!container || !media || !window.SampleWaveSurfer?.createAudioPlayer) return;
+        const player = window.SampleWaveSurfer.createAudioPlayer({ container, media, height: 72 });
+        window.addEventListener('pagehide', () => player.destroy());
+    });
+</script>
+{% endif %}
 {% endblock %}

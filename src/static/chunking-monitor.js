@@ -12,7 +12,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const jobSummary = document.getElementById('chunk-job-summary');
     const deltaNote = document.getElementById('chunk-delta-note');
     const timelinePanel = document.getElementById('chunk-timeline-panel');
-    const timelineSvg = document.getElementById('chunk-timeline-svg');
+    const timelineWaveform = document.getElementById('chunk-timeline-waveform');
     const levelSvg = document.getElementById('chunk-level-svg');
     const timelineStats = document.getElementById('chunk-timeline-stats');
     const windowLabel = document.getElementById('tl-window-label');
@@ -20,6 +20,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const tableBody = document.getElementById('passage-chunks-body');
     const emptyState = document.getElementById('passage-chunks-empty');
     const svgNS = 'http://www.w3.org/2000/svg';
+    const WS = window.SampleWaveSurfer;
 
     let pollTimer = null;
     let lastChunks = [];
@@ -27,6 +28,8 @@ document.addEventListener('DOMContentLoaded', () => {
     let tlDuration = 0;
     let tlViewStart = 0;
     let tlViewEnd = 0;
+    let tlWaveSurfer = null;
+    let tlPeaksSignature = '';
     let prevCompletedSnapshot = null;
 
     const formatClock = sec => {
@@ -45,134 +48,12 @@ document.addEventListener('DOMContentLoaded', () => {
         return node;
     };
 
-    function drawTimelineWindow() {
-        if (!timelinePanel || !timelineSvg || !levelSvg || !tlResult) return;
-        if (!tlResult.timeline_peaks?.length || tlDuration <= 0) return;
-
-        timelinePanel.hidden = false;
+    function drawLevelWindow() {
+        if (!levelSvg || !tlResult || tlDuration <= 0) return;
         const span = Math.max(0.5, tlViewEnd - tlViewStart);
-        const peaks = tlResult.timeline_peaks;
         const levels = tlResult.timeline_rms_db || [];
-        const readyByIndex = new Set((lastChunks || []).map(c => Number(c.chunk_index)));
-
         const x = t => ((t - tlViewStart) / span) * 1200;
 
-        // 1) Main waveform + high-contrast top ribbon + kept/pending/silence bands
-        timelineSvg.replaceChildren();
-        (tlResult.silence_gaps || []).forEach(([s, e]) => {
-            if (e <= tlViewStart || s >= tlViewEnd) return;
-            const cs = Math.max(tlViewStart, s);
-            const ce = Math.min(tlViewEnd, e);
-            const x0 = x(cs);
-            const w = Math.max(1, x(ce) - x0);
-            el('rect', {
-                x: x0.toFixed(1),
-                y: 2,
-                width: w.toFixed(1),
-                height: 6,
-                fill: '#e11d48',
-            }, timelineSvg);
-            const rect = el('rect', {
-                x: x0.toFixed(1),
-                y: 10,
-                width: w.toFixed(1),
-                height: 122,
-                fill: '#64748b',
-                'fill-opacity': 0.24,
-                'data-silence-gap': 'true',
-            }, timelineSvg);
-            const title = document.createElementNS(svgNS, 'title');
-            title.textContent = `Discarded silence: ${formatRange(s, e)} (${(e - s).toFixed(1)} s)`;
-            rect.append(title);
-        });
-
-        const planned = tlResult.planned_passages || [];
-        planned.forEach(p => {
-            if (p.active_end <= tlViewStart || p.active_start >= tlViewEnd) return;
-            const isReady = readyByIndex.has(Number(p.index));
-            const cs = Math.max(tlViewStart, p.active_start);
-            const ce = Math.min(tlViewEnd, p.active_end);
-            const x0 = x(cs);
-            const w = Math.max(2, x(ce) - x0);
-            el('rect', {
-                x: x0.toFixed(1),
-                y: 2,
-                width: w.toFixed(1),
-                height: 6,
-                fill: isReady ? '#059669' : '#d97706',
-            }, timelineSvg);
-            const rect = el('rect', {
-                x: x0.toFixed(1),
-                y: 10,
-                width: w.toFixed(1),
-                height: 122,
-                fill: isReady ? '#047857' : '#d97706',
-                'fill-opacity': isReady ? 0.18 : 0.16,
-                stroke: isReady ? '#047857' : '#d97706',
-                'stroke-width': 1.5,
-                'stroke-dasharray': isReady ? 'none' : '4 2',
-                'data-passage-status': isReady ? 'ready' : 'pending',
-                'data-passage-index': String(p.index),
-                style: isReady ? 'cursor: pointer' : 'cursor: default',
-            }, timelineSvg);
-            const title = document.createElementNS(svgNS, 'title');
-            title.textContent = `Passage #${p.index} (${isReady ? 'ready' : 'extracting'}): ${formatRange(p.active_start, p.active_end)} (${(p.active_end - p.active_start).toFixed(1)} s, ${Number(p.rms_db ?? 0).toFixed(1)} dBFS)`;
-            rect.append(title);
-            if (isReady) {
-                rect.addEventListener('click', () => {
-                    const row = tableBody?.querySelector(`[data-chunk-row="${p.index}"]`);
-                    if (row) {
-                        row.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                        row.classList.add('bg-primary/15');
-                        setTimeout(() => row.classList.remove('bg-primary/15'), 2000);
-                    }
-                });
-            }
-            if (w >= 26) {
-                const lbl = el('text', {
-                    x: (x0 + 4).toFixed(1),
-                    y: 24,
-                    fill: isReady ? '#065f46' : '#92400e',
-                    'font-size': 11,
-                    'font-weight': 600,
-                    'pointer-events': 'none',
-                }, timelineSvg);
-                lbl.textContent = `#${p.index}`;
-            }
-        });
-
-        let maxPeak = 0;
-        peaks.forEach(v => { if (v > maxPeak) maxPeak = v; });
-        const scale = Math.max(maxPeak, 1e-4);
-        const midY = 72;
-        const amp = 52;
-        const pathParts = [];
-        for (let i = 0; i < peaks.length; i++) {
-            const t = ((i + 0.5) / peaks.length) * tlDuration;
-            if (t < tlViewStart || t > tlViewEnd) continue;
-            const px = x(t);
-            const dy = (peaks[i] / scale) * amp;
-            pathParts.push(`M${px.toFixed(1)},${(midY - dy).toFixed(1)}V${(midY + dy).toFixed(1)}`);
-        }
-        el('line', { x1: 0, x2: 1200, y1: midY, y2: midY, stroke: '#cbd5e1', 'stroke-width': 1, 'pointer-events': 'none' }, timelineSvg);
-        el('path', { d: pathParts.join(' '), stroke: '#0369a1', 'stroke-width': 1.0, fill: 'none', 'pointer-events': 'none' }, timelineSvg);
-
-        for (let i = 0; i <= 4; i++) {
-            const t = tlViewStart + (span * i) / 4;
-            const tx = i === 4 ? 1192 : Math.max(6, (i * 1200) / 4);
-            const txt = el('text', {
-                x: tx,
-                y: 152,
-                'text-anchor': i === 4 ? 'end' : i === 0 ? 'start' : 'middle',
-                fill: 'currentColor',
-                opacity: 0.75,
-                'font-size': 12,
-                'pointer-events': 'none',
-            }, timelineSvg);
-            txt.textContent = formatClock(t);
-        }
-
-        // 2) Loudness profile (dBFS) with noise floor & hysteresis lines
         levelSvg.replaceChildren();
         const dbToY = db => {
             const clamped = Math.max(-96, Math.min(0, Number(db)));
@@ -219,6 +100,8 @@ document.addEventListener('DOMContentLoaded', () => {
         drawThreshold(tlResult.threshold_enter_db, '#d97706', `Enter ${Number(tlResult.threshold_enter_db).toFixed(1)} dB`, 'data-enter-db', -3);
         drawThreshold(tlResult.threshold_exit_db, '#047857', `Exit ${Number(tlResult.threshold_exit_db).toFixed(1)} dB`, 'data-exit-db', -3);
 
+        const readyByIndex = new Set((lastChunks || []).map(c => Number(c.chunk_index)));
+        const planned = tlResult.planned_passages || [];
         if (timelineStats) {
             const active = Number(tlResult.total_active_seconds || 0).toFixed(1);
             const removed = Number(tlResult.silence_removed_seconds || 0).toFixed(1);
@@ -232,6 +115,8 @@ document.addEventListener('DOMContentLoaded', () => {
     function setTimelineResult(result, extractedChunks) {
         if (!result || !result.timeline_peaks?.length || !result.duration) return;
         const newDur = Number(result.duration);
+        const peaks = result.timeline_peaks;
+        const sig = `${newDur}:${peaks.length}:${peaks[0]}:${peaks[peaks.length - 1]}`;
         if (!tlResult || Math.abs(newDur - tlDuration) > 0.01) {
             tlViewStart = 0;
             tlViewEnd = newDur;
@@ -239,7 +124,47 @@ document.addEventListener('DOMContentLoaded', () => {
         tlDuration = newDur;
         tlResult = result;
         if (extractedChunks) lastChunks = extractedChunks;
-        drawTimelineWindow();
+        if (timelinePanel) timelinePanel.hidden = false;
+
+        const readyByIndex = new Set((lastChunks || []).map(c => Number(c.chunk_index)));
+        if (timelineWaveform && WS?.createPassageTimeline) {
+            if (!tlWaveSurfer || sig !== tlPeaksSignature) {
+                if (tlWaveSurfer) {
+                    tlWaveSurfer.destroy();
+                    tlWaveSurfer = null;
+                }
+                timelineWaveform.replaceChildren();
+                tlPeaksSignature = sig;
+                tlWaveSurfer = WS.createPassageTimeline({
+                    container: timelineWaveform,
+                    peaks,
+                    duration: tlDuration,
+                    silenceGaps: tlResult.silence_gaps || [],
+                    plannedPassages: tlResult.planned_passages || [],
+                    readyIndices: readyByIndex,
+                    onPassageClick: idx => {
+                        const row = tableBody?.querySelector(`[data-chunk-row="${idx}"]`);
+                        if (row) {
+                            row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                            row.classList.add('bg-primary/15');
+                            setTimeout(() => row.classList.remove('bg-primary/15'), 2000);
+                        }
+                    },
+                    onWindowChange: (start, end) => {
+                        tlViewStart = start;
+                        tlViewEnd = end;
+                        drawLevelWindow();
+                    },
+                });
+            } else {
+                tlWaveSurfer.updateRegions(
+                    tlResult.silence_gaps || [],
+                    tlResult.planned_passages || [],
+                    readyByIndex
+                );
+            }
+        }
+        drawLevelWindow();
     }
 
     function setTlWindow(start, end) {
@@ -247,7 +172,10 @@ document.addEventListener('DOMContentLoaded', () => {
         const span = Math.min(tlDuration, Math.max(2.0, end - start));
         tlViewStart = Math.max(0, Math.min(start, tlDuration - span));
         tlViewEnd = tlViewStart + span;
-        drawTimelineWindow();
+        if (tlWaveSurfer) {
+            tlWaveSurfer.fitRange(tlViewStart, tlViewEnd);
+        }
+        drawLevelWindow();
     }
 
     function locateChunk(chunkIndex) {
@@ -276,14 +204,29 @@ document.addEventListener('DOMContentLoaded', () => {
         const half = tlViewEnd - tlViewStart;
         setTlWindow(center - half, center + half);
     });
-    document.getElementById('tl-zoom-all')?.addEventListener('click', () => setTlWindow(0, tlDuration));
+    document.getElementById('tl-zoom-all')?.addEventListener('click', () => {
+        if (!tlDuration) return;
+        tlViewStart = 0;
+        tlViewEnd = tlDuration;
+        if (tlWaveSurfer) tlWaveSurfer.zoomAll();
+        drawLevelWindow();
+    });
     document.getElementById('tl-pan-left')?.addEventListener('click', () => {
         const shift = (tlViewEnd - tlViewStart) * 0.4;
-        setTlWindow(tlViewStart - shift, tlViewEnd - shift);
+        if (tlWaveSurfer) tlWaveSurfer.panBy(-shift);
+        else setTlWindow(tlViewStart - shift, tlViewEnd - shift);
     });
     document.getElementById('tl-pan-right')?.addEventListener('click', () => {
         const shift = (tlViewEnd - tlViewStart) * 0.4;
-        setTlWindow(tlViewStart + shift, tlViewEnd + shift);
+        if (tlWaveSurfer) tlWaveSurfer.panBy(shift);
+        else setTlWindow(tlViewStart + shift, tlViewEnd + shift);
+    });
+
+    window.addEventListener('pagehide', () => {
+        if (tlWaveSurfer) {
+            tlWaveSurfer.destroy();
+            tlWaveSurfer = null;
+        }
     });
 
     function renderChunks(chunks) {

@@ -64,7 +64,7 @@
                     <div id="guided-loop-controls"><div class="grid gap-4 sm:grid-cols-2">
                         <div class="field"><label for="loop_min_bars">Shortest loop</label><select id="loop_min_bars" name="loop_min_bars"><option value="1">1 bar</option><option value="2">2 bars</option><option value="4">4 bars</option><option value="8">8 bars</option></select></div>
                         <div class="field"><label for="loop_max_bars">Longest loop</label><select id="loop_max_bars" name="loop_max_bars"><option value="1">1 bar</option><option value="2">2 bars</option><option value="4" selected>4 bars</option><option value="8">8 bars</option></select></div>
-                        <div class="field"><label for="loop_selectivity">Candidate selectivity</label><select id="loop_selectivity" name="loop_selectivity"><option value="explore">Explore — more alternatives, including rough seams</option><option value="balanced" selected>Balanced — useful starting point</option><option value="strict">Selective — fewer, cleaner candidates</option></select></div>
+                        <div class="field"><label for="loop_selectivity">Candidate selectivity</label><select id="loop_selectivity" name="loop_selectivity"><option value="explore">Explore — broader search, includes borderline seams</option><option value="balanced" selected>Balanced — clean loops grouped by family</option><option value="strict">Selective — fewer, highest-confidence clean loops</option></select></div>
                         <div class="field">
                             <label for="loop_bpm">Tempo (BPM)</label>
                             <div class="flex flex-wrap items-center gap-2">
@@ -74,6 +74,7 @@
                                 <button type="button" id="bpm-reset" class="btn btn-xs btn-ghost">Reset</button>
                             </div>
                             <span id="bpm-snap-note" class="text-xs text-base-content/70"></span>
+                            <div id="bpm-candidates" class="flex flex-wrap items-center gap-1 pt-1" aria-label="Detected tempo candidates"></div>
                         </div>
                         <label class="label cursor-pointer justify-start gap-3 sm:col-span-2" for="allow_marginal_stretch"><input id="allow_marginal_stretch" name="allow_marginal_stretch" type="checkbox" class="checkbox checkbox-sm" checked><span class="text-sm">Allow marginal time-stretch (±5%) for fractional-repeat seams</span></label>
                     </div></div>
@@ -205,6 +206,10 @@
                             <div id="score-breakdown-body" class="space-y-2 pt-3 text-sm"></div>
                         </details>
                         <p class="text-xs text-base-content/60">Shortcuts (outside inputs): Space play/stop · S pre-roll seam · L loop seam · C flip A/B</p>
+                    </div></div>
+                    <div id="plan-cluster-controls" hidden><div class="flex flex-wrap items-center justify-between gap-2 text-sm">
+                        <span id="plan-cluster-summary" class="text-base-content/80"></span>
+                        <button type="button" id="toggle-cluster-view" class="btn btn-xs btn-outline">Show all takes flat</button>
                     </div></div>
                     <div id="planned-slices" class="grid gap-3 sm:grid-cols-2" aria-label="Proposed loops"></div>
                     <p class="text-sm">Audition repeats the rendered WAV with production seam alignment, crossfade and normalization. Creating selected loops copies those same files into your samples—no new search or second render. Editing a boundary invalidates its old score.</p>

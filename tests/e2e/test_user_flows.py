@@ -434,13 +434,14 @@ class TestProcessingFlow:
         )
         expect(page.locator("#passage-chunks-body tr")).to_have_count(2, timeout=30000)
         expect(page.locator("#passage-count-badge")).to_have_text("2 passages")
-        # Visual timeline shows discarded silence gaps, ready passages, and loudness thresholds.
+        # Visual WaveSurfer timeline shows discarded silence gaps, ready passages, and loudness thresholds.
         expect(page.locator("#chunk-timeline-panel")).to_be_visible()
+        expect(page.locator("#chunk-timeline-waveform canvas").first).to_be_visible()
         expect(
-            page.locator('#chunk-timeline-svg [data-silence-gap="true"]')
+            page.locator('#chunk-timeline-waveform [data-silence-gap="true"]')
         ).to_have_count(3)
         expect(
-            page.locator('#chunk-timeline-svg [data-passage-status="ready"]')
+            page.locator('#chunk-timeline-waveform [data-passage-status="ready"]')
         ).to_have_count(2)
         expect(page.locator("#chunk-level-svg [data-floor-db]")).to_have_count(1)
         expect(page.locator("#chunk-level-svg [data-enter-db]")).to_have_count(1)
@@ -707,3 +708,89 @@ def test_virtual_instrument_mobile_layers(page: Page, live_server: str) -> None:
     expect(page.get_by_label("Name:", exact=True)).to_have_value("Soft")
     expect(page.get_by_label("Base Note:", exact=True)).to_have_value("0")
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+
+
+def test_grouped_loop_cards_and_flat_toggle(
+    page: Page, live_server, created_project, uploaded_recording
+) -> None:
+    """Guided plan renders Lead cards with collapsible Variants drawer and flat view toggle."""
+    base = f"{live_server}/projects/{created_project}/recordings/{uploaded_recording}"
+    page.route(
+        "**/plan",
+        lambda route: route.fulfill(
+            json={
+                "plan_token": "a" * 32,
+                "bpm": 120.0,
+                "silent": False,
+                "cluster_count": 1,
+                "slices": [
+                    {
+                        "start_time": 0.0,
+                        "end_time": 1.0,
+                        "type": "loop",
+                        "metadata": {
+                            "confidence": 0.9,
+                            "source": "loop_detection",
+                            "rank": 1,
+                            "bpm": 120.0,
+                            "duration_bars": 0.5,
+                            "cluster_id": "cluster-1",
+                            "cluster_role": "lead",
+                            "cluster_size": 2,
+                            "lead_index": 0,
+                            "relation_summary": "Lead",
+                            "default_seam_settings": {
+                                "seam_strategy_used": "natural_zero_crossing",
+                                "loop_crossfade_ms": 0.0,
+                            },
+                        },
+                    },
+                    {
+                        "start_time": 0.25,
+                        "end_time": 1.25,
+                        "type": "loop",
+                        "metadata": {
+                            "confidence": 0.78,
+                            "source": "loop_detection",
+                            "rank": 2,
+                            "bpm": 120.0,
+                            "duration_bars": 0.5,
+                            "cluster_id": "cluster-1",
+                            "cluster_role": "variant",
+                            "cluster_size": 2,
+                            "lead_index": 0,
+                            "relation_type": "beat_rotation",
+                            "relation_summary": "Rotated +1 beat(s)",
+                            "default_seam_settings": {
+                                "seam_strategy_used": "auto_crossfade_5ms",
+                                "loop_crossfade_ms": 5.0,
+                                "crossfade_mode": "pre",
+                            },
+                        },
+                    },
+                ],
+            }
+        ),
+    )
+    page.goto(f"{base}/process")
+    expect(page.locator("#preview-plan")).to_be_enabled(timeout=60000)
+    page.click("#preview-plan")
+
+    expect(page.locator("#plan-cluster-controls")).to_be_visible()
+    expect(page.locator("#plan-cluster-summary")).to_contain_text(
+        "1 distinct loop family · 2 total takes"
+    )
+    # Grouped mode shows 1 top-level card with 1 collapsed variant row inside
+    expect(page.locator("#planned-slices > div")).to_have_count(1)
+    expect(page.locator('[data-seam-badge="0"]')).to_contain_text("Natural 0ms")
+    page.locator('[data-variant-drawer="0"] summary').click()
+    expect(page.locator('[data-variant-row="1"]')).to_be_visible()
+    expect(page.locator('[data-variant-row="1"]')).to_contain_text("Rotated +1 beat(s)")
+    expect(page.locator('[data-seam-badge="1"]')).to_contain_text("5ms pre")
+
+    # Toggle to flat view -> 2 top-level cards; toggle back -> 1 card
+    page.click("#toggle-cluster-view")
+    expect(page.locator("#planned-slices > div")).to_have_count(2)
+    expect(page.locator("#toggle-cluster-view")).to_have_text("Group by family")
+    page.click("#toggle-cluster-view")
+    expect(page.locator("#planned-slices > div")).to_have_count(1)

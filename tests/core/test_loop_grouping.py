@@ -444,3 +444,51 @@ def test_group_upload_candidates_pure_db_and_cross_passage(session: Session) -> 
         ).all()
         == []
     )
+
+
+def test_group_extracted_candidates_clusters_repeats_and_collapses_drones() -> None:
+    """In-memory grouping orders Lead before Variants and collapses drones per bar length."""
+    from dataclasses import dataclass
+
+    from src.core.loop_grouping import group_extracted_candidates
+
+    @dataclass
+    class FakeCand:
+        extraction_pass: int
+        start_time: float
+        end_time: float
+        duration_bars: float
+        overall_score: float
+        is_static_drone: bool
+        fingerprint: dict
+
+    base_fp = _synthetic_fp(mel_seed=10, bars=1.0)
+    rot_fp = _synthetic_fp(mel_seed=10, bars=1.0, beat_shift=2)
+    drone_fp_1 = _synthetic_fp(mel_seed=50, bars=1.0)
+    drone_fp_2 = _synthetic_fp(mel_seed=51, bars=2.0)
+
+    cands = [
+        FakeCand(1, 0.0, 2.0, 1.0, 0.72, False, rot_fp),
+        FakeCand(1, 2.0, 4.0, 1.0, 0.90, False, base_fp),
+        FakeCand(1, 4.0, 6.0, 1.0, 0.25, True, drone_fp_1),
+        FakeCand(1, 6.0, 8.0, 1.0, 0.30, True, drone_fp_1),
+        FakeCand(1, 8.0, 12.0, 2.0, 0.20, True, drone_fp_2),
+    ]
+    ordered, meta = group_extracted_candidates(cands)
+    assert len(ordered) == 5
+    assert len(meta) == 5
+    # Musical lead comes first (index 1, score 0.90), followed by its rotated variant
+    assert ordered[0] == 1
+    assert meta[0]["cluster_role"] == "lead"
+    assert meta[0]["cluster_size"] == 2
+    assert ordered[1] == 0
+    assert meta[1]["cluster_role"] == "variant"
+    assert meta[1]["lead_index"] == 0
+    assert "Rotated" in meta[1]["relation_summary"]
+    # Static drones collapse to one family per bar length (1-bar drone pair + 2-bar drone)
+    drone_leads = [m for m in meta[2:] if m["cluster_role"] == "lead"]
+    assert len(drone_leads) == 2
+    drone_variants = [m for m in meta[2:] if m["cluster_role"] == "variant"]
+    assert len(drone_variants) == 1
+    assert drone_variants[0]["relation_type"] == "static_drone"
+    assert drone_variants[0]["relation_summary"] == "Static drone"

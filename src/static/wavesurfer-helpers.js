@@ -619,11 +619,260 @@
         };
     }
 
+    function unsignedPeaksToSigned(peaks) {
+        if (!peaks || !peaks.length) {
+            return new Float32Array([0, 0]);
+        }
+        let maxPeak = 0;
+        for (let i = 0; i < peaks.length; i++) {
+            const v = Math.abs(Number(peaks[i]) || 0);
+            if (v > maxPeak) maxPeak = v;
+        }
+        const scale = Math.max(maxPeak, 1e-4);
+        const out = new Float32Array(peaks.length * 2);
+        for (let i = 0; i < peaks.length; i++) {
+            const amp = Math.min(1, Math.abs(Number(peaks[i]) || 0) / scale);
+            out[i * 2] = -amp;
+            out[i * 2 + 1] = amp;
+        }
+        return out;
+    }
+
+    function formatClock(sec) {
+        if (sec == null || !Number.isFinite(sec)) return '0:00.0';
+        const m = Math.floor(sec / 60);
+        const s = (sec % 60).toFixed(1).padStart(4, '0');
+        return `${m}:${s}`;
+    }
+
+    function createPassageTimeline({
+        container,
+        peaks,
+        duration,
+        silenceGaps = [],
+        plannedPassages = [],
+        readyIndices = new Set(),
+        onPassageClick,
+        onWindowChange,
+    }) {
+        const WS = getWS();
+        const safeDur = Math.max(Number(duration) || 0, 0.01);
+        const signedPeaks = unsignedPeaksToSigned(peaks);
+        const regions = WS.Regions.create();
+        const timeline = WS.Timeline.create({
+            height: 22,
+            style: { fontSize: '11px', color: '#475569' },
+            formatTimeCallback: formatClock,
+        });
+        const zoom = WS.Zoom.create({
+            exponentialZooming: true,
+            scale: 0.5,
+            maxZoom: 400,
+        });
+
+        const metaById = new Map();
+        const ws = WS.create({
+            container,
+            height: 132,
+            waveColor: '#0369a1',
+            progressColor: '#0369a1',
+            cursorWidth: 0,
+            interact: false,
+            normalize: true,
+            fillParent: true,
+            peaks: [signedPeaks],
+            duration: safeDur,
+            plugins: [regions, timeline, zoom],
+        });
+
+        regions.on('region-created', region => {
+            if (!region.element) return;
+            const info = metaById.get(region.id);
+            if (region.id.startsWith('silence-')) {
+                region.element.dataset.silenceGap = 'true';
+                region.element.style.borderTop = '4px solid #e11d48';
+                region.element.style.pointerEvents = 'none';
+                if (info?.title) region.element.title = info.title;
+            } else if (region.id.startsWith('passage-')) {
+                const isReady = Boolean(info?.isReady);
+                region.element.dataset.passageStatus = isReady ? 'ready' : 'pending';
+                region.element.dataset.passageIndex = String(info?.index ?? '');
+                region.element.style.borderTop = `4px solid ${isReady ? '#059669' : '#d97706'}`;
+                region.element.style.borderLeft = `1.5px ${isReady ? 'solid' : 'dashed'} ${isReady ? '#047857' : '#d97706'}`;
+                region.element.style.borderRight = `1.5px ${isReady ? 'solid' : 'dashed'} ${isReady ? '#047857' : '#d97706'}`;
+                region.element.style.cursor = isReady ? 'pointer' : 'default';
+                if (info?.title) region.element.title = info.title;
+            }
+        });
+
+        if (onPassageClick) {
+            regions.on('region-clicked', (region, e) => {
+                if (!region.id.startsWith('passage-')) return;
+                const info = metaById.get(region.id);
+                if (!info?.isReady) return;
+                e.stopPropagation();
+                onPassageClick(info.index);
+            });
+        }
+
+        function getVisibleWindow() {
+            const dur = ws.getDuration() || safeDur;
+            if (dur <= 0) return { start: 0, end: 0 };
+            const wrapper = ws.getWrapper();
+            const totalW = wrapper ? wrapper.scrollWidth : 0;
+            const viewW = ws.getWidth() || 0;
+            const scrollPx = ws.getScroll() || 0;
+            if (totalW <= 0 || viewW <= 0 || totalW <= viewW + 1) {
+                return { start: 0, end: dur };
+            }
+            const start = Math.max(0, Math.min(dur, (scrollPx / totalW) * dur));
+            const end = Math.max(start, Math.min(dur, ((scrollPx + viewW) / totalW) * dur));
+            return { start, end };
+        }
+
+        function emitWindow() {
+            if (!onWindowChange) return;
+            const win = getVisibleWindow();
+            onWindowChange(win.start, win.end);
+        }
+
+        function applyRegions(nextSilence, nextPassages, nextReady) {
+            const readySet = nextReady instanceof Set
+                ? nextReady
+                : new Set((nextReady || []).map(Number));
+            regions.clearRegions();
+            metaById.clear();
+
+            (nextSilence || []).forEach((gap, i) => {
+                if (!gap || gap.length !== 2) return;
+                const s = Math.max(0, Math.min(safeDur, Number(gap[0])));
+                const e = Math.max(s, Math.min(safeDur, Number(gap[1])));
+                if (e <= s) return;
+                const id = `silence-${i}`;
+                metaById.set(id, {
+                    title: `Discarded silence: ${formatClock(s)}–${formatClock(e)} (${(e - s).toFixed(1)} s)`,
+                });
+                regions.addRegion({
+                    id,
+                    start: s,
+                    end: e,
+                    color: 'rgba(100, 116, 139, 0.24)',
+                    drag: false,
+                    resize: false,
+                });
+            });
+
+            (nextPassages || []).forEach(p => {
+                const idx = Number(p.index || 0);
+                const s = Math.max(0, Math.min(safeDur, Number(p.active_start || 0)));
+                const e = Math.max(s, Math.min(safeDur, Number(p.active_end || 0)));
+                if (e <= s) return;
+                const isReady = readySet.has(idx);
+                const id = `passage-${idx}`;
+                metaById.set(id, {
+                    index: idx,
+                    isReady,
+                    title: `Passage #${idx} (${isReady ? 'ready' : 'extracting'}): ${formatClock(s)}–${formatClock(e)} (${(e - s).toFixed(1)} s, ${Number(p.rms_db ?? 0).toFixed(1)} dBFS)`,
+                });
+                regions.addRegion({
+                    id,
+                    start: s,
+                    end: e,
+                    color: isReady ? 'rgba(4, 120, 87, 0.18)' : 'rgba(217, 119, 6, 0.16)',
+                    content: makeMarkerLabel(`#${idx}`, isReady ? '#065f46' : '#92400e'),
+                    drag: false,
+                    resize: false,
+                });
+            });
+        }
+
+        function fitRange(startSec, endSec) {
+            const viewW = ws.getWidth() || 600;
+            const span = Math.max(0.5, Math.min(safeDur, endSec - startSec));
+            if (span >= safeDur - 1e-4) {
+                ws.zoom(0);
+                ws.setScroll(0);
+            } else {
+                const pxPerSec = viewW / span;
+                ws.zoom(Math.min(400, Math.max(viewW / safeDur, pxPerSec)));
+                ws.setScrollTime(Math.max(0, Math.min(safeDur - span, startSec)));
+            }
+            emitWindow();
+        }
+
+        function zoomAll() {
+            ws.zoom(0);
+            ws.setScroll(0);
+            emitWindow();
+        }
+
+        function panBy(deltaSec) {
+            const win = getVisibleWindow();
+            const span = win.end - win.start;
+            const nextStart = Math.max(0, Math.min(Math.max(0, safeDur - span), win.start + deltaSec));
+            ws.setScrollTime(nextStart);
+            emitWindow();
+        }
+
+        let initialReadyApplied = false;
+        ws.on('ready', () => {
+            if (!initialReadyApplied) {
+                initialReadyApplied = true;
+                applyRegions(silenceGaps, plannedPassages, readyIndices);
+            }
+            emitWindow();
+        });
+        ws.on('zoom', emitWindow);
+        ws.on('scroll', emitWindow);
+
+        return {
+            ws,
+            regions,
+            getVisibleWindow,
+            fitRange,
+            zoomAll,
+            panBy,
+            updateRegions: applyRegions,
+            destroy() {
+                safeDestroy(ws);
+            },
+        };
+    }
+
+    function createAudioPlayer({ container, media, height = 72 }) {
+        const WS = getWS();
+        const timeline = WS.Timeline.create({
+            height: 18,
+            style: { fontSize: '10px', color: '#64748b' },
+        });
+        const ws = WS.create({
+            container,
+            media,
+            height,
+            waveColor: '#0369a1',
+            progressColor: '#0f766e',
+            cursorColor: '#dc2626',
+            cursorWidth: 2,
+            normalize: true,
+            dragToSeek: true,
+            fillParent: true,
+            plugins: [timeline],
+        });
+        return {
+            ws,
+            destroy() {
+                safeDestroy(ws);
+            },
+        };
+    }
+
     global.SampleWaveSurfer = {
         createSourceTimeline,
         createLoopWaveform,
         createCardPreview,
         createSeamMagnifier,
+        createPassageTimeline,
+        createAudioPlayer,
         safeDestroy,
     };
 })(window);

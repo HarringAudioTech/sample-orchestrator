@@ -294,9 +294,11 @@ def execute_chunking_job(job_id: int, bind: Any) -> None:
                     "duration": p.duration,
                     "rms_db": p.rms_db,
                     "peak_db": p.peak_db,
+                    "split_reason": p.split_reason,
                 }
                 for p in detection.passages
             ],
+            "tempo_splits_count": detection.tempo_splits_count,
             "chunk_ids": [],
             "chunk_count": 0,
             "preserved_count": preserved_count,
@@ -365,10 +367,8 @@ def execute_chunking_job(job_id: int, bind: Any) -> None:
                 dest_path = chunk_dir / f"chunk_{passage.index:03d}.wav"
                 info = write_passage_wav(parent_path, passage, dest_path)
                 child_file_path = str(dest_path)
-                bpm_val = float(info["detected_bpm"])
-                snapped_val = bool(info["bpm_snapped"])
-                bpm_confidence = 0.85 if (snapped_val and bpm_val > 0) else 0.25
-                needs_bpm_review = not (snapped_val and bpm_val > 0)
+                bpm_confidence = float(info["bpm_confidence"])
+                needs_bpm_review = bool(info["needs_bpm_review"])
             else:
                 info = analyze_passage_span(parent_path, passage)
                 child_file_path = ""
@@ -385,12 +385,17 @@ def execute_chunking_job(job_id: int, bind: Any) -> None:
                     "padded_end": passage.padded_end,
                     "pad_pre_seconds": passage.active_start - passage.padded_start,
                     "pad_post_seconds": passage.padded_end - passage.active_end,
+                    "split_reason": passage.split_reason,
                 },
                 "detected_bpm": info["detected_bpm"],
                 "raw_bpm": info["raw_bpm"],
                 "bpm_snapped": info["bpm_snapped"],
                 "bpm_confidence": bpm_confidence,
                 "needs_bpm_review": needs_bpm_review,
+                "tempo_candidates": list(info.get("tempo_candidates") or []),
+                "bpm_grid_lock": float(info.get("bpm_grid_lock", 0.0)),
+                "bpm_grid_error_ms": info.get("bpm_grid_error_ms"),
+                "bpm_grid_drift_ms": info.get("bpm_grid_drift_ms"),
                 "rms_db": passage.rms_db,
                 "peak_db": passage.peak_db,
             }
@@ -446,9 +451,15 @@ def execute_chunking_job(job_id: int, bind: Any) -> None:
                     if preserved_count
                     else ""
                 )
+                tempo_note = (
+                    f", {detection.tempo_splits_count} tempo-change split"
+                    f"{'s' if detection.tempo_splits_count != 1 else ''}"
+                    if detection.tempo_splits_count
+                    else ""
+                )
                 job.message = (
                     f"Split into {len(chunk_ids)} passages "
-                    f"({detection.silence_removed_seconds:.1f}s of silence removed)."
+                    f"({detection.silence_removed_seconds:.1f}s of silence removed{tempo_note})."
                     f"{preserved_note}"
                 )
                 base_result["chunk_ids"] = chunk_ids

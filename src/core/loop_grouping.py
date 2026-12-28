@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+from collections.abc import Sequence
 from typing import Any, Protocol
 
 import numpy as np
@@ -631,63 +632,15 @@ def _format_relation_summary(edge: DetectedRelation | None, is_lead: bool) -> st
     return edge.relation_type.replace("_", " ").title()
 
 
-def group_upload_candidates(
-    db: Session,
-    upload_id: int,
+def cluster_candidate_nodes(
+    nodes: list[CandidateNode],
     config: GroupingConfig | None = None,
     detector_names: list[str] | tuple[str, ...] | None = None,
+    pinned_leads: set[int] | None = None,
 ) -> dict[str, Any]:
-    """Group all persisted candidates of an upload purely from SQLite fingerprints."""
+    """Run detectors, direct score-ordered anchor clustering, and edge sparsification."""
     cfg = config or GroupingConfig()
-    rows = list(
-        db.exec(
-            select(LoopCandidateModel)
-            .where(LoopCandidateModel.upload_recording_id == upload_id)
-            .order_by(LoopCandidateModel.id)
-        ).all()
-    )
-    if not rows:
-        return {"cluster_count": 0, "edge_count": 0, "cross_passage_clusters": 0}
-
-    # Preserve any previously user-pinned cluster lead across re-clustering
-    pinned_leads = {
-        c.representative_candidate_id
-        for c in db.exec(
-            select(LoopClusterModel).where(
-                LoopClusterModel.upload_recording_id == upload_id,
-                LoopClusterModel.representative_pinned == True,  # noqa: E712
-            )
-        ).all()
-        if c.representative_candidate_id is not None
-    }
-
-    # Atomically clear old edges/members/clusters for this upload
-    old_clusters = list(
-        db.exec(
-            select(LoopClusterModel).where(
-                LoopClusterModel.upload_recording_id == upload_id
-            )
-        ).all()
-    )
-    old_cluster_ids = [c.id for c in old_clusters if c.id is not None]
-    if old_cluster_ids:
-        for member in db.exec(
-            select(LoopClusterMemberModel).where(
-                LoopClusterMemberModel.cluster_id.in_(old_cluster_ids)
-            )
-        ).all():
-            db.delete(member)
-    for edge in db.exec(
-        select(LoopRelationEdgeModel).where(
-            LoopRelationEdgeModel.upload_recording_id == upload_id
-        )
-    ).all():
-        db.delete(edge)
-    for cluster in old_clusters:
-        db.delete(cluster)
-    db.flush()
-
-    nodes = [CandidateNode.from_model(r) for r in rows]
+    pinned = pinned_leads or set()
     active_nodes = [n for n in nodes if not n.is_static_drone]
     drone_nodes = [n for n in nodes if n.is_static_drone]
 
@@ -698,13 +651,13 @@ def group_upload_candidates(
         all_edges.extend(detector.detect(active_nodes, cfg))
 
     def _lead_sort_key(node: CandidateNode) -> tuple[int, int, float, int]:
-        pinned = 1 if node.id in pinned_leads else 0
+        is_pinned = 1 if node.id in pinned else 0
         curated = (
             2
             if node.triage_status == "starred"
             else (1 if node.triage_status == "kept" else 0)
         )
-        return (pinned, curated, node.overall_score, -node.id)
+        return (is_pinned, curated, node.overall_score, -node.id)
 
     relation_priority = {
         "rotated_octave": 5,
@@ -714,7 +667,6 @@ def group_upload_candidates(
         "exact_repeat": 1,
     }
     merge_edge_by_pair: dict[tuple[int, int], DetectedRelation] = {}
-    project_id = rows[0].project_id
 
     for edge in all_edges:
         pair_key = (
@@ -798,6 +750,190 @@ def group_upload_candidates(
             for edge in node_edges[:extra_cap]:
                 _keep_edge(edge)
 
+    all_groups: list[list[CandidateNode]] = [clusters_by_anchor[a.id] for a in anchors]
+    for drone in drone_nodes:
+        all_groups.append([drone])
+
+    return {
+        "groups": all_groups,
+        "merge_edge_by_pair": merge_edge_by_pair,
+        "persisted_edges": persisted_edges,
+    }
+
+
+def group_extracted_candidates(
+    candidates: Sequence[Any],
+    config: GroupingConfig | None = None,
+) -> tuple[list[int], list[dict[str, Any]]]:
+    """Cluster in-memory extracted candidates for guided preview UI without DB writes."""
+    if not candidates:
+        return [], []
+    nodes: list[CandidateNode] = []
+    id_to_orig_idx: dict[int, int] = {}
+    for idx, cand in enumerate(candidates):
+        node_id = idx + 1
+        id_to_orig_idx[node_id] = idx
+        fp = getattr(cand, "fingerprint", None) or {}
+        duration_bars = float(getattr(cand, "duration_bars", 1.0))
+        nodes.append(
+            CandidateNode(
+                id=node_id,
+                passage_recording_id=None,
+                extraction_pass=int(getattr(cand, "extraction_pass", 1)),
+                source_start_time=float(getattr(cand, "start_time", 0.0)),
+                source_end_time=float(getattr(cand, "end_time", 0.0)),
+                duration_bars=duration_bars,
+                overall_score=float(getattr(cand, "overall_score", 0.0)),
+                triage_status="unreviewed",
+                is_static_drone=bool(getattr(cand, "is_static_drone", False)),
+                mel_16=np.asarray(
+                    fp.get("mel_16") or np.zeros((16, 16)), dtype=np.float32
+                ),
+                chroma_16=np.asarray(
+                    fp.get("chroma_16") or np.zeros((12, 16)), dtype=np.float32
+                ),
+                cqt_60=np.asarray(fp.get("cqt_60") or np.zeros(60), dtype=np.float32),
+                cqt_60_4=np.asarray(
+                    fp.get("cqt_60_4") or np.zeros((60, 4)), dtype=np.float32
+                ),
+                onset_16=np.asarray(
+                    fp.get("onset_16") or np.zeros(16), dtype=np.float32
+                ),
+                n_beats=int(fp.get("n_beats") or max(1, round(duration_bars * 4.0))),
+            )
+        )
+
+    clustered = cluster_candidate_nodes(nodes, config=config)
+    raw_groups: list[list[CandidateNode]] = clustered["groups"]
+    merge_edge_by_pair: dict[tuple[int, int], DetectedRelation] = clustered[
+        "merge_edge_by_pair"
+    ]
+
+    # Collapse singleton static drones sharing the same bar length into one
+    # family per bar count so Explore never floods dozens of drone cards.
+    all_groups: list[list[CandidateNode]] = []
+    drones_by_bars: dict[float, list[CandidateNode]] = {}
+    for members in raw_groups:
+        if len(members) == 1 and members[0].is_static_drone:
+            bar_key = round(members[0].duration_bars, 1)
+            drones_by_bars.setdefault(bar_key, []).append(members[0])
+        else:
+            all_groups.append(members)
+    for drone_members in drones_by_bars.values():
+        drone_members.sort(key=lambda m: (m.overall_score, -m.id), reverse=True)
+        all_groups.append(drone_members)
+
+    all_groups.sort(
+        key=lambda members: (
+            not members[0].is_static_drone,
+            members[0].overall_score,
+        ),
+        reverse=True,
+    )
+
+    ordered_indices: list[int] = []
+    grouping_meta: list[dict[str, Any]] = []
+    for cluster_num, members in enumerate(all_groups, start=1):
+        lead = members[0]
+        variants = sorted(members[1:], key=lambda m: m.overall_score, reverse=True)
+        ordered_members = [lead, *variants]
+        lead_pos = len(ordered_indices)
+        cluster_id = f"cluster-{cluster_num}"
+        cluster_size = len(ordered_members)
+        for member in ordered_members:
+            is_lead = member.id == lead.id
+            pair_key = (min(lead.id, member.id), max(lead.id, member.id))
+            rel = merge_edge_by_pair.get(pair_key) if not is_lead else None
+            if not is_lead and member.is_static_drone and rel is None:
+                rel_type: str | None = "static_drone"
+                rel_summary = "Static drone"
+            else:
+                rel_type = rel.relation_type if rel is not None else None
+                rel_summary = _format_relation_summary(rel, is_lead)
+            ordered_indices.append(id_to_orig_idx[member.id])
+            grouping_meta.append(
+                {
+                    "cluster_id": cluster_id,
+                    "cluster_role": "lead" if is_lead else "variant",
+                    "cluster_size": cluster_size,
+                    "lead_index": lead_pos,
+                    "relation_type": rel_type,
+                    "relation_summary": rel_summary,
+                }
+            )
+    return ordered_indices, grouping_meta
+
+
+def group_upload_candidates(
+    db: Session,
+    upload_id: int,
+    config: GroupingConfig | None = None,
+    detector_names: list[str] | tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    """Group all persisted candidates of an upload purely from SQLite fingerprints."""
+    cfg = config or GroupingConfig()
+    rows = list(
+        db.exec(
+            select(LoopCandidateModel)
+            .where(LoopCandidateModel.upload_recording_id == upload_id)
+            .order_by(LoopCandidateModel.id)
+        ).all()
+    )
+    if not rows:
+        return {"cluster_count": 0, "edge_count": 0, "cross_passage_clusters": 0}
+
+    # Preserve any previously user-pinned cluster lead across re-clustering
+    pinned_leads = {
+        c.representative_candidate_id
+        for c in db.exec(
+            select(LoopClusterModel).where(
+                LoopClusterModel.upload_recording_id == upload_id,
+                LoopClusterModel.representative_pinned == True,  # noqa: E712
+            )
+        ).all()
+        if c.representative_candidate_id is not None
+    }
+
+    # Atomically clear old edges/members/clusters for this upload
+    old_clusters = list(
+        db.exec(
+            select(LoopClusterModel).where(
+                LoopClusterModel.upload_recording_id == upload_id
+            )
+        ).all()
+    )
+    old_cluster_ids = [c.id for c in old_clusters if c.id is not None]
+    if old_cluster_ids:
+        for member in db.exec(
+            select(LoopClusterMemberModel).where(
+                LoopClusterMemberModel.cluster_id.in_(old_cluster_ids)
+            )
+        ).all():
+            db.delete(member)
+    for edge in db.exec(
+        select(LoopRelationEdgeModel).where(
+            LoopRelationEdgeModel.upload_recording_id == upload_id
+        )
+    ).all():
+        db.delete(edge)
+    for cluster in old_clusters:
+        db.delete(cluster)
+    db.flush()
+
+    nodes = [CandidateNode.from_model(r) for r in rows]
+    clustered = cluster_candidate_nodes(
+        nodes,
+        config=cfg,
+        detector_names=detector_names,
+        pinned_leads=pinned_leads,
+    )
+    project_id = rows[0].project_id
+    all_groups: list[list[CandidateNode]] = clustered["groups"]
+    merge_edge_by_pair: dict[tuple[int, int], DetectedRelation] = clustered[
+        "merge_edge_by_pair"
+    ]
+    persisted_edges: list[DetectedRelation] = clustered["persisted_edges"]
+
     for edge in persisted_edges:
         db.add(
             LoopRelationEdgeModel(
@@ -812,11 +948,6 @@ def group_upload_candidates(
                 metadata_json=json.dumps(edge.metadata),
             )
         )
-
-    # Emit clusters (static drones stay isolated singletons)
-    all_groups: list[list[CandidateNode]] = [clusters_by_anchor[a.id] for a in anchors]
-    for drone in drone_nodes:
-        all_groups.append([drone])
 
     cross_passage_clusters = 0
     cluster_count = 0

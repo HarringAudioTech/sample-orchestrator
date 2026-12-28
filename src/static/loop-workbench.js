@@ -102,18 +102,23 @@ document.addEventListener('DOMContentLoaded', () => {
     const seamSignature = s =>
         `${s.seam_strategy || 'auto'}:${s.crossfade_ms}:${s.crossfade_curve}:${s.crossfade_mode}:${s.seam_nudge_mode}:${s.seam_search_ms}`;
 
-    function seamSummaryText(s, diag = null) {
+    function seamSummaryText(s, diag = null, defaultMetaSeam = null) {
         if (!s) return '';
+        const effectiveDiag = diag || (defaultMetaSeam?.seam_strategy_used ? {
+            seam_strategy_used: defaultMetaSeam.seam_strategy_used,
+            crossfade_ms_actual: defaultMetaSeam.loop_crossfade_ms,
+            crossfade_mode_used: defaultMetaSeam.crossfade_mode,
+        } : null);
         if ((s.preset || 'auto') === 'auto' || s.seam_strategy === 'auto') {
-            if (diag && diag.seam_strategy_used) {
-                if (diag.seam_strategy_used === 'natural_zero_crossing') {
+            if (effectiveDiag && effectiveDiag.seam_strategy_used) {
+                if (effectiveDiag.seam_strategy_used === 'natural_zero_crossing') {
                     return 'Auto → Natural 0ms';
                 }
-                if (diag.seam_strategy_used === 'unclean_fallback') {
-                    return 'Auto · unclean';
+                if (effectiveDiag.seam_strategy_used === 'unclean_fallback') {
+                    return 'Auto · rough seam';
                 }
-                const xf = Number(diag.crossfade_ms_actual) || 0;
-                const mode = diag.crossfade_mode_used || 'auto';
+                const xf = Number(effectiveDiag.crossfade_ms_actual) || 0;
+                const mode = effectiveDiag.crossfade_mode_used || 'auto';
                 return `Auto → ${xf.toFixed(xf % 1 === 0 ? 0 : 1)}ms ${mode}`;
             }
             return 'Auto (Natural first)';
@@ -135,7 +140,9 @@ document.addEventListener('DOMContentLoaded', () => {
     let gainB = null;
     let gainA = null;
     let slices = [];
+    let groupView = true;
     let selected = -1;
+    const hasClusterVariants = () => slices.some(slice => slice.metadata?.cluster_role === 'variant');
     let revision = 0;
     let playbackRevision = 0;
     let renderRevision = 0;
@@ -248,6 +255,36 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             badge.textContent = `${aLabel} · Active: ${abActiveSlot}`;
         }
+    }
+
+    function renderBpmCandidates() {
+        const wrap = $('bpm-candidates');
+        if (!wrap) return;
+        wrap.replaceChildren();
+        const candidates = overview?.tempo_candidates || [];
+        if (candidates.length <= 1) return;
+        const current = effectiveBpm();
+        const lbl = document.createElement('span');
+        lbl.className = 'text-xs text-base-content/60 mr-1';
+        lbl.textContent = 'Alt tempos:';
+        wrap.append(lbl);
+        candidates.forEach(item => {
+            const val = Number(item.bpm);
+            if (!Number.isFinite(val) || val <= 0) return;
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            const active = Math.abs(current - val) < 0.25;
+            btn.className = `btn btn-xs font-mono ${active ? 'btn-primary' : 'btn-outline'}`;
+            btn.dataset.bpmCandidate = String(val);
+            btn.textContent = `${val % 1 === 0 ? val.toFixed(0) : val.toFixed(1)}`;
+            btn.addEventListener('click', () => {
+                if ($('loop_bpm')) $('loop_bpm').value = String(val);
+                updateSourceSummary();
+                renderBpmCandidates();
+                invalidate();
+            });
+            wrap.append(btn);
+        });
     }
 
     function updateSourceSummary() {
@@ -397,8 +434,10 @@ document.addEventListener('DOMContentLoaded', () => {
                     resize: false,
                 });
             }
+            const showOnlyLeads = groupView && hasClusterVariants();
             slices.forEach((slice, index) => {
                 const isSelected = index === selected;
+                if (showOnlyLeads && !isSelected && slice.metadata?.cluster_role === 'variant') return;
                 sourceTimeline.regions.addRegion({
                     id: `candidate-${index}`,
                     start: slice.start_time,
@@ -988,9 +1027,128 @@ document.addEventListener('DOMContentLoaded', () => {
         return `Loop ${index + 1} · ${bars.toFixed(2)} bars · ${seconds(slice.start_time)}–${seconds(slice.end_time)}${detail} · ${score}`;
     }
 
+    function buildCard(slice, index, variants, useLazyObserver) {
+        slice.seamSettings ||= defaultSeamSettings();
+        const card = document.createElement('div');
+        card.className = `border rounded-box p-3 space-y-2 ${index === selected ? 'border-primary ring-1 ring-primary/40' : 'border-base-300'}`;
+        const header = document.createElement('div');
+        header.className = 'flex flex-wrap items-center justify-between gap-2';
+        const label = document.createElement('label');
+        label.className = 'flex items-center gap-2';
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.className = 'checkbox checkbox-sm';
+        checkbox.checked = slice.included !== false;
+        checkbox.setAttribute('aria-label', `Create loop ${index + 1}`);
+        checkbox.addEventListener('change', () => { slice.included = checkbox.checked; });
+        label.append(checkbox, `Create loop ${index + 1}`);
+        const seamBadge = document.createElement('span');
+        seamBadge.className = 'badge badge-xs badge-outline font-mono';
+        seamBadge.dataset.seamBadge = String(index);
+        seamBadge.textContent = seamSummaryText(slice.seamSettings, slice.asset?.metadata?.seam_diagnostics, slice.metadata?.default_seam_settings);
+        header.append(label, seamBadge);
+
+        const play = document.createElement('button');
+        play.type = 'button';
+        play.className = 'btn btn-outline btn-sm w-full h-auto text-left';
+        play.textContent = `Audition loop ${index + 1}`;
+        play.setAttribute('aria-pressed', index === selected);
+        play.addEventListener('click', () => selectCandidate(index));
+        const description = document.createElement('p');
+        description.textContent = candidateLabel(slice, index);
+        const previewEl = document.createElement('div');
+        previewEl.className = 'w-full max-w-full overflow-hidden border border-base-300 rounded-box bg-base-100 cursor-pointer p-1 min-h-[72px]';
+        previewEl.setAttribute('role', 'region');
+        previewEl.setAttribute('aria-label', `Loop ${index + 1} waveform with seam centered`);
+        previewEl.dataset.loopPreview = String(index);
+        previewEl.addEventListener('click', () => selectCandidate(index));
+        card.append(header, description, previewEl, play);
+        if (!slice.edited && slice.metadata?.issues?.length) {
+            const issues = document.createElement('p');
+            issues.className = 'text-xs text-warning';
+            issues.textContent = slice.metadata.issues.join('; ');
+            card.append(issues);
+        }
+        if (variants && variants.length) {
+            const details = document.createElement('details');
+            details.className = 'border-t border-base-300/70 pt-2 mt-1';
+            details.dataset.variantDrawer = String(index);
+            if (variants.some(v => v.index === selected)) details.open = true;
+            const summary = document.createElement('summary');
+            summary.className = 'cursor-pointer text-xs font-medium text-base-content/80';
+            summary.textContent = `+${variants.length} related take${variants.length === 1 ? '' : 's'} (repeats / rotations / variants)`;
+            details.append(summary);
+            const rowsWrap = document.createElement('div');
+            rowsWrap.className = 'space-y-2 pt-2';
+            variants.forEach(({ slice: vSlice, index: vIdx }) => {
+                vSlice.seamSettings ||= defaultSeamSettings();
+                const row = document.createElement('div');
+                row.className = `flex flex-wrap items-center justify-between gap-2 rounded border p-2 text-xs ${vIdx === selected ? 'border-primary bg-primary/5' : 'border-base-300/70'}`;
+                row.dataset.variantRow = String(vIdx);
+                const left = document.createElement('div');
+                left.className = 'flex flex-wrap items-center gap-2 min-w-0';
+                const vCheck = document.createElement('input');
+                vCheck.type = 'checkbox';
+                vCheck.className = 'checkbox checkbox-xs';
+                vCheck.checked = vSlice.included !== false;
+                vCheck.setAttribute('aria-label', `Create loop ${vIdx + 1}`);
+                vCheck.addEventListener('change', () => { vSlice.included = vCheck.checked; });
+                const relBadge = document.createElement('span');
+                relBadge.className = 'badge badge-xs badge-ghost';
+                relBadge.textContent = vSlice.metadata?.relation_summary || 'Variant';
+                const vInfo = document.createElement('span');
+                const vBpm = effectiveBpm();
+                const vBars = (vSlice.end_time - vSlice.start_time) * vBpm / 240;
+                const vScore = vSlice.edited ? 'edited' : `${Math.round((vSlice.metadata?.confidence || 0) * 100)}%`;
+                vInfo.className = 'font-mono text-base-content/80';
+                vInfo.textContent = `#${vIdx + 1} · ${vBars.toFixed(1)}b · ${seconds(vSlice.start_time)}–${seconds(vSlice.end_time)} · ${vScore}`;
+                left.append(vCheck, relBadge, vInfo);
+
+                const right = document.createElement('div');
+                right.className = 'flex items-center gap-1';
+                const vSeam = document.createElement('span');
+                vSeam.className = 'badge badge-xs badge-outline font-mono';
+                vSeam.dataset.seamBadge = String(vIdx);
+                vSeam.textContent = seamSummaryText(vSlice.seamSettings, vSlice.asset?.metadata?.seam_diagnostics, vSlice.metadata?.default_seam_settings);
+                const vBtn = document.createElement('button');
+                vBtn.type = 'button';
+                vBtn.className = 'btn btn-xs btn-outline';
+                vBtn.textContent = 'Audition';
+                vBtn.setAttribute('aria-label', `Audition loop ${vIdx + 1}`);
+                vBtn.setAttribute('aria-pressed', vIdx === selected);
+                vBtn.addEventListener('click', () => selectCandidate(vIdx));
+                right.append(vSeam, vBtn);
+                row.append(left, right);
+                rowsWrap.append(row);
+            });
+            details.append(rowsWrap);
+            card.append(details);
+        }
+        list.append(card);
+        if (index < 12 || index === selected || !useLazyObserver) {
+            renderLoopPreview(previewEl, slice, index);
+        } else {
+            cardObserver.observe(previewEl);
+        }
+    }
+
     function drawList() {
         destroyCardWaveSurfers();
         list.replaceChildren();
+        const clusterControls = $('plan-cluster-controls');
+        const clusterSummary = $('plan-cluster-summary');
+        const toggleBtn = $('toggle-cluster-view');
+        const groupedAvailable = hasClusterVariants();
+        if (clusterControls) clusterControls.hidden = !groupedAvailable;
+        if (groupedAvailable) {
+            const leadCount = slices.filter(s => s.metadata?.cluster_role !== 'variant').length;
+            if (clusterSummary) {
+                clusterSummary.textContent = `${leadCount} distinct loop famil${leadCount === 1 ? 'y' : 'ies'} · ${slices.length} total takes`;
+            }
+            if (toggleBtn) {
+                toggleBtn.textContent = groupView ? 'Show all takes flat' : 'Group by family';
+            }
+        }
         const useLazyObserver = typeof IntersectionObserver !== 'undefined';
         if (useLazyObserver) {
             cardObserver = new IntersectionObserver(entries => {
@@ -1005,55 +1163,26 @@ document.addEventListener('DOMContentLoaded', () => {
                 });
             }, { rootMargin: '200px 0px' });
         }
-        slices.forEach((slice, index) => {
-            slice.seamSettings ||= defaultSeamSettings();
-            const card = document.createElement('div');
-            card.className = `border rounded-box p-3 space-y-2 ${index === selected ? 'border-primary ring-1 ring-primary/40' : 'border-base-300'}`;
-            const header = document.createElement('div');
-            header.className = 'flex flex-wrap items-center justify-between gap-2';
-            const label = document.createElement('label');
-            label.className = 'flex items-center gap-2';
-            const checkbox = document.createElement('input');
-            checkbox.type = 'checkbox';
-            checkbox.className = 'checkbox checkbox-sm';
-            checkbox.checked = slice.included !== false;
-            checkbox.setAttribute('aria-label', `Create loop ${index + 1}`);
-            checkbox.addEventListener('change', () => { slice.included = checkbox.checked; });
-            label.append(checkbox, `Create loop ${index + 1}`);
-            const seamBadge = document.createElement('span');
-            seamBadge.className = 'badge badge-xs badge-outline font-mono';
-            seamBadge.dataset.seamBadge = String(index);
-            seamBadge.textContent = seamSummaryText(slice.seamSettings, slice.asset?.metadata?.seam_diagnostics);
-            header.append(label, seamBadge);
-
-            const play = document.createElement('button');
-            play.type = 'button';
-            play.className = 'btn btn-outline btn-sm w-full h-auto text-left';
-            play.textContent = `Audition loop ${index + 1}`;
-            play.setAttribute('aria-pressed', index === selected);
-            play.addEventListener('click', () => selectCandidate(index));
-            const description = document.createElement('p');
-            description.textContent = candidateLabel(slice, index);
-            const previewEl = document.createElement('div');
-            previewEl.className = 'w-full max-w-full overflow-hidden border border-base-300 rounded-box bg-base-100 cursor-pointer p-1 min-h-[72px]';
-            previewEl.setAttribute('role', 'region');
-            previewEl.setAttribute('aria-label', `Loop ${index + 1} waveform with seam centered`);
-            previewEl.dataset.loopPreview = String(index);
-            previewEl.addEventListener('click', () => selectCandidate(index));
-            card.append(header, description, previewEl, play);
-            if (!slice.edited && slice.metadata?.issues?.length) {
-                const issues = document.createElement('p');
-                issues.className = 'text-xs text-warning';
-                issues.textContent = slice.metadata.issues.join('; ');
-                card.append(issues);
-            }
-            list.append(card);
-            if (index < 12 || index === selected || !useLazyObserver) {
-                renderLoopPreview(previewEl, slice, index);
-            } else {
-                cardObserver.observe(previewEl);
-            }
-        });
+        if (groupView && groupedAvailable) {
+            const variantsByLead = new Map();
+            const leads = [];
+            slices.forEach((slice, index) => {
+                if (slice.metadata?.cluster_role === 'variant' && Number.isInteger(slice.metadata.lead_index) && slices[slice.metadata.lead_index]) {
+                    const lIdx = slice.metadata.lead_index;
+                    if (!variantsByLead.has(lIdx)) variantsByLead.set(lIdx, []);
+                    variantsByLead.get(lIdx).push({ slice, index });
+                } else {
+                    leads.push({ slice, index });
+                }
+            });
+            leads.forEach(({ slice, index }) => {
+                buildCard(slice, index, variantsByLead.get(index) || [], useLazyObserver);
+            });
+        } else {
+            slices.forEach((slice, index) => {
+                buildCard(slice, index, [], useLazyObserver);
+            });
+        }
     }
 
     function selectCandidate(index) {
@@ -1184,6 +1313,8 @@ document.addEventListener('DOMContentLoaded', () => {
         stop();
         audio.pause();
         $('loop-editor').hidden = true;
+        const clusterControls = $('plan-cluster-controls');
+        if (clusterControls) clusterControls.hidden = true;
         destroyCardWaveSurfers();
         list.replaceChildren();
         status.textContent = 'Search settings changed. Find loops again to update the plan.';
@@ -1248,6 +1379,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         if (target.id === 'loop_bpm') {
             updateSourceSummary();
+            renderBpmCandidates();
             invalidate();
             return;
         }
@@ -1304,18 +1436,21 @@ document.addEventListener('DOMContentLoaded', () => {
         const next = Math.max(20, Math.round(effectiveBpm() * 0.5 * 100) / 100);
         $('loop_bpm').value = String(next);
         updateSourceSummary();
+        renderBpmCandidates();
         invalidate();
     });
     $('bpm-double')?.addEventListener('click', () => {
         const next = Math.min(300, Math.round(effectiveBpm() * 2 * 100) / 100);
         $('loop_bpm').value = String(next);
         updateSourceSummary();
+        renderBpmCandidates();
         invalidate();
     });
     $('bpm-reset')?.addEventListener('click', () => {
         if (!overview) return;
         $('loop_bpm').value = String(overview.bpm);
         updateSourceSummary();
+        renderBpmCandidates();
         invalidate();
     });
 
@@ -1497,6 +1632,12 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     });
 
+    $('toggle-cluster-view')?.addEventListener('click', () => {
+        groupView = !groupView;
+        drawList();
+        draw();
+    });
+
     preview.addEventListener('click', async () => {
         if (!form.reportValidity()) return;
         invalidate();
@@ -1507,9 +1648,10 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const result = await json(await fetch(bench.dataset.planUrl, { method: 'POST', body: new FormData(form) }));
             if (request !== revision) return;
+            groupView = true;
             slices = result.slices.map(slice => ({
                 ...slice,
-                included: true,
+                included: slice.metadata?.cluster_role !== 'variant',
                 planned_start_time: slice.start_time,
                 planned_end_time: slice.end_time,
                 seamSettings: defaultSeamSettings(),
@@ -1518,9 +1660,14 @@ document.addEventListener('DOMContentLoaded', () => {
             planToken = result.plan_token;
             drawList();
             draw();
-            status.textContent = slices.length
-                ? `${slices.length} loops found. Select one to hear its processed repeat, edit its boundaries or per-loop seam settings, and choose loops to create.`
-                : 'No loops found. Try Explore, include softer material, or allow shorter loops.';
+            if (slices.length) {
+                const leadCount = slices.filter(s => s.metadata?.cluster_role !== 'variant').length;
+                status.textContent = hasClusterVariants()
+                    ? `${leadCount} loop famil${leadCount === 1 ? 'y' : 'ies'} (${slices.length} total takes). Select one to hear its processed repeat, edit its boundaries or per-loop seam settings, and choose loops to create.`
+                    : `${slices.length} loops found. Select one to hear its processed repeat, edit its boundaries or per-loop seam settings, and choose loops to create.`;
+            } else {
+                status.textContent = 'No loops found. Try Explore, adjust BPM, or allow shorter/longer loops.';
+            }
         } catch (error) {
             if (request === revision) status.textContent = error.message;
         } finally {
@@ -1607,10 +1754,32 @@ document.addEventListener('DOMContentLoaded', () => {
         overview = result;
         if ($('loop_bpm')) $('loop_bpm').value = String(result.bpm);
         if ($('bpm-snap-note')) {
-            if (result.tempo_fallback) $('bpm-snap-note').textContent = 'Fallback tempo — adjust if known';
-            else if (result.bpm_snapped) $('bpm-snap-note').textContent = `Snapped to integer from ${result.raw_bpm.toFixed(2)} BPM`;
-            else $('bpm-snap-note').textContent = `Estimated ${result.bpm.toFixed(1)} BPM`;
+            const confPct = Math.round((Number(result.bpm_confidence) || 0) * 100);
+            const gridErr = result.bpm_grid_error_ms;
+            const gridDrift = result.bpm_grid_drift_ms;
+            const gridParts = [];
+            if (gridErr !== null && gridErr !== undefined && Number.isFinite(Number(gridErr))) {
+                gridParts.push(`grid ±${Number(gridErr).toFixed(1)} ms`);
+            }
+            if (gridDrift !== null && gridDrift !== undefined && Number.isFinite(Number(gridDrift))) {
+                gridParts.push(`drift ${Number(gridDrift).toFixed(1)} ms`);
+            }
+            const gridNote = gridParts.length ? ` · ${gridParts.join(', ')}` : '';
+            if (result.tempo_fallback) {
+                $('bpm-snap-note').textContent = 'Fallback tempo — adjust if known';
+                $('bpm-snap-note').className = 'text-xs text-warning';
+            } else if (result.needs_bpm_review) {
+                $('bpm-snap-note').textContent = `Low tempo confidence (${confPct}%)${gridNote} — verify BPM or pick an alternate tempo`;
+                $('bpm-snap-note').className = 'text-xs text-warning';
+            } else if (result.bpm_snapped) {
+                $('bpm-snap-note').textContent = `Snapped to integer from ${result.raw_bpm.toFixed(2)} BPM (${confPct}% confidence${gridNote})`;
+                $('bpm-snap-note').className = 'text-xs text-base-content/70';
+            } else {
+                $('bpm-snap-note').textContent = `Estimated ${result.bpm.toFixed(1)} BPM (${confPct}% confidence${gridNote})`;
+                $('bpm-snap-note').className = 'text-xs text-base-content/70';
+            }
         }
+        renderBpmCandidates();
         updateSourceSummary();
         status.textContent = result.silent
             ? 'No audible material detected; loop search is disabled for this source.'

@@ -174,9 +174,47 @@ class ExtractionConfig:
     silence_top_db: float | None = None
     bpm_override: float | None = None
     reject_unclean_seams: bool = True
+    seam_policy: str | None = None
+    exclude_drones: bool = False
+    max_same_scale_overlap: float | None = None
     default_seam_settings: dict[str, Any] = dataclasses.field(
         default_factory=lambda: dict(DEFAULT_SEAM_SETTINGS)
     )
+
+
+def _passes_seam_policy(diag: dict[str, Any], seam_score: float, policy: str) -> bool:
+    """Evaluate whether a candidate's seam passes the requested cleanliness policy."""
+    if policy == "none":
+        return True
+    if policy == "clean":
+        return bool(diag.get("seam_clean", True))
+    if policy == "strict":
+        return (
+            bool(diag.get("seam_clean", True))
+            and seam_score >= 0.72
+            and float(diag.get("rendered_rms_delta_db", 0.0)) >= -8.0
+        )
+    if policy == "permissive":
+        xf_samples = int(diag.get("crossfade_samples", 0))
+        dip_db = float(diag.get("crossfade_rms_dip_db", 0.0))
+        true_dip_db = float(diag.get("crossfade_true_dip_db", dip_db))
+        phase_corr = diag.get("seam_phase_corr")
+        macro_ok = bool(diag.get("macro_slope_aligned", True))
+        jump_db = float(diag.get("rendered_jump_db", 0.0))
+        click_ratio = float(diag.get("seam_click_ratio", 0.0))
+        rms_delta = float(diag.get("rendered_rms_delta_db", 0.0))
+        if xf_samples >= 2 and dip_db < -6.0 and true_dip_db < -4.0:
+            return False
+        if xf_samples >= 2 and phase_corr is not None and float(phase_corr) < -0.35:
+            return False
+        if not macro_ok and jump_db > -16.0:
+            return False
+        if jump_db > -12.0 and click_ratio > 4.5:
+            return False
+        if rms_delta < -16.0:
+            return False
+        return True
+    raise ValueError(f"Unknown seam_policy: {policy!r}")
 
 
 @dataclasses.dataclass
@@ -219,6 +257,9 @@ class PassageExtractionResult:
     drone_count: int
     excluded_zone_count: int
     rejected_unclean_seams: int = 0
+    bpm_grid_lock: float = 0.0
+    bpm_grid_error_ms: float | None = None
+    bpm_grid_drift_ms: float | None = None
 
 
 class PassageFeatureCache:
@@ -246,23 +287,35 @@ class PassageFeatureCache:
             self.bpm_snapped = True
             self.bpm_confidence = 1.0
             self.needs_bpm_review = False
+            self.bpm_grid_lock = 1.0
+            self.bpm_grid_error_ms: float | None = None
+            self.bpm_grid_drift_ms: float | None = None
+            self.tempo_candidates: list[dict[str, float]] = [
+                {"bpm": float(bpm_override), "score": 1.0}
+            ]
         else:
             info = LoopEvaluator._detect_bpm_info(self.y, self.sr)
             raw_bpm = float(info["raw_bpm"])
             bpm = float(info["bpm"])
             snapped = bool(info["snapped"])
+            self.tempo_candidates = list(info.get("tempo_candidates") or [])
+            self.bpm_grid_lock = float(info.get("grid_lock", 0.0))
+            self.bpm_grid_error_ms = info.get("grid_error_ms")
+            self.bpm_grid_drift_ms = info.get("grid_drift_ms")
             if not math.isfinite(bpm) or bpm <= 0:
                 self.bpm = 120.0
                 self.raw_bpm = raw_bpm
                 self.bpm_snapped = False
-                self.bpm_confidence = 0.2
+                self.bpm_confidence = 0.0
                 self.needs_bpm_review = True
             else:
                 self.bpm = bpm
                 self.raw_bpm = raw_bpm
                 self.bpm_snapped = snapped
-                self.bpm_confidence = 0.85 if snapped else 0.35
-                self.needs_bpm_review = not snapped
+                self.bpm_confidence = float(
+                    info.get("confidence", 0.85 if snapped else 0.35)
+                )
+                self.needs_bpm_review = self.bpm_confidence < 0.45
 
         self.bar_duration = 240.0 / self.bpm if self.bpm > 0 else 2.0
         self.beat_duration = self.bar_duration / 4.0
@@ -304,7 +357,7 @@ class PassageFeatureCache:
         else:
             self.spectral_flux = np.zeros(self.mel_db.shape[1], dtype=np.float32)
 
-        self.beat_times = LoopEvaluator()._get_beat_times(self.y, self.sr)
+        self.beat_times = LoopEvaluator()._get_beat_times(self.y, self.sr, bpm=self.bpm)
         if len(self.beat_times) == 0:
             self.beat_times = np.array([], dtype=np.float64)
 
@@ -561,12 +614,31 @@ def _compute_seam_and_musicality(
         ren_continuity *= 0.4
     jump_db = float(diag["rendered_jump_db"])
     jump_score = _clamp(1.0 - (jump_db + 30.0) / 36.0)
+    click_ratio = float(diag.get("seam_click_ratio", 0.0))
+    is_src_xf = (
+        diag.get("crossfade_mode_used") in ("pre", "post")
+        and int(diag.get("crossfade_samples", 0)) >= 2
+    )
+    eff_continuity = ren_continuity
+    eff_jump_score = jump_score
+    if diag.get("seam_clean", True) and click_ratio <= 2.2:
+        if is_src_xf:
+            eff_continuity = max(
+                ren_continuity, _clamp(1.0 - max(0.0, click_ratio - 1.0) / 3.0)
+            )
+        eff_jump_score = max(
+            jump_score, _clamp(1.0 - max(0.0, click_ratio - 1.0) / 3.5)
+        )
 
-    dip_db = float(diag["crossfade_rms_dip_db"])
-    peak_db = float(diag["crossfade_rms_peak_db"])
-    dip_penalty = _clamp((-1.5 - dip_db) / 10.0) if dip_db < -1.5 else 0.0
-    swell_penalty = _clamp((peak_db - 1.5) / 6.0) if peak_db > 1.5 else 0.0
+    dip_db = float(diag.get("crossfade_true_dip_db", diag["crossfade_rms_dip_db"]))
+    peak_db = float(diag.get("crossfade_true_swell_db", diag["crossfade_rms_peak_db"]))
     phase_corr = diag["seam_phase_corr"]
+    dip_penalty = _clamp((-1.5 - dip_db) / 10.0) if dip_db < -1.5 else 0.0
+    swell_penalty = (
+        _clamp((peak_db - 1.5) / 6.0)
+        if (peak_db > 1.5 and phase_corr is not None and float(phase_corr) > 0.2)
+        else 0.0
+    )
     phase_penalty = (
         _clamp((-float(phase_corr)) * 0.5)
         if phase_corr is not None and float(phase_corr) < 0.0
@@ -610,9 +682,9 @@ def _compute_seam_and_musicality(
     edge_zero_score = 0.5 * (entry_zero_score + exit_zero_score)
 
     seam_score = _clamp(
-        0.24 * ren_continuity
+        0.24 * eff_continuity
         + 0.14 * edge_zero_score
-        + 0.12 * jump_score
+        + 0.12 * eff_jump_score
         + 0.18 * fade_integrity
         + 0.14 * boundary_timbre
         + 0.09 * harmonic_sim
@@ -789,6 +861,38 @@ def _collapse_pass2_cross_bars(
     return kept
 
 
+def _suppress_same_scale_overlap(
+    candidates: list[ExtractedCandidateData],
+    max_overlap_ratio: float,
+) -> list[ExtractedCandidateData]:
+    """Suppress lower-scoring same-bar-length candidates exceeding temporal overlap ratio."""
+    ordered = sorted(
+        candidates,
+        key=lambda c: (not c.is_static_drone, c.overall_score, -c.start_time),
+        reverse=True,
+    )
+    kept: list[ExtractedCandidateData] = []
+    for cand in ordered:
+        bars_key = round(cand.duration_bars, 1)
+        too_close = False
+        for existing in kept:
+            if round(existing.duration_bars, 1) != bars_key:
+                continue
+            overlap = max(
+                0.0,
+                min(existing.end_time, cand.end_time)
+                - max(existing.start_time, cand.start_time),
+            )
+            min_dur = max(1e-6, min(existing.duration, cand.duration))
+            if overlap / min_dur > max_overlap_ratio:
+                too_close = True
+                break
+        if not too_close:
+            kept.append(cand)
+    kept.sort(key=lambda c: (c.start_time, c.duration_bars))
+    return kept
+
+
 def _enumerate_pass1_intervals(
     cache: PassageFeatureCache,
     config: ExtractionConfig,
@@ -880,10 +984,18 @@ def extract_loops_from_audio(
             pass2_count=0,
             drone_count=0,
             excluded_zone_count=0,
+            bpm_grid_lock=cache.bpm_grid_lock,
+            bpm_grid_error_ms=cache.bpm_grid_error_ms,
+            bpm_grid_drift_ms=cache.bpm_grid_drift_ms,
         )
 
     slicer = SlicingStage()
     jitter_sec = min(max(0.0, cfg.micro_jitter_ms) / 1000.0, 0.25 * cache.beat_duration)
+    policy = (
+        cfg.seam_policy
+        if cfg.seam_policy is not None
+        else ("clean" if cfg.reject_unclean_seams else "none")
+    )
 
     # --- Pass 1: Exhaustive Perfect Loops ---
     rejected_unclean_seams = 0
@@ -896,9 +1008,9 @@ def extract_loops_from_audio(
         seam, mus, overall, is_drone, details, _ = _compute_seam_and_musicality(
             cache, s_idx, e_idx, n_bars, cfg.default_seam_settings, slicer
         )
-        if cfg.reject_unclean_seams and not details["seam_diagnostics"].get(
-            "seam_clean", True
-        ):
+        if cfg.exclude_drones and is_drone:
+            continue
+        if not _passes_seam_policy(details["seam_diagnostics"], seam, policy):
             rejected_unclean_seams += 1
             continue
         if not is_drone and overall < cfg.min_score:
@@ -927,6 +1039,8 @@ def extract_loops_from_audio(
         )
 
     pass1 = _collapse_micro_jitter(raw_pass1, jitter_sec)
+    if cfg.max_same_scale_overlap is not None:
+        pass1 = _suppress_same_scale_overlap(pass1, cfg.max_same_scale_overlap)
 
     # Exclusion zones from viable non-drone Pass-1 loops (first 90% of loop span)
     viable_thresh = max(cfg.min_score, 0.35)
@@ -979,14 +1093,11 @@ def extract_loops_from_audio(
                     render_params=render_params,
                 )
             )
-            if cfg.reject_unclean_seams:
-                diag_p2 = details["seam_diagnostics"]
-                if (
-                    float(diag_p2.get("rendered_seam_score", 0.0)) < 0.65
-                    or float(diag_p2.get("rendered_jump_db", 0.0)) > -18.0
-                ):
-                    rejected_unclean_seams += 1
-                    continue
+            if cfg.exclude_drones and is_drone:
+                continue
+            if not _passes_seam_policy(details["seam_diagnostics"], seam, policy):
+                rejected_unclean_seams += 1
+                continue
             if not is_drone and overall < cfg.min_score:
                 continue
             details["fragment_source"] = "fractional_repeat"
@@ -1022,6 +1133,8 @@ def extract_loops_from_audio(
         pass2 = _collapse_pass2_cross_bars(
             _collapse_micro_jitter(raw_pass2, jitter_sec), jitter_sec
         )
+        if cfg.max_same_scale_overlap is not None:
+            pass2 = _suppress_same_scale_overlap(pass2, cfg.max_same_scale_overlap)
 
     combined = [*pass1, *pass2]
     drone_count = sum(1 for c in combined if c.is_static_drone)
@@ -1039,6 +1152,9 @@ def extract_loops_from_audio(
         drone_count=drone_count,
         excluded_zone_count=len(excluded_zones),
         rejected_unclean_seams=rejected_unclean_seams,
+        bpm_grid_lock=cache.bpm_grid_lock,
+        bpm_grid_error_ms=cache.bpm_grid_error_ms,
+        bpm_grid_drift_ms=cache.bpm_grid_drift_ms,
     )
 
 
@@ -1201,6 +1317,9 @@ def extract_and_persist_passage(
             "bpm_snapped": result.bpm_snapped,
             "bpm_confidence": result.bpm_confidence,
             "needs_bpm_review": result.needs_bpm_review,
+            "bpm_grid_lock": result.bpm_grid_lock,
+            "bpm_grid_error_ms": result.bpm_grid_error_ms,
+            "bpm_grid_drift_ms": result.bpm_grid_drift_ms,
         }
     )
     passage_recording.metadata_json = json.dumps(meta)

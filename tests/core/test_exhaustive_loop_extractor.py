@@ -319,3 +319,109 @@ def test_extract_loops_rejects_unclean_out_of_phase_seams() -> None:
     assert loose.pass1_count > 0
     assert strict.rejected_unclean_seams > 0
     assert strict.pass1_count < loose.pass1_count
+
+
+def test_seam_policy_exclude_drones_and_overlap_suppression() -> None:
+    """ExtractionConfig enforces seam_policy, exclude_drones, and max_same_scale_overlap."""
+    groove = _make_groove(bars=4, bpm=120.0)
+    drone = _make_static_drone(duration=8.0, freq=220.0)
+
+    # exclude_drones removes all static drone candidates
+    with_drones = extract_loops_from_audio(
+        drone,
+        SR,
+        ExtractionConfig(
+            bar_counts=(1,),
+            min_score=0.0,
+            run_pass2_fragments=False,
+            bpm_override=120.0,
+            seam_policy="none",
+            exclude_drones=False,
+        ),
+    )
+    no_drones = extract_loops_from_audio(
+        drone,
+        SR,
+        ExtractionConfig(
+            bar_counts=(1,),
+            min_score=0.0,
+            run_pass2_fragments=False,
+            bpm_override=120.0,
+            seam_policy="none",
+            exclude_drones=True,
+        ),
+    )
+    assert with_drones.drone_count > 0
+    assert no_drones.pass1_count == 0
+
+    # max_same_scale_overlap trims heavily overlapping beat-rotated 1-bar takes
+    untrimmed = extract_loops_from_audio(
+        groove,
+        SR,
+        ExtractionConfig(
+            bar_counts=(1,),
+            min_score=0.0,
+            run_pass2_fragments=False,
+            bpm_override=120.0,
+            seam_policy="none",
+            max_same_scale_overlap=None,
+        ),
+    )
+    trimmed = extract_loops_from_audio(
+        groove,
+        SR,
+        ExtractionConfig(
+            bar_counts=(1,),
+            min_score=0.0,
+            run_pass2_fragments=False,
+            bpm_override=120.0,
+            seam_policy="none",
+            max_same_scale_overlap=0.5,
+        ),
+    )
+    assert trimmed.pass1_count < untrimmed.pass1_count
+    assert trimmed.pass1_count > 0
+
+    # strict seam_policy rejects more or equal candidates than permissive
+    permissive = extract_loops_from_audio(
+        groove,
+        SR,
+        ExtractionConfig(
+            bar_counts=(1, 2),
+            min_score=0.0,
+            run_pass2_fragments=False,
+            bpm_override=120.0,
+            seam_policy="permissive",
+        ),
+    )
+    strict = extract_loops_from_audio(
+        groove,
+        SR,
+        ExtractionConfig(
+            bar_counts=(1, 2),
+            min_score=0.0,
+            run_pass2_fragments=False,
+            bpm_override=120.0,
+            seam_policy="strict",
+        ),
+    )
+    assert strict.pass1_count <= permissive.pass1_count
+
+
+def test_passage_feature_cache_locks_beat_tracking_to_override() -> None:
+    """PassageFeatureCache passes bpm_override into _get_beat_times."""
+    from unittest.mock import patch
+
+    from src.core.exhaustive_loop_extractor import PassageFeatureCache
+    from src.core.loop_evaluator import LoopEvaluator
+
+    groove = _make_groove(bars=2, bpm=120.0)
+    with patch.object(
+        LoopEvaluator, "_get_beat_times", return_value=np.array([0.0, 0.4255])
+    ) as mock_bt:
+        cache = PassageFeatureCache(groove, SR, bpm_override=141.0)
+    assert cache.bpm == 141.0
+    assert cache.bpm_confidence == 1.0
+    assert cache.needs_bpm_review is False
+    assert mock_bt.call_count == 1
+    assert mock_bt.call_args.kwargs.get("bpm") == 141.0

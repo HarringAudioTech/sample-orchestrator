@@ -378,7 +378,13 @@ class SlicingStage(AudioProcessingStage):
         def _boundary_metrics(audio: np.ndarray) -> dict[str, float]:
             mono = audio.mean(axis=1) if audio.ndim > 1 else audio
             if len(mono) < 2:
-                return {"seam_score": 0.0, "jump_db": 0.0, "rms_delta_db": 0.0}
+                return {
+                    "seam_score": 0.0,
+                    "jump_db": 0.0,
+                    "rms_delta_db": 0.0,
+                    "local_roughness_rms": 0.0,
+                    "click_ratio": 0.0,
+                }
             seam_score = evaluator._score_zero_crossings(mono, 0, len(mono), sr)
             win = min(max(int(0.025 * sr), 2), len(mono) // 2)
             head_rms = float(np.sqrt(np.mean(mono[:win] ** 2)))
@@ -392,6 +398,14 @@ class SlicingStage(AudioProcessingStage):
                 jump = abs(raw_step - expected_step)
             else:
                 jump = abs(raw_step)
+            if len(mono[:win]) >= 3 and len(mono[-win:]) >= 3:
+                curv = np.concatenate(
+                    [np.diff(mono[:win], n=2), np.diff(mono[-win:], n=2)]
+                )
+                local_roughness_rms = float(np.sqrt(np.mean(curv**2)))
+            else:
+                local_roughness_rms = 0.0
+            click_ratio = float(jump / max(local_roughness_rms, edge_rms * 0.04, 1e-8))
             jump_db = float(20.0 * np.log10(max(jump / edge_rms, 1e-6)))
             rms_delta_db = float(
                 20.0 * np.log10(max(head_rms, 1e-8) / max(tail_rms, 1e-8))
@@ -400,6 +414,8 @@ class SlicingStage(AudioProcessingStage):
                 "seam_score": float(seam_score),
                 "jump_db": jump_db,
                 "rms_delta_db": rms_delta_db,
+                "local_roughness_rms": local_roughness_rms,
+                "click_ratio": click_ratio,
                 "entry_level_db": float(
                     20.0 * np.log10(max(abs(float(mono[0])) / edge_rms, 1e-6))
                 ),
@@ -479,6 +495,8 @@ class SlicingStage(AudioProcessingStage):
         # Mid-fade RMS dip (phase cancellation) and swell (equal-power coherent boost).
         crossfade_rms_dip_db = 0.0
         crossfade_rms_peak_db = 0.0
+        crossfade_true_dip_db = 0.0
+        crossfade_true_swell_db = 0.0
         if (
             crossfade_samples >= 2
             and len(rendered_mono) >= 8
@@ -538,46 +556,91 @@ class SlicingStage(AudioProcessingStage):
                 crossfade_rms_peak_db = float(
                     20.0 * np.log10(max(max_rms, 1e-8) / ref_rms)
                 )
+                ref_min = (
+                    min(rms_before, rms_after)
+                    if (rms_before is not None and rms_after is not None)
+                    else ref_rms
+                )
+                ref_max = (
+                    max(rms_before, rms_after)
+                    if (rms_before is not None and rms_after is not None)
+                    else ref_rms
+                )
+                crossfade_true_dip_db = float(
+                    20.0 * np.log10(max(min_rms, 1e-8) / max(ref_min, 1e-8))
+                )
+                crossfade_true_swell_db = float(
+                    20.0 * np.log10(max(max_rms, 1e-8) / max(ref_max, 1e-8))
+                )
 
         wraps_zero = (
             len(rendered_mono) >= 2
             and float(rendered_mono[0]) * float(rendered_mono[-1]) <= 0.0
         )
+        is_source_backed_xfade = (
+            crossfade_mode_used in ("pre", "post") and crossfade_samples >= 2
+        )
         entry_db = rendered_metrics.get("entry_level_db", 0.0)
         exit_db = rendered_metrics.get("exit_level_db", 0.0)
         entry_zero_crossing = bool(
-            entry_db <= -26.0
-            or rendered_metrics.get("entry_abs", 1.0) < 0.005
-            or (wraps_zero and entry_db <= -20.0 and exit_db <= -20.0)
+            entry_db <= -20.0
+            or rendered_metrics.get("entry_abs", 1.0) < 0.01
+            or (wraps_zero and max(entry_db, exit_db) <= -14.0)
         )
         exit_zero_crossing = bool(
-            exit_db <= -26.0
-            or rendered_metrics.get("exit_abs", 1.0) < 0.005
-            or (wraps_zero and entry_db <= -20.0 and exit_db <= -20.0)
+            exit_db <= -20.0
+            or rendered_metrics.get("exit_abs", 1.0) < 0.01
+            or (wraps_zero and max(entry_db, exit_db) <= -14.0)
         )
         macro_slope_aligned = SlicingStage._check_macro_slope_aligned(rendered_mono, sr)
         rendered_seam_score = float(rendered_metrics["seam_score"])
         rendered_jump_db = float(rendered_metrics["jump_db"])
         rendered_rms_delta_db = float(rendered_metrics["rms_delta_db"])
+        click_ratio = float(rendered_metrics.get("click_ratio", 0.0))
 
         seam_rejection_reasons: list[str] = []
-        if not (entry_zero_crossing and exit_zero_crossing):
+        if is_source_backed_xfade:
+            if not wraps_zero and max(entry_db, exit_db) > -10.0:
+                seam_rejection_reasons.append("Entry/exit not at zero crossing")
+        elif not (entry_zero_crossing and exit_zero_crossing) and not (
+            wraps_zero and click_ratio <= 2.0
+        ):
             seam_rejection_reasons.append("Entry/exit not at zero crossing")
         if not macro_slope_aligned:
             seam_rejection_reasons.append("Slope kink at repeat boundary")
-        if rendered_seam_score < 0.80:
+        if is_source_backed_xfade:
+            if rendered_seam_score < 0.50 and click_ratio > 3.5:
+                seam_rejection_reasons.append(
+                    f"Low seam continuity ({round(rendered_seam_score * 100)}%)"
+                )
+        elif rendered_seam_score < 0.72 and click_ratio > 2.2:
             seam_rejection_reasons.append(
                 f"Low seam continuity ({round(rendered_seam_score * 100)}%)"
             )
-        if rendered_jump_db > -24.0:
+        if is_source_backed_xfade:
+            if rendered_jump_db > -18.0 and click_ratio > 3.5:
+                seam_rejection_reasons.append(
+                    f"Audible boundary jump ({rendered_jump_db:.1f} dB)"
+                )
+        elif rendered_jump_db > -24.0 and click_ratio > 2.5:
             seam_rejection_reasons.append(
                 f"Audible boundary jump ({rendered_jump_db:.1f} dB)"
             )
-        if crossfade_samples >= 2 and crossfade_rms_dip_db < -3.5:
+        if (
+            crossfade_samples >= 2
+            and crossfade_rms_dip_db < -3.5
+            and crossfade_true_dip_db < -2.5
+        ):
             seam_rejection_reasons.append(
                 f"Phase cancellation dip ({crossfade_rms_dip_db:.1f} dB)"
             )
-        if crossfade_samples >= 2 and crossfade_rms_peak_db > 2.5:
+        if (
+            crossfade_samples >= 2
+            and crossfade_rms_peak_db > 2.5
+            and crossfade_true_swell_db > 2.0
+            and seam_phase_corr is not None
+            and seam_phase_corr > 0.2
+        ):
             seam_rejection_reasons.append(
                 f"Crossfade gain swell (+{crossfade_rms_peak_db:.1f} dB)"
             )
@@ -589,9 +652,9 @@ class SlicingStage(AudioProcessingStage):
             seam_rejection_reasons.append(
                 f"Out-of-phase crossfade (corr {seam_phase_corr:.2f})"
             )
-        if abs(rendered_rms_delta_db) > 7.5:
+        if rendered_rms_delta_db < -12.0:
             seam_rejection_reasons.append(
-                f"Boundary energy mismatch ({rendered_rms_delta_db:+.1f} dB)"
+                f"Abrupt tail cutoff ({rendered_rms_delta_db:+.1f} dB)"
             )
 
         return {
@@ -606,6 +669,7 @@ class SlicingStage(AudioProcessingStage):
             "rendered_seam_score": rendered_seam_score,
             "raw_jump_db": raw_metrics["jump_db"],
             "rendered_jump_db": rendered_jump_db,
+            "seam_click_ratio": click_ratio,
             "raw_rms_delta_db": raw_metrics["rms_delta_db"],
             "rendered_rms_delta_db": rendered_rms_delta_db,
             "entry_level_db": rendered_metrics.get("entry_level_db", 0.0),
@@ -619,6 +683,8 @@ class SlicingStage(AudioProcessingStage):
             "seam_phase_corr": seam_phase_corr,
             "crossfade_rms_dip_db": crossfade_rms_dip_db,
             "crossfade_rms_peak_db": crossfade_rms_peak_db,
+            "crossfade_true_dip_db": crossfade_true_dip_db,
+            "crossfade_true_swell_db": crossfade_true_swell_db,
         }
 
     @staticmethod
@@ -728,6 +794,8 @@ class SlicingStage(AudioProcessingStage):
             pad_hi = max(0, raw_hi - n_tot)
             slice_lo = max(0, raw_lo)
             slice_hi = min(n_tot, raw_hi)
+            if slice_hi <= slice_lo:
+                return np.zeros(len(indices), dtype=np.float64)
             seg = y_mono[slice_lo:slice_hi]
             if pad_lo > 0 or pad_hi > 0:
                 seg = np.pad(seg, (pad_lo, pad_hi), mode="edge")
@@ -940,12 +1008,18 @@ class SlicingStage(AudioProcessingStage):
         raw_hi = int(np.max(anchors)) + w
         pad_lo = max(0, -raw_lo)
         pad_hi = max(0, raw_hi - n_tot)
-        seg = y_mono[max(0, raw_lo) : min(n_tot, raw_hi)]
-        if pad_lo > 0 or pad_hi > 0:
-            seg = np.pad(seg, (pad_lo, pad_hi), mode="edge")
-        corr_slope = np.correlate(seg, kernel, mode="valid")
-        pre_macro = corr_slope[anchors - w - raw_lo]
-        post_macro = corr_slope[anchors - raw_lo]
+        s_lo = max(0, raw_lo)
+        s_hi = min(n_tot, raw_hi)
+        if s_hi <= s_lo:
+            pre_macro = np.zeros(len(anchors), dtype=np.float64)
+            post_macro = np.zeros(len(anchors), dtype=np.float64)
+        else:
+            seg = y_mono[s_lo:s_hi]
+            if pad_lo > 0 or pad_hi > 0:
+                seg = np.pad(seg, (pad_lo, pad_hi), mode="edge")
+            corr_slope = np.correlate(seg, kernel, mode="valid")
+            pre_macro = corr_slope[anchors - w - raw_lo]
+            post_macro = corr_slope[anchors - raw_lo]
 
         a_val = y_mono[np.minimum(n_tot - 1, anchors)]
         a_prev = y_mono[np.maximum(0, anchors - 1)]
@@ -1035,7 +1109,7 @@ class SlicingStage(AudioProcessingStage):
             "seam_nudge_mode": "zero_crossing",
             "seam_search_ms": float(seam_search_ms),
         }
-        if diag0["seam_clean"] and abs(diag0["rendered_rms_delta_db"]) <= 6.0:
+        if diag0["seam_clean"] and diag0["rendered_rms_delta_db"] >= -6.0:
             return audio0, s0, e0, "none", 0, diag0, settings0
 
         best = (audio0, s0, e0, "none", 0, diag0, settings0)

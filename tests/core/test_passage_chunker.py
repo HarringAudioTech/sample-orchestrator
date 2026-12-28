@@ -153,3 +153,81 @@ def test_chunking_config_validation() -> None:
         ChunkingConfig(fixed_threshold_db=0.0)
     with pytest.raises(ValueError, match="noise_margin_exit_db"):
         ChunkingConfig(noise_margin_enter_db=12.0, noise_margin_exit_db=8.0)
+    with pytest.raises(ValueError, match="min_tempo_segment_seconds"):
+        ChunkingConfig(min_tempo_segment_seconds=1.0)
+    with pytest.raises(ValueError, match="tempo_change_threshold_pct"):
+        ChunkingConfig(tempo_change_threshold_pct=0.5)
+
+
+def test_execute_chunking_job_preserves_distinct_per_chunk_bpms(
+    tmp_path: Path, session
+) -> None:
+    """Chunking never overwrites a passage's BPM from its siblings (no session consensus)."""
+    import json
+
+    from src.core.chunking_jobs import execute_chunking_job
+    from src.database.models import ProcessingJobModel, ProjectModel, RecordingModel
+
+    sr = 22050
+
+    def clicks(bpm: float, dur: float) -> np.ndarray:
+        y = np.zeros(int(round(dur * sr)), dtype=np.float32)
+        t = np.arange(int(0.015 * sr), dtype=np.float32) / sr
+        burst = (np.sin(2.0 * np.pi * 880.0 * t) * np.exp(-t * 180.0)).astype(
+            np.float32
+        )
+        pos = 0.0
+        while pos < dur - 0.05:
+            i0 = int(round(pos * sr))
+            i1 = min(len(y), i0 + len(burst))
+            y[i0:i1] += burst[: i1 - i0]
+            pos += 60.0 / bpm
+        return y
+
+    gap = np.zeros(int(3.0 * sr), dtype=np.float32)
+    audio = np.concatenate(
+        [
+            clicks(120.0, 8.0),
+            gap,
+            clicks(120.0, 8.0),
+            gap,
+            clicks(120.0, 8.0),
+            gap,
+            clicks(148.0, 8.0),
+        ]
+    )
+    src = tmp_path / "multi_bpm.wav"
+    sf.write(str(src), audio, sr, subtype="PCM_16")
+
+    project = ProjectModel(name="IndependentBpmTest", project_type="sample_pack")
+    session.add(project)
+    session.flush()
+    parent = RecordingModel(project_id=project.id, name="MultiBPM", file_path=str(src))
+    session.add(parent)
+    session.flush()
+    job = ProcessingJobModel(
+        project_id=project.id,
+        recording_id=parent.id,
+        job_type="silence_chunking",
+        status="queued",
+        params_json=json.dumps(
+            {"min_silence_seconds": 1.5, "split_on_tempo_changes": False}
+        ),
+    )
+    session.add(job)
+    session.commit()
+
+    execute_chunking_job(job.id, session.get_bind())
+    session.expire_all()
+    chunks = list(
+        session.query(RecordingModel)
+        .filter(RecordingModel.parent_recording_id == parent.id)
+        .order_by(RecordingModel.chunk_index)
+        .all()
+    )
+    assert len(chunks) == 4
+    bpms = [c.meta_data["detected_bpm"] for c in chunks]
+    assert bpms[:3] == [120.0, 120.0, 120.0]
+    assert bpms[3] == 148.0
+    assert all("bpm_reconciled_from" not in c.meta_data for c in chunks)
+    assert all("bpm_grid_lock" in c.meta_data for c in chunks)

@@ -69,6 +69,9 @@ class TestGuidedLoopPlanning:
         data = overview.json()
         assert data["duration"] == 1.0
         assert data["bpm"] == 120.0
+        assert "bpm_confidence" in data
+        assert "needs_bpm_review" in data
+        assert isinstance(data["tempo_candidates"], list)
         assert len(data["peaks"]) == 1200
         assert data["rms_reference"] > 0
         assert client.get(f"{base}/source").content.startswith(b"RIFF")
@@ -84,7 +87,10 @@ class TestGuidedLoopPlanning:
         assert response.status_code == 200
         assert response.json()["slices"] == []
         assert captured["path"] == str(path)
-        assert captured["params"]["loop_detection"]["min_score"] == 0.6
+        assert captured["params"]["loop_detection"]["min_score"] == 0.74
+        assert captured["params"]["loop_detection"]["seam_policy"] == "strict"
+        assert captured["params"]["loop_detection"]["exclude_drones"] is True
+        assert captured["params"]["loop_detection"]["max_same_scale_overlap"] == 0.50
         assert (
             session.query(SampleModel)
             .filter(SampleModel.recording_id == recording.id)
@@ -201,13 +207,21 @@ class TestGuidedLoopPlanning:
         assert params["one_shot_detection"] == {"enabled": False}
         assert params["loop_detection"]["exhaustive"] is True
         assert params["loop_detection"]["bar_counts"] == (1, 2, 4)
+        assert params["loop_detection"]["min_score"] == 0.65
+        assert params["loop_detection"]["seam_policy"] == "clean"
         assert params["loop_detection"]["reject_unclean_seams"] is True
+        assert params["loop_detection"]["exclude_drones"] is True
+        assert params["loop_detection"]["max_same_scale_overlap"] == 0.75
         assert params["loop_detection"]["min_loop_length"] == 2.0
         assert params["loop_detection"]["max_loop_length"] == 8.0
         assert params["loop_detection"]["silence_top_db"] is None
         assert "max_candidates" not in params["loop_detection"]
         explore = _guided_loop_params({"loop_selectivity": "explore"}, 120.0)
+        assert explore["loop_detection"]["min_score"] == 0.48
+        assert explore["loop_detection"]["seam_policy"] == "permissive"
         assert explore["loop_detection"]["reject_unclean_seams"] is False
+        assert explore["loop_detection"]["exclude_drones"] is False
+        assert explore["loop_detection"]["max_same_scale_overlap"] is None
         eight_bar = _guided_loop_params(
             {"loop_min_bars": "1", "loop_max_bars": "8"}, 120.0
         )
@@ -275,6 +289,41 @@ class TestGuidedLoopPlanning:
         assert len(one_to_four) > 12
         assert len(one_to_four) > len(one_only)
         assert all(s["metadata"]["source"] == "loop_detection" for s in one_to_four)
+        assert all(
+            s["metadata"]["cluster_role"] in ("lead", "variant")
+            and "cluster_id" in s["metadata"]
+            and "lead_index" in s["metadata"]
+            and "relation_summary" in s["metadata"]
+            for s in one_to_four
+        )
+        assert getattr(one_to_four, "cluster_count", 0) >= 1
+
+        # Selectivity presets produce monotonic candidate counts
+        strict_plan = _preview_loop_plan(
+            str(path),
+            _guided_loop_params(
+                {
+                    "loop_min_bars": "1",
+                    "loop_max_bars": "4",
+                    "loop_selectivity": "strict",
+                    "loop_bpm": "120",
+                },
+                120.0,
+            ),
+        )
+        balanced_plan = _preview_loop_plan(
+            str(path),
+            _guided_loop_params(
+                {
+                    "loop_min_bars": "1",
+                    "loop_max_bars": "4",
+                    "loop_selectivity": "balanced",
+                    "loop_bpm": "120",
+                },
+                120.0,
+            ),
+        )
+        assert len(strict_plan) <= len(balanced_plan) <= len(one_to_four)
 
 
 class TestWorkflowConfigUI:

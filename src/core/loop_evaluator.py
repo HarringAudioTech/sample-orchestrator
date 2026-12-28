@@ -17,6 +17,7 @@ from typing import Any, TypeVar
 import audioread
 import librosa
 import numpy as np
+from scipy.signal import find_peaks
 
 from src.core.musical_heuristics import (
     DEFAULT_MUSICAL_HEURISTICS,
@@ -616,7 +617,7 @@ class LoopEvaluator:
         audio_duration = len(y) / sr
 
         # Get beat positions
-        beat_times = self._get_beat_times(y, sr)
+        beat_times = self._get_beat_times(y, sr, bpm=bpm)
         regions = self._active_regions(y)
 
         pool = _LoopCandidatePool(self.max_raw_candidates, self.recurrence_similarity)
@@ -795,7 +796,10 @@ class LoopEvaluator:
         sr: int,
     ) -> list[ScoredLoopCandidate]:
         """Score a list of candidates."""
-        beat_times = self._get_beat_times(y, sr)
+        target_bpm = (
+            float(candidates[0].bpm) if candidates and candidates[0].bpm > 0 else None
+        )
+        beat_times = self._get_beat_times(y, sr, bpm=target_bpm)
         beat_spectrum = _BeatSpectrum(y, sr)
         harmonic_profile = HarmonicProfile(y, sr)
         return [
@@ -1270,13 +1274,371 @@ class LoopEvaluator:
     # Utility
     # ------------------------------------------------------------------
 
-    def _get_beat_times(self, y: np.ndarray, sr: int) -> np.ndarray:
-        """Return beat positions in seconds."""
+    def _get_beat_times(
+        self, y: np.ndarray, sr: int, bpm: float | None = None
+    ) -> np.ndarray:
+        """Return beat positions in seconds, optionally locked to ``bpm``."""
         try:
+            if bpm is not None and np.isfinite(bpm) and bpm > 0:
+                _, beat_frames = librosa.beat.beat_track(y=y, sr=sr, bpm=float(bpm))
+                beat_times = librosa.frames_to_time(beat_frames, sr=sr)
+                # librosa's DP beat tracker interpolates phantom beats across
+                # long silent gaps when given an explicit bpm; drop them.
+                if self.silence_top_db is not None and len(beat_times) > 0:
+                    regions = self._active_regions(y)
+                    keep = np.zeros(len(beat_times), dtype=bool)
+                    for r0, r1 in regions:
+                        keep |= (beat_times >= r0 / sr) & (beat_times <= r1 / sr)
+                    beat_times = beat_times[keep]
+                return beat_times
             _, beat_frames = librosa.beat.beat_track(y=y, sr=sr)
             return librosa.frames_to_time(beat_frames, sr=sr)
         except (RuntimeError, ValueError, librosa.ParameterError):
             return np.array([])
+
+    @staticmethod
+    def _verify_bpm_grid_alignment(
+        env: np.ndarray, env_sr: float, bpm: float
+    ) -> dict[str, Any]:
+        """Verify circular 8th/16th-note transient grid alignment and half-to-half drift."""
+        if len(env) < 16 or not np.isfinite(bpm) or bpm <= 0 or env_sr <= 0:
+            return {
+                "grid_lock": 0.0,
+                "r8": 0.0,
+                "r16": 0.0,
+                "grid_error_ms": None,
+                "grid_drift_ms": None,
+                "onset_count": 0,
+            }
+        env_arr = np.asarray(env, dtype=np.float64)
+        peak_max = float(np.max(env_arr))
+        if peak_max <= 1e-12:
+            return {
+                "grid_lock": 0.0,
+                "r8": 0.0,
+                "r16": 0.0,
+                "grid_error_ms": None,
+                "grid_drift_ms": None,
+                "onset_count": 0,
+            }
+        thr = max(float(np.percentile(env_arr, 80)), peak_max * 0.12)
+        peaks, _ = find_peaks(
+            env_arr, height=thr, distance=max(1, int(round(0.055 * env_sr)))
+        )
+        n_onsets = int(len(peaks))
+        if n_onsets < 4:
+            return {
+                "grid_lock": 0.0,
+                "r8": 0.0,
+                "r16": 0.0,
+                "grid_error_ms": None,
+                "grid_drift_ms": None,
+                "onset_count": n_onsets,
+            }
+        ts = peaks.astype(np.float64) / float(env_sr)
+        ws = np.maximum(env_arr[peaks], 0.0)
+        w_sum = float(np.sum(ws))
+        if w_sum <= 1e-12:
+            return {
+                "grid_lock": 0.0,
+                "r8": 0.0,
+                "r16": 0.0,
+                "grid_error_ms": None,
+                "grid_drift_ms": None,
+                "onset_count": n_onsets,
+            }
+        ws = ws / w_sum
+
+        def _lock_for(subdiv: int) -> tuple[float, float, float]:
+            period = 60.0 / float(bpm) / float(subdiv)
+            ang = 2.0 * np.pi * ts / period
+            exp_ang = np.exp(1j * ang)
+            z = np.sum(ws * exp_ang)
+            r_val = float(abs(z))
+            phi0 = float(np.angle(z))
+            res_rad = np.angle(np.exp(1j * (ang - phi0)))
+            err_ms = float(np.median(np.abs(res_rad)) * period / (2.0 * np.pi) * 1000.0)
+            mid = len(ts) // 2
+            if mid >= 2 and (len(ts) - mid) >= 2:
+                w1 = ws[:mid]
+                w2 = ws[mid:]
+                s1 = float(np.sum(w1))
+                s2 = float(np.sum(w2))
+                if s1 > 1e-12 and s2 > 1e-12:
+                    z1 = np.sum((w1 / s1) * exp_ang[:mid])
+                    z2 = np.sum((w2 / s2) * exp_ang[mid:])
+                    if abs(z1) > 1e-12 and abs(z2) > 1e-12:
+                        dphi = float(np.angle(z2 * np.conj(z1)))
+                        drift_ms = abs(dphi) * period / (2.0 * np.pi) * 1000.0
+                    else:
+                        drift_ms = 0.0
+                else:
+                    drift_ms = 0.0
+            else:
+                drift_ms = 0.0
+            return r_val, err_ms, drift_ms
+
+        r8, e8, d8 = _lock_for(2)
+        r16, e16, d16 = _lock_for(4)
+        if r16 >= r8:
+            lock, err_ms, drift_ms = r16, e16, d16
+        else:
+            lock, err_ms, drift_ms = r8, e8, d8
+        return {
+            "grid_lock": round(lock, 3),
+            "r8": round(r8, 3),
+            "r16": round(r16, 3),
+            "grid_error_ms": round(err_ms, 1),
+            "grid_drift_ms": round(drift_ms, 1),
+            "onset_count": n_onsets,
+        }
+
+    @staticmethod
+    def _build_comb_scorer(
+        env: np.ndarray,
+        env_sr: float,
+        s_ds: np.ndarray,
+        sp_sr: float,
+    ) -> Any:
+        """Build an autocorrelation comb scoring callable from precomputed features."""
+        if len(env) < 16 or env_sr <= 0 or float(np.std(env)) < 1e-8:
+            return None
+
+        x = np.asarray(env, dtype=np.float64) - float(np.mean(env))
+        n = len(x)
+        fft_size = 1 << (2 * n - 1).bit_length()
+        ac_on = np.fft.irfft(np.abs(np.fft.rfft(x, n=fft_size)) ** 2, n=fft_size)[:n]
+        ac_on = ac_on / np.arange(n, 0, -1, dtype=np.float64)
+        if ac_on[0] <= 1e-12:
+            return None
+        ac_on = ac_on / ac_on[0]
+
+        if s_ds.ndim == 2 and s_ds.shape[1] >= 16 and sp_sr > 0:
+            X = np.asarray(s_ds, dtype=np.float64)
+            X = X - np.mean(X, axis=1, keepdims=True)
+            n_sp = X.shape[1]
+            fft_sp = 1 << (2 * n_sp - 1).bit_length()
+            F = np.fft.rfft(X, n=fft_sp, axis=1)
+            ac_sp = np.sum(
+                np.fft.irfft(np.abs(F) ** 2, n=fft_sp, axis=1)[:, :n_sp], axis=0
+            )
+            ac_sp = ac_sp / np.arange(n_sp, 0, -1, dtype=np.float64)
+            ac_sp = ac_sp / ac_sp[0] if ac_sp[0] > 1e-12 else np.zeros(n_sp)
+        else:
+            ac_sp = np.zeros(0, dtype=np.float64)
+
+        max_lag_on = 0.75 * (len(ac_on) - 1)
+        max_lag_sp = 0.75 * max(0, len(ac_sp) - 1)
+
+        def interp(arr: np.ndarray, max_lag: float, lag: float) -> float | None:
+            if len(arr) < 2 or lag < 1.0 or lag >= max_lag:
+                return None
+            lo = int(lag)
+            frac = lag - lo
+            return float(arr[lo] * (1.0 - frac) + arr[lo + 1] * frac)
+
+        def comb_score(bpm: float) -> float:
+            p_on = 60.0 * env_sr / bpm
+            p_sp = 60.0 * sp_sr / bpm if sp_sr > 0 else 0.0
+            on_num = 0.0
+            on_den = 0.0
+            for mult, w in ((1, 1.3), (2, 1.2), (4, 1.6), (8, 1.4), (16, 1.0)):
+                v = interp(ac_on, max_lag_on, mult * p_on)
+                if v is not None:
+                    v_lo = interp(ac_on, max_lag_on, (mult - 0.35) * p_on) or 0.0
+                    v_hi = interp(ac_on, max_lag_on, (mult + 0.35) * p_on) or 0.0
+                    on_num += w * (v - 0.35 * max(0.0, 0.5 * (v_lo + v_hi)))
+                    on_den += w
+            on_sc = on_num / on_den if on_den > 0 else 0.0
+
+            sp_num = 0.0
+            sp_den = 0.0
+            if p_sp > 0:
+                for mult, w in ((4, 1.5), (8, 1.5), (16, 1.0)):
+                    v = interp(ac_sp, max_lag_sp, mult * p_sp)
+                    if v is not None:
+                        v_m = interp(ac_sp, max_lag_sp, (mult - 1.5) * p_sp) or 0.0
+                        v_p = interp(ac_sp, max_lag_sp, (mult + 1.5) * p_sp) or 0.0
+                        sp_num += w * max(0.0, v - 0.5 * (v_m + v_p))
+                        sp_den += w
+            sp_sc = sp_num / sp_den if sp_den > 0 else 0.0
+
+            raw_sc = 0.80 * on_sc + 0.20 * sp_sc
+            prior = float(np.exp(-0.5 * (np.log2(bpm / 128.0) / 0.72) ** 2))
+            return raw_sc * (0.85 + 0.15 * prior)
+
+        return comb_score
+
+    @staticmethod
+    def _comb_scores_on_features(
+        env: np.ndarray,
+        env_sr: float,
+        s_ds: np.ndarray,
+        sp_sr: float,
+        min_bpm: int = 80,
+        max_bpm: int = 195,
+    ) -> dict[int, float] | None:
+        """Compute integer-BPM 4/4 onset + spectral comb scores over ``[min_bpm, max_bpm]``."""
+        comb_score = LoopEvaluator._build_comb_scorer(env, env_sr, s_ds, sp_sr)
+        if comb_score is None:
+            return None
+        return {b: float(comb_score(float(b))) for b in range(min_bpm, max_bpm + 1)}
+
+    @staticmethod
+    def _global_comb_bpm(
+        y: np.ndarray,
+        sr: int,
+        min_bpm: int = 80,
+        max_bpm: int = 195,
+    ) -> dict[str, Any] | None:
+        """Estimate tempo globally in ``[min_bpm, max_bpm]`` with grid-alignment verification."""
+        if sr <= 0 or len(y) < int(sr * 1.5) or float(np.max(np.abs(y))) < 1e-6:
+            return None
+        y_f = np.asarray(y, dtype=np.float32)
+        hop = max(64, int(round(sr / 200.0)))
+        env_sr = sr / hop
+        n_fft = min(1024, max(256, 1 << (len(y_f) - 1).bit_length()))
+        n_fft = min(n_fft, len(y_f))
+        if n_fft < 32:
+            return None
+        try:
+            S = librosa.feature.melspectrogram(
+                y=y_f,
+                sr=sr,
+                n_fft=n_fft,
+                hop_length=hop,
+                n_mels=32,
+                fmax=min(8000.0, float(sr) * 0.49),
+            )
+            S_db = librosa.power_to_db(np.maximum(S, 1e-10), ref=np.max)
+            env = librosa.onset.onset_strength(S=S_db, sr=sr, hop_length=hop)
+        except (RuntimeError, ValueError, librosa.ParameterError):
+            return None
+
+        if len(env) < 16 or float(np.std(env)) < 1e-8:
+            return None
+
+        stride = 4
+        S_ds = np.asarray(S_db[:, ::stride], dtype=np.float64)
+        sp_sr = env_sr / stride
+        comb_score = LoopEvaluator._build_comb_scorer(env, env_sr, S_ds, sp_sr)
+        if comb_score is None:
+            return None
+
+        scores = {b: float(comb_score(float(b))) for b in range(min_bpm, max_bpm + 1)}
+        peaks: list[tuple[float, int]] = []
+        for b in range(min_bpm + 1, max_bpm):
+            if scores[b] >= scores[b - 1] and scores[b] >= scores[b + 1]:
+                peaks.append((scores[b], b))
+        if scores[min_bpm] > scores[min_bpm + 1]:
+            peaks.append((scores[min_bpm], min_bpm))
+        if scores[max_bpm] > scores[max_bpm - 1]:
+            peaks.append((scores[max_bpm], max_bpm))
+        peaks.sort(reverse=True)
+        if not peaks or peaks[0][0] <= 0.015:
+            return None
+
+        candidates: list[tuple[float, int]] = []
+        for sc, b in peaks:
+            if all(abs(b - kept_b) >= 2 for _, kept_b in candidates):
+                candidates.append((sc, b))
+                if len(candidates) >= 8:
+                    break
+        cand_set = {b for _, b in candidates}
+        for _, b in list(candidates):
+            for mult in (2.0, 0.5):
+                ob = int(round(b * mult))
+                if min_bpm <= ob <= max_bpm and ob not in cand_set:
+                    candidates.append((scores[ob], ob))
+                    cand_set.add(ob)
+
+        evaluated: list[tuple[float, float, int, dict[str, Any]]] = []
+        for sc, b in candidates:
+            g = LoopEvaluator._verify_bpm_grid_alignment(env, env_sr, float(b))
+            grid_factor = min(1.0, float(g["grid_lock"]) / 0.55)
+            rank_score = sc * (0.20 + 0.80 * grid_factor)
+            evaluated.append((rank_score, sc, b, g))
+        evaluated.sort(key=lambda item: item[0], reverse=True)
+
+        _best_rank, best_sc, best_int, best_grid = evaluated[0]
+
+        # Octave guard: prefer half tempo if it is >= 150/2 inside range, locks tightly on 16ths,
+        # and nearly matches the comb score (prevents double-time inflation).
+        half_b = int(round(best_int / 2.0))
+        if best_int >= 150 and min_bpm <= half_b <= max_bpm:
+            gh = LoopEvaluator._verify_bpm_grid_alignment(env, env_sr, float(half_b))
+            if float(gh["r16"]) >= 0.55 and scores[half_b] > best_sc * 0.92:
+                best_sc = scores[half_b]
+                best_int = half_b
+                best_grid = gh
+
+        frac_candidates = [best_int + d / 10.0 for d in range(-5, 6)]
+        best_frac = max(frac_candidates, key=comb_score)
+        best_frac_sc = float(comb_score(best_frac))
+        best_frac_grid = LoopEvaluator._verify_bpm_grid_alignment(
+            env, env_sr, float(best_frac)
+        )
+
+        use_frac = best_frac_sc > best_sc * 1.15 or (
+            float(best_frac_grid["grid_lock"]) - float(best_grid["grid_lock"]) >= 0.15
+            and abs(best_frac - best_int) >= 0.15
+        )
+        if use_frac:
+            final_bpm = round(float(best_frac), 2)
+            final_sc = best_frac_sc
+            final_grid = best_frac_grid
+            snapped = False
+        else:
+            final_bpm = float(best_int)
+            final_sc = best_sc
+            final_grid = best_grid
+            snapped = True
+
+        comb_strength = _clamp(final_sc / 0.35)
+        drift_ms = final_grid["grid_drift_ms"]
+        if drift_ms is None or float(drift_ms) <= 15.0:
+            drift_factor = 1.0
+        else:
+            drift_factor = _clamp(1.0 - (float(drift_ms) - 15.0) / 25.0, 0.25, 1.0)
+        confidence = _clamp(
+            (0.45 * comb_strength + 0.55 * float(final_grid["grid_lock"]))
+            * drift_factor
+        )
+        if drift_ms is not None and float(drift_ms) >= 30.0:
+            confidence = min(confidence, 0.30)
+        confidence = round(confidence, 3)
+
+        tempo_candidates: list[dict[str, Any]] = [
+            {
+                "bpm": final_bpm,
+                "score": round(float(final_sc), 4),
+                "grid_lock": final_grid["grid_lock"],
+            }
+        ]
+        for _rk, sc, b, g in evaluated:
+            if all(
+                abs(float(b) - float(item["bpm"])) >= 1.5 for item in tempo_candidates
+            ):
+                tempo_candidates.append(
+                    {
+                        "bpm": float(b),
+                        "score": round(float(sc), 4),
+                        "grid_lock": g["grid_lock"],
+                    }
+                )
+                if len(tempo_candidates) >= 4:
+                    break
+
+        return {
+            "bpm": final_bpm,
+            "raw_bpm": round(float(best_frac), 2),
+            "snapped": snapped,
+            "confidence": confidence,
+            "tempo_candidates": tempo_candidates,
+            "grid_lock": final_grid["grid_lock"],
+            "grid_error_ms": final_grid["grid_error_ms"],
+            "grid_drift_ms": final_grid["grid_drift_ms"],
+        }
 
     @staticmethod
     def _refine_bpm_to_integer(
@@ -1356,7 +1718,10 @@ class LoopEvaluator:
 
     @staticmethod
     def _detect_bpm_info(y: np.ndarray, sr: int) -> dict[str, Any]:
-        """Detect BPM with octave folding and integer-BPM autocorrelation refinement."""
+        """Detect BPM via global 4/4 comb search with librosa beat_track fallback."""
+        global_info = LoopEvaluator._global_comb_bpm(y, sr)
+        if global_info is not None and float(global_info.get("bpm", 0.0)) > 0:
+            return global_info
         try:
             tempo, _ = librosa.beat.beat_track(y=y, sr=sr)
             raw_bpm = (
@@ -1369,15 +1734,37 @@ class LoopEvaluator:
             elif raw_bpm > 200:
                 raw_bpm /= 2
             if not np.isfinite(raw_bpm) or raw_bpm <= 0:
-                return {"bpm": 0.0, "raw_bpm": 0.0, "snapped": False}
-            snapped_bpm, snapped = LoopEvaluator._refine_bpm_to_integer(y, sr, raw_bpm)
+                return {
+                    "bpm": 0.0,
+                    "raw_bpm": 0.0,
+                    "snapped": False,
+                    "confidence": 0.0,
+                    "tempo_candidates": [],
+                    "grid_lock": 0.0,
+                    "grid_error_ms": None,
+                    "grid_drift_ms": None,
+                }
             return {
-                "bpm": snapped_bpm,
+                "bpm": raw_bpm,
                 "raw_bpm": raw_bpm,
-                "snapped": snapped,
+                "snapped": False,
+                "confidence": 0.2,
+                "tempo_candidates": [{"bpm": round(raw_bpm, 2), "score": 0.0}],
+                "grid_lock": 0.0,
+                "grid_error_ms": None,
+                "grid_drift_ms": None,
             }
         except (RuntimeError, ValueError, librosa.ParameterError):
-            return {"bpm": 0.0, "raw_bpm": 0.0, "snapped": False}
+            return {
+                "bpm": 0.0,
+                "raw_bpm": 0.0,
+                "snapped": False,
+                "confidence": 0.0,
+                "tempo_candidates": [],
+                "grid_lock": 0.0,
+                "grid_error_ms": None,
+                "grid_drift_ms": None,
+            }
 
     @staticmethod
     def _detect_bpm(y: np.ndarray, sr: int) -> float:
