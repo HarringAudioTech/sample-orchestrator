@@ -124,12 +124,42 @@ def test_phase_b_tables_and_project_cascades(session: Session) -> None:
     assert edge.meta_data == {"ratio": 2.0}
 
     # Cascade delete from ProjectModel cleans up candidates, clusters, members, and edges
+    project_id = project.id
+    cluster_id = cluster.id
     session.delete(project)
     session.commit()
-    assert session.exec(select(models.LoopCandidateModel)).all() == []
-    assert session.exec(select(models.LoopClusterModel)).all() == []
-    assert session.exec(select(models.LoopClusterMemberModel)).all() == []
-    assert session.exec(select(models.LoopRelationEdgeModel)).all() == []
+    assert (
+        session.exec(
+            select(models.LoopCandidateModel).where(
+                models.LoopCandidateModel.project_id == project_id
+            )
+        ).all()
+        == []
+    )
+    assert (
+        session.exec(
+            select(models.LoopClusterModel).where(
+                models.LoopClusterModel.project_id == project_id
+            )
+        ).all()
+        == []
+    )
+    assert (
+        session.exec(
+            select(models.LoopClusterMemberModel).where(
+                models.LoopClusterMemberModel.cluster_id == cluster_id
+            )
+        ).all()
+        == []
+    )
+    assert (
+        session.exec(
+            select(models.LoopRelationEdgeModel).where(
+                models.LoopRelationEdgeModel.project_id == project_id
+            )
+        ).all()
+        == []
+    )
 
 
 def test_loop_candidate_protection_triggers() -> None:

@@ -1075,36 +1075,41 @@ def _parse_bpm_override(form: Any) -> float | None:
 
 
 def _guided_loop_params(form: Any, bpm: float) -> dict[str, Any]:
-    """Translate musical intent into the existing planner's second-based settings."""
+    """Translate musical intent into uncapped exhaustive loop-extraction settings."""
     bpm_override = _parse_bpm_override(form)
     effective_bpm = bpm_override if bpm_override is not None else bpm
     try:
         minimum = int(form.get("loop_min_bars", "1"))
         maximum = int(form.get("loop_max_bars", "4"))
-        count = int(form.get("loop_count", "12"))
-        score = {"explore": 0.15, "balanced": 0.3, "strict": 0.6}[
-            form.get("loop_selectivity", "balanced")
-        ]
-        silence = {"keep": 60.0, "balanced": 40.0, "strong": 25.0}[
-            form.get("loop_silence", "balanced")
-        ]
+        selectivity = str(form.get("loop_selectivity", "balanced"))
+        score = {"explore": 0.15, "balanced": 0.3, "strict": 0.6}[selectivity]
+        silence = {
+            "off": None,
+            "none": None,
+            "keep": 60.0,
+            "balanced": 40.0,
+            "strong": 25.0,
+        }[form.get("loop_silence", "off")]
         if minimum not in (1, 2, 4, 8) or maximum not in (1, 2, 4, 8):
             raise ValueError
-        if minimum > maximum or not 1 <= count <= 50:
+        if minimum > maximum:
             raise ValueError
         if not math.isfinite(effective_bpm) or effective_bpm <= 0:
             raise ValueError
     except (KeyError, TypeError, ValueError):
         raise HTTPException(status_code=422, detail="Invalid guided loop settings")
     bar_seconds = 240.0 / effective_bpm
+    bar_counts = tuple(b for b in (1, 2, 4, 8) if minimum <= b <= maximum)
     return {
         "one_shot_detection": {"enabled": False},
         "loop_detection": {
             "enabled": True,
+            "exhaustive": True,
+            "bar_counts": bar_counts,
             "min_loop_length": minimum * bar_seconds,
             "max_loop_length": maximum * bar_seconds,
-            "max_candidates": count,
             "min_score": score,
+            "reject_unclean_seams": selectivity != "explore",
             "silence_top_db": silence,
             "bpm_override": effective_bpm,
         },
@@ -1229,7 +1234,86 @@ class _PlannedSlices(list):
 
 
 def _preview_loop_plan(file_path: str, params: dict[str, Any]) -> list[dict]:
-    """Run only the planner, without rendering audio or creating samples."""
+    """Run uncapped exhaustive extraction (guided) or legacy planner (advanced)."""
+    loop_cfg = params.get("loop_detection") or {}
+    if loop_cfg.get("exhaustive"):
+        import librosa
+
+        from src.core.exhaustive_loop_extractor import (
+            ExtractionConfig,
+            extract_loops_from_audio,
+        )
+
+        y, sr = librosa.load(file_path, sr=None, mono=True)
+        min_score = float(loop_cfg.get("min_score", 0.3))
+        cfg = ExtractionConfig(
+            bar_counts=tuple(loop_cfg.get("bar_counts", (1, 2, 4))),
+            min_score=min_score,
+            run_pass2_fragments=False,
+            silence_top_db=loop_cfg.get("silence_top_db"),
+            bpm_override=loop_cfg.get("bpm_override"),
+            reject_unclean_seams=bool(loop_cfg.get("reject_unclean_seams", True)),
+        )
+        result = extract_loops_from_audio(y, int(sr), cfg)
+        ordered = sorted(
+            result.candidates,
+            key=lambda c: (not c.is_static_drone, c.overall_score),
+            reverse=True,
+        )
+        score_keys = (
+            "seam_score",
+            "musicality_score",
+            "rendered_continuity",
+            "fade_integrity",
+            "boundary_timbre",
+            "harmonic_similarity",
+            "activity_score",
+            "musical_coherence",
+            "beat_alignment",
+        )
+        slices: list[dict[str, Any]] = []
+        for idx, cand in enumerate(ordered):
+            details = cand.scores or {}
+            diag = details.get("seam_diagnostics") or {}
+            issues: list[str] = list(details.get("musical_issues") or [])
+            if not diag.get("seam_clean", True):
+                issues.extend(diag.get("seam_rejection_reasons") or [])
+            if cand.is_static_drone:
+                issues.append("Static drone")
+            loop_scores = {
+                k: float(details[k])
+                for k in score_keys
+                if isinstance(details.get(k), (int, float))
+            }
+            slices.append(
+                {
+                    "start_time": cand.start_time,
+                    "end_time": cand.end_time,
+                    "type": "loop",
+                    "metadata": {
+                        "confidence": cand.overall_score,
+                        "source": "loop_detection",
+                        "rank": idx + 1,
+                        "bpm": cand.bpm,
+                        "duration_bars": cand.duration_bars,
+                        "is_static_drone": cand.is_static_drone,
+                        "seam_score": cand.seam_score,
+                        "musicality_score": cand.musicality_score,
+                        "loop_scores": loop_scores,
+                        "musical_scores": dict(details.get("musical_scores") or {}),
+                        "issues": issues,
+                        "default_seam_settings": dict(cand.seam_settings),
+                    },
+                }
+            )
+        viable_thresh = max(min_score, 0.35)
+        excluded_zones = [
+            [c.start_time, c.start_time + 0.90 * c.duration]
+            for c in result.candidates
+            if not c.is_static_drone and c.overall_score >= viable_thresh
+        ]
+        return _PlannedSlices(slices, excluded_zones)
+
     from src.core.fragment_finder import perfect_loop_exclusion_zones
     from src.core.stages.slice_planning_stage import SlicePlanningStage
 
@@ -1527,10 +1611,10 @@ async def preview_recording_fragments(
     finder = FragmentLoopFinder(
         min_bars=min_bars,
         max_bars=max_bars,
-        max_candidates=min(loop_cfg["max_candidates"], 12),
         min_score=loop_cfg["min_score"],
         allow_marginal_stretch=allow_stretch,
         silence_top_db=loop_cfg["silence_top_db"],
+        exhaustive=True,
     )
 
     def _run_fragments():
@@ -1729,53 +1813,66 @@ def _audition_settings(form: Any, db: Session) -> dict[str, Any]:
         workflow = WORKFLOW_REGISTRY["sample_pack_workflow"](db)
         return _parse_param_overrides(form, workflow).get("4", {})
     presets: dict[str, dict[str, Any]] = {
-        "natural": {
+        "auto": {
+            "seam_strategy": "auto",
             "loop_crossfade_ms": 0.0,
             "crossfade_curve": "smoothstep",
             "crossfade_mode": "auto",
-            "seam_nudge_mode": "off",
-            "seam_search_ms": 0.0,
+            "seam_nudge_mode": "zero_crossing",
+            "seam_search_ms": 15.0,
+        },
+        "natural": {
+            "seam_strategy": "manual",
+            "loop_crossfade_ms": 0.0,
+            "crossfade_curve": "smoothstep",
+            "crossfade_mode": "auto",
+            "seam_nudge_mode": "zero_crossing",
+            "seam_search_ms": 15.0,
         },
         "smooth": {
+            "seam_strategy": "manual",
             "loop_crossfade_ms": 10.0,
             "crossfade_curve": "smoothstep",
             "crossfade_mode": "auto",
-            "seam_nudge_mode": "rigid",
-            "seam_search_ms": 10.0,
+            "seam_nudge_mode": "zero_crossing",
+            "seam_search_ms": 15.0,
         },
         "soft": {
+            "seam_strategy": "manual",
             "loop_crossfade_ms": 30.0,
             "crossfade_curve": "smoothstep",
             "crossfade_mode": "auto",
-            "seam_nudge_mode": "rigid",
-            "seam_search_ms": 10.0,
+            "seam_nudge_mode": "zero_crossing",
+            "seam_search_ms": 15.0,
         },
         "custom": {
-            "loop_crossfade_ms": 10.0,
+            "seam_strategy": "manual",
+            "loop_crossfade_ms": 0.0,
             "crossfade_curve": "smoothstep",
             "crossfade_mode": "auto",
-            "seam_nudge_mode": "rigid",
-            "seam_search_ms": 10.0,
+            "seam_nudge_mode": "zero_crossing",
+            "seam_search_ms": 15.0,
         },
     }
-    preset_name = str(form.get("loop_seam", "smooth"))
+    preset_name = str(form.get("loop_seam", "auto"))
     try:
         settings = dict(presets[preset_name])
     except KeyError:
         raise HTTPException(status_code=422, detail="Unknown seam treatment")
     try:
-        if form.get("loop_crossfade_ms") not in (None, ""):
+        if preset_name != "auto" and form.get("loop_crossfade_ms") not in (None, ""):
             settings["loop_crossfade_ms"] = float(str(form.get("loop_crossfade_ms")))
         if form.get("loop_seam_search_ms") not in (None, ""):
             settings["seam_search_ms"] = float(str(form.get("loop_seam_search_ms")))
     except ValueError:
         raise HTTPException(status_code=422, detail="Invalid seam numeric setting")
-    if form.get("loop_crossfade_curve") not in (None, ""):
-        settings["crossfade_curve"] = str(form.get("loop_crossfade_curve"))
-    if form.get("loop_crossfade_mode") not in (None, ""):
-        settings["crossfade_mode"] = str(form.get("loop_crossfade_mode"))
-    if form.get("loop_seam_nudge_mode") not in (None, ""):
-        settings["seam_nudge_mode"] = str(form.get("loop_seam_nudge_mode"))
+    if preset_name != "auto":
+        if form.get("loop_crossfade_curve") not in (None, ""):
+            settings["crossfade_curve"] = str(form.get("loop_crossfade_curve"))
+        if form.get("loop_crossfade_mode") not in (None, ""):
+            settings["crossfade_mode"] = str(form.get("loop_crossfade_mode"))
+        if form.get("loop_seam_nudge_mode") not in (None, ""):
+            settings["seam_nudge_mode"] = str(form.get("loop_seam_nudge_mode"))
     return settings
 
 

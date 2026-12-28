@@ -141,10 +141,11 @@ class TestProcessingFlow:
         expect(page.locator("#processing_mode")).to_have_value("guided")
         expect(page.locator("#loop_max_bars")).to_have_value("4")
         expect(page.locator("#preview-plan")).to_be_enabled(timeout=60000)
-        expect(page.locator("#source-waveform path")).to_have_count(1)
+        expect(page.locator("#source-waveform canvas").first).to_be_visible()
         expect(page.locator("#region-summary")).to_contain_text(
-            "excluded automatically"
+            "Searching full recording"
         )
+        expect(page.locator('#source-waveform [data-excluded="true"]')).to_have_count(0)
         page.click("#preview-plan")
         expect(page.locator("#plan-status")).to_contain_text(
             "No loops found", timeout=60000
@@ -169,10 +170,16 @@ class TestProcessingFlow:
         page.click("#preview-plan")
         expect(page.locator("#source-waveform [data-candidate]")).to_have_count(1)
         card_preview = page.locator('#planned-slices [data-loop-preview="0"]')
-        expect(card_preview.locator("path")).to_have_count(1)
+        expect(card_preview.locator("canvas").first).to_be_visible()
         seam_line = card_preview.locator('[data-seam-line="true"]')
         expect(seam_line).to_have_count(1)
-        assert abs(float(seam_line.get_attribute("x1")) - 180.0) <= 2.0
+        box = card_preview.bounding_box()
+        seam_box = seam_line.bounding_box()
+        assert box is not None and seam_box is not None
+        assert (
+            abs((seam_box["x"] + seam_box["width"] / 2) - (box["x"] + box["width"] / 2))
+            <= 6.0
+        )
         page.get_by_role("button", name="Audition loop 1").click()
         transport = page.locator("#loop-transport")
         expect(transport).to_have_attribute("data-looping", "true", timeout=30000)
@@ -182,9 +189,9 @@ class TestProcessingFlow:
         assert page.evaluate(
             "window.actualLoopSources.length === 1 && window.actualLoopSources[0].loop && !window.actualLoopSources[0].actualEnded && window.actualLoopSources[0].loopEnd === window.actualLoopSources[0].buffer.duration"
         )
-        expect(page.locator("#rendered-seam polyline")).to_have_count(1)
+        expect(page.locator("#rendered-seam canvas").first).to_be_visible()
         expect(card_preview).to_have_attribute("data-source", "rendered")
-        expect(card_preview.locator("path")).to_have_count(1)
+        expect(card_preview.locator("canvas").first).to_be_visible()
         expect(card_preview.locator('[data-seam-line="true"]')).to_have_count(1)
         expect(page.locator("#planned-slices")).to_contain_text("Test seam warning")
         first_token = transport.get_attribute("data-render-token")
@@ -345,14 +352,15 @@ class TestProcessingFlow:
         page.click("#preview-plan")
         expect(page.locator("#planned-slices [data-seam-badge]")).to_have_count(2)
 
-        # Audition Loop 1 and change its seam to natural (raw exact, 0ms, no nudge).
+        # Audition Loop 1 and change its seam to smooth (10 ms smoothstep).
         page.get_by_role("button", name="Audition loop 1").click()
         transport = page.locator("#loop-transport")
         expect(transport).to_have_attribute("data-looping", "true", timeout=30000)
-        expect(page.locator("#full-loop-waveform path")).to_have_count(1)
-        page.select_option("#loop-seam", "natural")
-        expect(page.locator('[data-seam-badge="0"]')).to_contain_text("Raw")
-        expect(page.locator('[data-seam-badge="1"]')).to_contain_text("10ms")
+        expect(page.locator("#full-loop-waveform canvas").first).to_be_visible()
+        expect(page.locator("#loop-seam")).to_have_value("auto")
+        page.select_option("#loop-seam", "smooth")
+        expect(page.locator('[data-seam-badge="0"]')).to_contain_text("10ms")
+        expect(page.locator('[data-seam-badge="1"]')).to_contain_text("Auto")
 
         # Seam zoom updates magnifier mode attribute.
         page.locator('[data-seam-zoom="5"]').click()
@@ -372,10 +380,10 @@ class TestProcessingFlow:
             page.locator("#score-breakdown-body [data-heuristic-row]")
         ).to_have_count(3)
 
-        # Switching to Loop 2 keeps Loop 2's own default seam settings.
+        # Switching to Loop 2 keeps Loop 2's own default auto seam settings.
         page.get_by_role("button", name="Audition loop 2").click()
         expect(transport).to_have_attribute("data-looping", "true", timeout=30000)
-        expect(page.locator("#loop-seam")).to_have_value("smooth")
+        expect(page.locator("#loop-seam")).to_have_value("auto")
         expect(page.locator("#per-loop-seam-badge")).to_contain_text("Loop 2 only")
 
         # BPM override button doubles tempo and invalidates current plan.
@@ -527,8 +535,8 @@ class TestProcessingFlow:
         expect(page.locator("#planned-slices")).to_contain_text("fractional repeat")
         expect(page.locator("#planned-slices")).to_contain_text("stretch +3.0%")
         expect(
-            page.locator('#planned-slices [data-loop-preview="1"] path')
-        ).to_have_count(1)
+            page.locator('#planned-slices [data-loop-preview="1"] canvas').first
+        ).to_be_visible()
 
 
 class TestConditionalUI:

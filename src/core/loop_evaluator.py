@@ -1098,7 +1098,33 @@ class LoopEvaluator:
         join_step = float(audio[0] - audio[-1])
         value_error = (join_step - (start_slope + end_slope) / 2) / amplitude_scale
         slope_error = (start_slope - end_slope) / slope_scale
-        return float(1.0 / (1.0 + 16 * value_error**2 + slope_error**2))
+        macro_penalty = 0.0
+        w = max(4, min(int(round(0.00012 * sr)), 6))
+        if len(audio) >= 2 * w:
+            t = np.arange(w, dtype=np.float64) - 0.5 * (w - 1)
+            kernel = t / float(np.dot(t, t))
+            head_macro = float(np.dot(audio[:w], kernel))
+            tail_macro = float(np.dot(audio[-w:], kernel))
+            macro_parts: list[np.ndarray] = []
+            if window >= w:
+                macro_parts.append(np.correlate(audio[:window], kernel, mode="valid"))
+                macro_parts.append(np.correlate(audio[-window:], kernel, mode="valid"))
+            if macro_parts:
+                all_macro = np.concatenate(macro_parts)
+                macro_scale = max(
+                    float(np.sqrt(np.mean(all_macro**2))), slope_scale * 0.5, 1e-8
+                )
+            else:
+                macro_scale = max(slope_scale * 0.5, 1e-8)
+            macro_slope_error = (head_macro - tail_macro) / macro_scale
+            if head_macro * tail_macro < 0.0:
+                macro_penalty = 4.0 * macro_slope_error**2
+            else:
+                excess = max(0.0, abs(macro_slope_error) - 0.35)
+                macro_penalty = 0.5 * excess**2
+        return float(
+            1.0 / (1.0 + 16.0 * value_error**2 + slope_error**2 + macro_penalty)
+        )
 
     def _score_rms_consistency(
         self,
