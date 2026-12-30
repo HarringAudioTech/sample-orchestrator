@@ -3,9 +3,12 @@ UI routes for the Sample Orchestrator using FastAPI and SQLModel.
 """
 
 import asyncio
+import contextlib
 import json
 import logging
 import math
+import tempfile
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -20,7 +23,13 @@ from fastapi import (
     status,
 )
 from fastapi import File as FastAPIFile
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+)
 from fastapi.templating import Jinja2Templates
 from sqlmodel import Session, select
 
@@ -313,10 +322,14 @@ async def chunk_recording_submit(
     pad_seconds: float = Form(0.25),
     fixed_threshold_db: str | None = Form(None),
     replace_existing: bool = Form(True),
+    materialize_wavs: bool = Form(False),
+    force_replace_all: bool = Form(False),
+    confirmation_token: str | None = Form(None),
     db: Session = Depends(get_db),
 ):
     """Queue an async silence-based passage chunking job for an uploaded recording."""
     from src.core.chunking_jobs import enqueue_chunking_job
+    from src.core.preservation_service import PreservationConflictError
 
     recording = _preview_recording(db, project_id, recording_id)
     config = _parse_chunking_config(
@@ -327,7 +340,21 @@ async def chunk_recording_submit(
     )
     try:
         job = enqueue_chunking_job(
-            db, recording, config, replace_existing=replace_existing
+            db,
+            recording,
+            config,
+            replace_existing=replace_existing,
+            materialize_wavs=materialize_wavs,
+            force_replace_all=force_replace_all,
+            confirmation_token=confirmation_token,
+        )
+    except PreservationConflictError as exc:
+        return JSONResponse(
+            status_code=status.HTTP_409_CONFLICT,
+            content={
+                "detail": exc.impact.summary_message,
+                "impact": exc.impact.to_dict(),
+            },
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
@@ -444,6 +471,7 @@ def project_job_status(
                     "source_start_time": chunk.source_start_time,
                     "source_end_time": chunk.source_end_time,
                     "duration": chunk.duration,
+                    "is_materialized": chunk.is_materialized,
                     "bpm": meta.get("detected_bpm"),
                     "rms_db": meta.get("rms_db"),
                     "sample_count": sample_count,
@@ -482,6 +510,81 @@ def project_job_status(
         "error_message": job.error_message,
         "chunks": chunks_payload,
     }
+
+
+@ui_router.post(
+    "/projects/{project_id}/recordings/{recording_id}/preflight-impact",
+    name="recording_preflight_impact",
+)
+def recording_preflight_impact(
+    project_id: int,
+    recording_id: int,
+    action: str = Form("rechunk"),
+    force_replace_all: bool = Form(False),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    """Return an itemized preservation impact report before a destructive re-run."""
+    from src.core.preservation_service import (
+        analyze_passage_reextract_impact,
+        analyze_upload_rechunk_impact,
+    )
+
+    recording = _preview_recording(db, project_id, recording_id)
+    if action == "rechunk":
+        if recording.recording_role != "upload":
+            raise HTTPException(
+                status_code=422, detail="Preflight rechunk requires a parent upload"
+            )
+        impact = analyze_upload_rechunk_impact(
+            db, recording.id, force_replace_all=force_replace_all
+        )
+    elif action == "reextract":
+        impact = analyze_passage_reextract_impact(
+            db, recording.id, force_replace_all=force_replace_all
+        )
+    else:
+        raise HTTPException(
+            status_code=422, detail=f"Unknown preflight action: {action}"
+        )
+    return impact.to_dict()
+
+
+@ui_router.post(
+    "/projects/{project_id}/recordings/{recording_id}/materialize-passages",
+    name="materialize_recording_passages",
+)
+def materialize_recording_passages(
+    project_id: int,
+    recording_id: int,
+    request: Request,
+    passage_ids: list[int] | None = Form(None),
+    db: Session = Depends(get_db),
+):
+    """Explicitly write standalone WAV files for virtual passages of an upload."""
+    from src.core.chunking_jobs import materialize_upload_passages
+
+    recording = _preview_recording(db, project_id, recording_id)
+    try:
+        result = materialize_upload_passages(db, recording, passage_ids=passage_ids)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+    accept = request.headers.get("accept", "")
+    if (
+        accept.startswith("application/json")
+        or request.headers.get("x-requested-with") == "fetch"
+    ):
+        return result
+    return RedirectResponse(
+        url=str(
+            request.url_for(
+                "view_recording", project_id=project_id, recording_id=recording_id
+            )
+        ),
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
 
 
 @ui_router.get("/projects/{project_id}/loop_generation", response_class=HTMLResponse)
@@ -1008,7 +1111,50 @@ def _guided_loop_params(form: Any, bpm: float) -> dict[str, Any]:
     }
 
 
-def _source_overview(file_path: str) -> dict[str, Any]:
+def _load_audio_or_span(
+    file_path: str,
+    span_offset_sec: float = 0.0,
+    span_end_sec: float | None = None,
+):
+    """Load full file via librosa or fast-seek a virtual span window."""
+    if span_offset_sec > 0.0 or span_end_sec is not None:
+        from src.core.audio_span import read_audio_span
+
+        return read_audio_span(
+            file_path,
+            start_sec=span_offset_sec,
+            end_sec=span_end_sec,
+            target_sr=None,
+            mono=True,
+        )
+    import librosa
+
+    return librosa.load(file_path, sr=None, mono=True)
+
+
+@contextlib.contextmanager
+def _span_as_source_path(span: Any) -> Iterator[str]:
+    """Yield a readable file path, materializing a transient WAV only for virtual spans."""
+    if not span.is_virtual:
+        yield span.source_path
+        return
+    from src.core.audio_span import render_span_wav_bytes
+
+    raw_bytes = render_span_wav_bytes(span.source_path, span.start_sec, span.end_sec)
+    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+        tmp.write(raw_bytes)
+        tmp_path = tmp.name
+    try:
+        yield tmp_path
+    finally:
+        Path(tmp_path).unlink(missing_ok=True)
+
+
+def _source_overview(
+    file_path: str,
+    span_offset_sec: float = 0.0,
+    span_end_sec: float | None = None,
+) -> dict[str, Any]:
     """Read source waveform and RMS at the planner's native analysis rate."""
     import audioread
     import librosa
@@ -1017,7 +1163,7 @@ def _source_overview(file_path: str) -> dict[str, Any]:
     from src.core.loop_evaluator import LoopEvaluator
 
     try:
-        audio, sr = librosa.load(file_path, sr=None, mono=True)
+        audio, sr = _load_audio_or_span(file_path, span_offset_sec, span_end_sec)
         if not len(audio) or not np.isfinite(audio).all():
             raise ValueError("Empty or non-finite audio")
         rms = librosa.feature.rms(y=audio)[0]
@@ -1118,7 +1264,11 @@ def _preview_loop_plan(file_path: str, params: dict[str, Any]) -> list[dict]:
 
 
 def _attach_loop_waveforms(
-    file_path: str, slices: list[dict[str, Any]], bins: int = 240
+    file_path: str,
+    slices: list[dict[str, Any]],
+    bins: int = 240,
+    span_offset_sec: float = 0.0,
+    span_end_sec: float | None = None,
 ) -> list[dict[str, Any]]:
     """Attach downsampled min/max waveform bins for each planned loop without mutating it."""
     if not slices:
@@ -1126,11 +1276,10 @@ def _attach_loop_waveforms(
     if not any("start_time" in item and "end_time" in item for item in slices):
         return [dict(item) for item in slices]
     import audioread
-    import librosa
     import numpy as np
 
     try:
-        audio, sr = librosa.load(file_path, sr=None, mono=True)
+        audio, sr = _load_audio_or_span(file_path, span_offset_sec, span_end_sec)
     except (OSError, RuntimeError, ValueError, EOFError, audioread.DecodeError):
         return [dict(item) for item in slices]
     enriched: list[dict[str, Any]] = []
@@ -1168,26 +1317,65 @@ def _attach_loop_waveforms(
     return enriched
 
 
-def _preview_recording(
-    db: Session, project_id: int, recording_id: int
-) -> RecordingModel:
-    """Resolve the source from the database, never from a client-supplied path."""
+def _preview_recording_with_span(db: Session, project_id: int, recording_id: int):
+    """Resolve a recording and its backing audio span (materialized or virtual)."""
+    from src.core.audio_span import resolve_recording_span
+
     project = db.get(ProjectModel, project_id)
     recording = db.get(RecordingModel, recording_id)
     if not project or not recording or recording.project_id != project_id:
         raise HTTPException(status_code=404, detail="Recording not found")
-    if not Path(recording.file_path).is_file():
+    try:
+        span = resolve_recording_span(db, recording)
+    except FileNotFoundError:
         raise HTTPException(status_code=404, detail="Source audio not found")
+    return recording, span
+
+
+def _preview_recording(
+    db: Session, project_id: int, recording_id: int
+) -> RecordingModel:
+    """Resolve the source from the database, never from a client-supplied path."""
+    recording, _ = _preview_recording_with_span(db, project_id, recording_id)
     return recording
 
 
 @ui_router.get("/projects/{project_id}/recordings/{recording_id}/source")
 def recording_source_audio(
-    project_id: int, recording_id: int, db: Session = Depends(get_db)
-) -> FileResponse:
-    """Stream the original recording for non-destructive auditioning."""
-    recording = _preview_recording(db, project_id, recording_id)
-    return FileResponse(recording.file_path)
+    project_id: int,
+    recording_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+) -> Response:
+    """Stream the original recording or a frame-exact WAV slice for virtual passages."""
+    from src.core.audio_span import parse_byte_range, render_span_wav_bytes
+
+    _, span = _preview_recording_with_span(db, project_id, recording_id)
+    if not span.is_virtual:
+        return FileResponse(span.source_path)
+
+    wav_bytes = render_span_wav_bytes(span.source_path, span.start_sec, span.end_sec)
+    total = len(wav_bytes)
+    range_header = request.headers.get("range")
+    parsed_range = parse_byte_range(range_header, total)
+    if parsed_range is not None:
+        start_b, end_b = parsed_range
+        return Response(
+            content=wav_bytes[start_b : end_b + 1],
+            status_code=status.HTTP_206_PARTIAL_CONTENT,
+            media_type="audio/wav",
+            headers={
+                "Accept-Ranges": "bytes",
+                "Content-Range": f"bytes {start_b}-{end_b}/{total}",
+                "Content-Length": str(end_b - start_b + 1),
+            },
+        )
+    return Response(
+        content=wav_bytes,
+        status_code=status.HTTP_200_OK,
+        media_type="audio/wav",
+        headers={"Accept-Ranges": "bytes", "Content-Length": str(total)},
+    )
 
 
 @ui_router.get("/projects/{project_id}/recordings/{recording_id}/overview")
@@ -1195,8 +1383,12 @@ async def recording_source_overview(
     project_id: int, recording_id: int, db: Session = Depends(get_db)
 ) -> dict[str, Any]:
     """Analyze the source before planning so settings have visual context."""
-    recording = _preview_recording(db, project_id, recording_id)
-    return await asyncio.to_thread(_source_overview, recording.file_path)
+    _, span = _preview_recording_with_span(db, project_id, recording_id)
+    if span.is_virtual:
+        return await asyncio.to_thread(
+            _source_overview, span.source_path, span.start_sec, span.end_sec
+        )
+    return await asyncio.to_thread(_source_overview, span.source_path)
 
 
 @ui_router.post("/projects/{project_id}/recordings/{recording_id}/plan")
@@ -1209,9 +1401,15 @@ async def preview_recording_plan(
     """Return proposed loops for review without running the rendering workflow."""
     from src.ui.loop_audition import store_plan
 
-    recording = _preview_recording(db, project_id, recording_id)
+    recording, span = _preview_recording_with_span(db, project_id, recording_id)
     form = await request.form()
-    overview = await asyncio.to_thread(_source_overview, recording.file_path)
+    overview = (
+        await asyncio.to_thread(
+            _source_overview, span.source_path, span.start_sec, span.end_sec
+        )
+        if span.is_virtual
+        else await asyncio.to_thread(_source_overview, span.source_path)
+    )
     if form.get("processing_mode") == "advanced":
         workflow_cls = WORKFLOW_REGISTRY["sample_pack_workflow"]
         workflow = workflow_cls(db)
@@ -1221,11 +1419,12 @@ async def preview_recording_plan(
     else:
         params = _guided_loop_params(form, overview["bpm"])
         effective_bpm = params["loop_detection"]["bpm_override"]
-    slices = (
-        await asyncio.to_thread(_preview_loop_plan, recording.file_path, params)
-        if not overview.get("silent")
-        else []
-    )
+
+    def _run_plan() -> list[dict]:
+        with _span_as_source_path(span) as src_path:
+            return _preview_loop_plan(src_path, params)
+
+    slices = await asyncio.to_thread(_run_plan) if not overview.get("silent") else []
     excluded_zones = getattr(slices, "excluded_start_zones", None)
     if excluded_zones is None:
         excluded_zones = [
@@ -1241,16 +1440,34 @@ async def preview_recording_plan(
         ]
     plan_token = (
         await asyncio.to_thread(
-            store_plan, recording, slices, excluded_start_zones=excluded_zones
+            store_plan,
+            recording,
+            slices,
+            excluded_start_zones=excluded_zones,
+            source_path=span.source_path,
+            span_offset_sec=span.start_sec,
+            span_end_sec=span.end_sec,
         )
         if not overview.get("silent")
         else None
     )
-    response_slices = (
-        await asyncio.to_thread(_attach_loop_waveforms, recording.file_path, slices)
-        if slices
-        else []
-    )
+    if slices:
+        response_slices = (
+            await asyncio.to_thread(
+                _attach_loop_waveforms,
+                span.source_path,
+                slices,
+                240,
+                span.start_sec,
+                span.end_sec,
+            )
+            if span.is_virtual
+            else await asyncio.to_thread(
+                _attach_loop_waveforms, span.source_path, slices
+            )
+        )
+    else:
+        response_slices = []
     return {
         "slices": response_slices,
         "plan_token": plan_token,
@@ -1272,7 +1489,7 @@ async def preview_recording_fragments(
     from src.core.fragment_finder import FragmentLoopFinder
     from src.ui.loop_audition import load_plan, store_plan
 
-    recording = _preview_recording(db, project_id, recording_id)
+    recording, span = _preview_recording_with_span(db, project_id, recording_id)
     form = await request.form()
     plan_token = str(form.get("plan_token") or "")
     if not plan_token:
@@ -1280,11 +1497,19 @@ async def preview_recording_fragments(
             status_code=422, detail="Run Find loops before searching for fragments"
         )
     try:
-        plan = await asyncio.to_thread(load_plan, recording, plan_token)
+        plan = await asyncio.to_thread(
+            load_plan, recording, plan_token, source_path=span.source_path
+        )
     except (OSError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc))
 
-    overview = await asyncio.to_thread(_source_overview, recording.file_path)
+    overview = (
+        await asyncio.to_thread(
+            _source_overview, span.source_path, span.start_sec, span.end_sec
+        )
+        if span.is_virtual
+        else await asyncio.to_thread(_source_overview, span.source_path)
+    )
     if overview.get("silent"):
         return {"fragments": [], "plan_token": plan_token, "excluded_zone_count": 0}
 
@@ -1307,12 +1532,12 @@ async def preview_recording_fragments(
         allow_marginal_stretch=allow_stretch,
         silence_top_db=loop_cfg["silence_top_db"],
     )
-    found, _ = await asyncio.to_thread(
-        finder.evaluate_file,
-        recording.file_path,
-        effective_bpm,
-        excluded_zones,
-    )
+
+    def _run_fragments():
+        with _span_as_source_path(span) as src_path:
+            return finder.evaluate_file(src_path, effective_bpm, excluded_zones)
+
+    found, _ = await asyncio.to_thread(_run_fragments)
 
     fragment_slices: list[dict[str, Any]] = []
     for sc in found:
@@ -1348,14 +1573,27 @@ async def preview_recording_fragments(
         recording,
         combined,
         excluded_start_zones=[list(z) for z in excluded_zones],
+        source_path=span.source_path,
+        span_offset_sec=span.start_sec,
+        span_end_sec=span.end_sec,
     )
-    response_fragments = (
-        await asyncio.to_thread(
-            _attach_loop_waveforms, recording.file_path, fragment_slices
+    if fragment_slices:
+        response_fragments = (
+            await asyncio.to_thread(
+                _attach_loop_waveforms,
+                span.source_path,
+                fragment_slices,
+                240,
+                span.start_sec,
+                span.end_sec,
+            )
+            if span.is_virtual
+            else await asyncio.to_thread(
+                _attach_loop_waveforms, span.source_path, fragment_slices
+            )
         )
-        if fragment_slices
-        else []
-    )
+    else:
+        response_fragments = []
     return {
         "fragments": response_fragments,
         "plan_token": new_plan_token,
@@ -1363,7 +1601,13 @@ async def preview_recording_fragments(
     }
 
 
-def _waveform_window(file_path: str, start: float, end: float) -> dict[str, Any]:
+def _waveform_window(
+    file_path: str,
+    start: float,
+    end: float,
+    span_offset_sec: float = 0.0,
+    span_end_sec: float | None = None,
+) -> dict[str, Any]:
     """Read actual source detail for a zoomed timeline, not enlarged overview pixels."""
     import librosa
     import numpy as np
@@ -1372,9 +1616,22 @@ def _waveform_window(file_path: str, start: float, end: float) -> dict[str, Any]
         0 <= start < end and end - start <= 3600
     ):
         raise ValueError("Invalid waveform window")
-    audio, sr = librosa.load(
-        file_path, sr=None, mono=True, offset=start, duration=end - start
-    )
+    if span_offset_sec > 0.0 or span_end_sec is not None:
+        from src.core.audio_span import read_audio_span
+
+        abs_start = span_offset_sec + start
+        abs_end = span_offset_sec + end
+        if span_end_sec is not None:
+            abs_end = min(abs_end, span_end_sec)
+        if abs_end <= abs_start:
+            raise ValueError("Waveform window is outside the recording")
+        audio, sr = read_audio_span(
+            file_path, start_sec=abs_start, end_sec=abs_end, target_sr=None, mono=True
+        )
+    else:
+        audio, sr = librosa.load(
+            file_path, sr=None, mono=True, offset=start, duration=end - start
+        )
     if not len(audio):
         raise ValueError("Waveform window is outside the recording")
     return {
@@ -1396,18 +1653,29 @@ async def recording_waveform_window(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Supply source-resolution waveform detail when navigating the timeline."""
-    recording = _preview_recording(db, project_id, recording_id)
+    _, span = _preview_recording_with_span(db, project_id, recording_id)
     try:
-        return await asyncio.to_thread(
-            _waveform_window, recording.file_path, start, end
-        )
+        if span.is_virtual:
+            return await asyncio.to_thread(
+                _waveform_window,
+                span.source_path,
+                start,
+                end,
+                span.start_sec,
+                span.end_sec,
+            )
+        return await asyncio.to_thread(_waveform_window, span.source_path, start, end)
     except (OSError, RuntimeError, ValueError):
         raise HTTPException(status_code=422, detail="Unable to read waveform window")
 
 
-def _source_regions(file_path: str, threshold: float | None) -> list[list[float]]:
+def _source_regions(
+    file_path: str,
+    threshold: float | None,
+    span_offset_sec: float = 0.0,
+    span_end_sec: float | None = None,
+) -> list[list[float]]:
     """Expose the planner's exact active source intervals for advanced settings."""
-    import librosa
     import numpy as np
 
     from src.core.loop_evaluator import LoopEvaluator
@@ -1416,7 +1684,7 @@ def _source_regions(file_path: str, threshold: float | None) -> list[list[float]
         not math.isfinite(threshold) or not 0 <= threshold <= 120
     ):
         raise ValueError("Silence threshold must be between 0 and 120 dB")
-    audio, sr = librosa.load(file_path, sr=None, mono=True)
+    audio, sr = _load_audio_or_span(file_path, span_offset_sec, span_end_sec)
     if not len(audio) or float(np.max(np.abs(audio))) < 1e-8:
         return []
     return [
@@ -1434,11 +1702,22 @@ async def recording_active_regions(
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     """Show actual planner exclusions instead of making the user interpret thresholds."""
-    recording = _preview_recording(db, project_id, recording_id)
+    _, span = _preview_recording_with_span(db, project_id, recording_id)
     try:
-        regions = await asyncio.to_thread(
-            _source_regions, recording.file_path, top_db if enabled else None
-        )
+        if span.is_virtual:
+            regions = await asyncio.to_thread(
+                _source_regions,
+                span.source_path,
+                top_db if enabled else None,
+                span.start_sec,
+                span.end_sec,
+            )
+        else:
+            regions = await asyncio.to_thread(
+                _source_regions,
+                span.source_path,
+                top_db if enabled else None,
+            )
     except (OSError, RuntimeError, ValueError):
         raise HTTPException(status_code=422, detail="Unable to analyze quiet passages")
     return {"regions": regions}
@@ -1510,13 +1789,13 @@ async def render_recording_audition(
     """Render the actual export artifact for continuous loop audition."""
     from src.ui.loop_audition import render_audition
 
-    recording = _preview_recording(db, project_id, recording_id)
+    _, span = _preview_recording_with_span(db, project_id, recording_id)
     form = await request.form()
     settings = _audition_settings(form, db)
     try:
         manifest = await asyncio.to_thread(
             render_audition,
-            recording.file_path,
+            span.source_path,
             project_id,
             recording_id,
             float(form.get("start", "")),
@@ -1524,6 +1803,8 @@ async def render_recording_audition(
             settings,
             form.get("plan_token") or None,
             int(form.get("candidate_index", "0")),
+            span.start_sec,
+            span.end_sec,
         )
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc))
@@ -1551,9 +1832,9 @@ def recording_audition_audio(
     """Stream only a rendered WAV owned by this source recording."""
     from src.ui.loop_audition import audition_asset
 
-    recording = _preview_recording(db, project_id, recording_id)
+    recording, span = _preview_recording_with_span(db, project_id, recording_id)
     try:
-        path, _ = audition_asset(recording, token)
+        path, _ = audition_asset(recording, token, source_path=span.source_path)
     except (OSError, ValueError):
         raise HTTPException(
             status_code=404, detail="Audition unavailable; render it again"
@@ -1574,9 +1855,15 @@ async def recording_audition_seam_data(
     """Return raw vs rendered seam waveform data and diagnostics for one audition."""
     from src.ui.loop_audition import seam_comparison_data
 
-    recording = _preview_recording(db, project_id, recording_id)
+    recording, span = _preview_recording_with_span(db, project_id, recording_id)
     try:
-        return await asyncio.to_thread(seam_comparison_data, recording, token, half_ms)
+        return await asyncio.to_thread(
+            seam_comparison_data,
+            recording,
+            token,
+            half_ms,
+            source_path=span.source_path,
+        )
     except FileNotFoundError:
         raise HTTPException(
             status_code=404, detail="Audition unavailable; render it again"

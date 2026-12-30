@@ -14,8 +14,27 @@ from typing import Any
 
 from sqlmodel import Session, select
 
-from src.core.passage_chunker import ChunkingConfig, detect_passages, write_passage_wav
-from src.database.models import ProcessingJobModel, RecordingModel, SampleModel
+from src.core.audio_span import analyze_passage_span
+from src.core.passage_chunker import (
+    ChunkingConfig,
+    DetectedPassage,
+    detect_passages,
+    write_passage_wav,
+)
+from src.core.preservation_service import (
+    PreservationConflictError,
+    analyze_upload_rechunk_impact,
+    is_passage_protected,
+    verify_confirmation_token,
+)
+from src.database.models import (
+    LoopCandidateModel,
+    LoopClusterMemberModel,
+    LoopClusterModel,
+    LoopRelationEdgeModel,
+    ProcessingJobModel,
+    RecordingModel,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -51,12 +70,22 @@ def enqueue_chunking_job(
     config: ChunkingConfig,
     replace_existing: bool = True,
     run_sync: bool = False,
+    materialize_wavs: bool = False,
+    force_replace_all: bool = False,
+    confirmation_token: str | None = None,
 ) -> ProcessingJobModel:
     """Create and schedule a silence-chunking job for an uploaded recording."""
     if recording.recording_role != "upload":
         raise ValueError("Cannot chunk a derived passage chunk")
     if not Path(recording.file_path).is_file():
         raise FileNotFoundError(f"Recording file not found: {recording.file_path}")
+
+    if replace_existing and force_replace_all and recording.id is not None:
+        impact = analyze_upload_rechunk_impact(db, recording.id, force_replace_all=True)
+        if impact.has_at_risk_work and not verify_confirmation_token(
+            impact, confirmation_token
+        ):
+            raise PreservationConflictError(impact)
 
     active_job = db.exec(
         select(ProcessingJobModel)
@@ -70,11 +99,17 @@ def enqueue_chunking_job(
     if active_job is not None:
         return active_job
 
-    params = {**dataclasses.asdict(config), "replace_existing": replace_existing}
+    params = {
+        **dataclasses.asdict(config),
+        "replace_existing": replace_existing,
+        "materialize_wavs": materialize_wavs,
+        "force_replace_all": force_replace_all,
+    }
     job = ProcessingJobModel(
         project_id=recording.project_id,
         recording_id=recording.id,
         job_type="silence_chunking",
+        stage_name="silence_chunking",
         status="queued",
         progress=0.0,
         message="Queued for silence-based passage chunking",
@@ -138,6 +173,8 @@ def execute_chunking_job(job_id: int, bind: Any) -> None:
             project_id = parent.project_id
             raw_params = job.params
             replace_existing = bool(raw_params.pop("replace_existing", True))
+            materialize_wavs = bool(raw_params.pop("materialize_wavs", False))
+            force_replace_all = bool(raw_params.pop("force_replace_all", False))
             config = ChunkingConfig(**raw_params)
 
             job.status = "running"
@@ -173,20 +210,68 @@ def execute_chunking_job(job_id: int, bind: Any) -> None:
                     )
                 ).all()
                 for chunk in existing_chunks:
-                    has_samples = (
-                        session.exec(
-                            select(SampleModel.id).where(
-                                SampleModel.recording_id == chunk.id
-                            )
-                        ).first()
-                        is not None
+                    if chunk.id is None:
+                        continue
+                    has_exported_sample = False
+                    if force_replace_all:
+                        from src.database.models import SampleModel
+
+                        has_exported_sample = (
+                            session.exec(
+                                select(SampleModel.id).where(
+                                    SampleModel.recording_id == chunk.id
+                                )
+                            ).first()
+                            is not None
+                        )
+                    should_preserve = (
+                        has_exported_sample
+                        if force_replace_all
+                        else is_passage_protected(session, chunk.id)
                     )
-                    if has_samples:
+                    if should_preserve:
                         preserved_count += 1
-                    else:
-                        if chunk.file_path:
-                            Path(chunk.file_path).unlink(missing_ok=True)
-                        session.delete(chunk)
+                        continue
+                    # Remove unexported candidates/edges/cluster memberships tied to this chunk.
+                    chunk_candidates = session.exec(
+                        select(LoopCandidateModel).where(
+                            LoopCandidateModel.passage_recording_id == chunk.id
+                        )
+                    ).all()
+                    cand_ids = [c.id for c in chunk_candidates if c.id is not None]
+                    if cand_ids:
+                        for member in session.exec(
+                            select(LoopClusterMemberModel).where(
+                                LoopClusterMemberModel.candidate_id.in_(cand_ids)
+                            )
+                        ).all():
+                            session.delete(member)
+                        for edge in session.exec(
+                            select(LoopRelationEdgeModel).where(
+                                (
+                                    LoopRelationEdgeModel.source_candidate_id.in_(
+                                        cand_ids
+                                    )
+                                )
+                                | (
+                                    LoopRelationEdgeModel.target_candidate_id.in_(
+                                        cand_ids
+                                    )
+                                )
+                            )
+                        ).all():
+                            session.delete(edge)
+                        for cluster in session.exec(
+                            select(LoopClusterModel).where(
+                                LoopClusterModel.passage_recording_id == chunk.id
+                            )
+                        ).all():
+                            session.delete(cluster)
+                        for cand in chunk_candidates:
+                            session.delete(cand)
+                    if chunk.is_materialized and chunk.file_path:
+                        Path(chunk.file_path).unlink(missing_ok=True)
+                    session.delete(chunk)
                 session.commit()
 
         base_result: dict[str, Any] = {
@@ -215,6 +300,7 @@ def execute_chunking_job(job_id: int, bind: Any) -> None:
             "chunk_ids": [],
             "chunk_count": 0,
             "preserved_count": preserved_count,
+            "materialized": materialize_wavs,
             "silent": detection.silent,
             "single_continuous": detection.single_continuous,
         }
@@ -257,8 +343,13 @@ def execute_chunking_job(job_id: int, bind: Any) -> None:
             job = session.get(ProcessingJobModel, job_id)
             if job is not None:
                 job.progress = 0.30
+                action_label = (
+                    "extracting WAV files…"
+                    if materialize_wavs
+                    else "creating virtual passage spans…"
+                )
                 job.message = (
-                    f"Found {len(detection.passages)} passages — extracting WAV files…"
+                    f"Found {len(detection.passages)} passages — {action_label}"
                 )
                 job.result_json = json.dumps(base_result)
                 session.add(job)
@@ -270,8 +361,19 @@ def execute_chunking_job(job_id: int, bind: Any) -> None:
         chunk_ids: list[int] = []
         total_passages = len(detection.passages)
         for i, passage in enumerate(detection.passages, start=1):
-            dest_path = chunk_dir / f"chunk_{passage.index:03d}.wav"
-            info = write_passage_wav(parent_path, passage, dest_path)
+            if materialize_wavs:
+                dest_path = chunk_dir / f"chunk_{passage.index:03d}.wav"
+                info = write_passage_wav(parent_path, passage, dest_path)
+                child_file_path = str(dest_path)
+                bpm_val = float(info["detected_bpm"])
+                snapped_val = bool(info["bpm_snapped"])
+                bpm_confidence = 0.85 if (snapped_val and bpm_val > 0) else 0.25
+                needs_bpm_review = not (snapped_val and bpm_val > 0)
+            else:
+                info = analyze_passage_span(parent_path, passage)
+                child_file_path = ""
+                bpm_confidence = float(info["bpm_confidence"])
+                needs_bpm_review = bool(info["needs_bpm_review"])
             meta = {
                 "provenance": {
                     "parent_recording_id": parent_id,
@@ -287,6 +389,8 @@ def execute_chunking_job(job_id: int, bind: Any) -> None:
                 "detected_bpm": info["detected_bpm"],
                 "raw_bpm": info["raw_bpm"],
                 "bpm_snapped": info["bpm_snapped"],
+                "bpm_confidence": bpm_confidence,
+                "needs_bpm_review": needs_bpm_review,
                 "rms_db": passage.rms_db,
                 "peak_db": passage.peak_db,
             }
@@ -297,9 +401,14 @@ def execute_chunking_job(job_id: int, bind: Any) -> None:
                     chunk_index=passage.index,
                     source_start_time=passage.active_start,
                     source_end_time=passage.active_end,
+                    padded_start_time=passage.padded_start,
+                    padded_end_time=passage.padded_end,
                     recording_role="passage_chunk",
+                    is_materialized=materialize_wavs,
+                    bpm_confidence=bpm_confidence,
+                    needs_bpm_review=needs_bpm_review,
                     name=f"{parent_name} — Passage {passage.index:02d}",
-                    file_path=str(dest_path),
+                    file_path=child_file_path,
                     file_size_bytes=info["file_size_bytes"],
                     duration=info["duration"],
                     sample_rate=info["sample_rate"],
@@ -317,8 +426,9 @@ def execute_chunking_job(job_id: int, bind: Any) -> None:
                 job = session.get(ProcessingJobModel, job_id)
                 if job is not None:
                     job.progress = 0.30 + 0.70 * (i / total_passages)
+                    verb = "Extracted" if materialize_wavs else "Indexed"
                     job.message = (
-                        f"Extracted passage {i}/{total_passages} "
+                        f"{verb} passage {i}/{total_passages} "
                         f"({passage.duration:.1f}s, ~{info['detected_bpm']:.0f} BPM)"
                     )
                     job.result_json = json.dumps(base_result)
@@ -364,3 +474,75 @@ def execute_chunking_job(job_id: int, bind: Any) -> None:
                         parent.status = "chunk_failed"
                         session.add(parent)
             session.commit()
+
+
+def materialize_upload_passages(
+    db: Session,
+    upload: RecordingModel,
+    passage_ids: list[int] | None = None,
+) -> dict[str, Any]:
+    """Write standalone WAV files on disk for virtual passages of an upload."""
+    if upload.recording_role != "upload":
+        raise ValueError("Can only materialize passages for a parent upload recording")
+    if not upload.file_path or not Path(upload.file_path).is_file():
+        raise FileNotFoundError(f"Parent recording file not found: {upload.file_path}")
+
+    stmt = (
+        select(RecordingModel)
+        .where(RecordingModel.parent_recording_id == upload.id)
+        .order_by(RecordingModel.chunk_index)
+    )
+    chunks = list(db.exec(stmt).all())
+    if passage_ids is not None:
+        wanted = set(passage_ids)
+        chunks = [c for c in chunks if c.id in wanted]
+
+    chunk_dir = (
+        CHUNK_ROOT
+        / f"project_{upload.project_id}"
+        / "chunks"
+        / f"recording_{upload.id}"
+    )
+    materialized_ids: list[int] = []
+    already_materialized_count = 0
+    for chunk in chunks:
+        if (
+            chunk.is_materialized
+            and chunk.file_path
+            and Path(chunk.file_path).is_file()
+        ):
+            already_materialized_count += 1
+            continue
+        meta = chunk.meta_data
+        idx = int(chunk.chunk_index or 1)
+        p_start = chunk.effective_span_start
+        p_end = chunk.effective_span_end
+        if p_end is None:
+            p_end = p_start + float(chunk.duration or 0.0)
+        passage = DetectedPassage(
+            index=idx,
+            active_start=float(chunk.source_start_time or p_start),
+            active_end=float(chunk.source_end_time or p_end),
+            padded_start=p_start,
+            padded_end=p_end,
+            duration=max(0.0, p_end - p_start),
+            rms_db=float(meta.get("rms_db", -24.0)),
+            peak_db=float(meta.get("peak_db", -6.0)),
+        )
+        dest_path = chunk_dir / f"chunk_{idx:03d}.wav"
+        info = write_passage_wav(upload.file_path, passage, dest_path)
+        chunk.file_path = str(dest_path)
+        chunk.file_size_bytes = info["file_size_bytes"]
+        chunk.duration = info["duration"]
+        chunk.sample_rate = info["sample_rate"]
+        chunk.channels = info["channels"]
+        chunk.is_materialized = True
+        db.add(chunk)
+        if chunk.id is not None:
+            materialized_ids.append(chunk.id)
+    db.commit()
+    return {
+        "materialized_count": len(materialized_ids),
+        "already_materialized_count": already_materialized_count,
+        "passage_ids": materialized_ids,
+    }

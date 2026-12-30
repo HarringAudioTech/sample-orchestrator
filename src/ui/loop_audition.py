@@ -45,8 +45,12 @@ def store_plan(
     recording: RecordingModel,
     slices: list[dict[str, Any]],
     excluded_start_zones: list[list[float]] | None = None,
+    source_path: str | None = None,
+    span_offset_sec: float = 0.0,
+    span_end_sec: float | None = None,
 ) -> str:
     """Retain server-owned candidate provenance for unedited and edited loops."""
+    resolved_source = source_path or recording.file_path
     token = uuid4().hex
     path = _asset_path(recording.project_id, recording.id, token).with_suffix(
         ".plan.json"
@@ -55,7 +59,12 @@ def store_plan(
     path.write_text(
         json.dumps(
             {
-                "source_version": _source_version(recording.file_path),
+                "source_version": _source_version(resolved_source),
+                "source_path": resolved_source,
+                "span_offset_sec": float(span_offset_sec),
+                "span_end_sec": (
+                    float(span_end_sec) if span_end_sec is not None else None
+                ),
                 "slices": slices,
                 "excluded_start_zones": excluded_start_zones or [],
             }
@@ -64,13 +73,18 @@ def store_plan(
     return token
 
 
-def load_plan(recording: RecordingModel, plan_token: str) -> dict[str, Any]:
+def load_plan(
+    recording: RecordingModel,
+    plan_token: str,
+    source_path: str | None = None,
+) -> dict[str, Any]:
     """Read a stored plan only when it belongs to this recording and source revision."""
     path = _asset_path(recording.project_id, recording.id, plan_token).with_suffix(
         ".plan.json"
     )
     plan = json.loads(path.read_text())
-    if plan["source_version"] != _source_version(recording.file_path):
+    resolved_source = source_path or plan.get("source_path") or recording.file_path
+    if plan["source_version"] != _source_version(resolved_source):
         raise ValueError("Source changed; find loops again")
     return plan
 
@@ -111,6 +125,8 @@ def render_audition(
     settings: dict[str, Any],
     plan_token: str | None = None,
     candidate_index: int = 0,
+    span_offset_sec: float = 0.0,
+    span_end_sec: float | None = None,
 ) -> dict[str, Any]:
     """Render the production loop file without writing any sample database rows."""
     if not all(math.isfinite(value) for value in (start, end)) or not (
@@ -181,7 +197,13 @@ def render_audition(
     metadata = {
         **provenance,
         **SlicingStage().render_loop_file(
-            file_path, str(path), start, end, render_settings
+            file_path,
+            str(path),
+            start,
+            end,
+            render_settings,
+            span_offset_sec=span_offset_sec,
+            span_end_sec=span_end_sec,
         ),
     }
     if _source_version(file_path) != version:
@@ -189,6 +211,9 @@ def render_audition(
     manifest = {
         "token": token,
         "source_version": version,
+        "source_path": file_path,
+        "span_offset_sec": float(span_offset_sec),
+        "span_end_sec": float(span_end_sec) if span_end_sec is not None else None,
         "metadata": metadata,
         "requested_start": start,
         "requested_end": end,
@@ -198,12 +223,15 @@ def render_audition(
 
 
 def audition_asset(
-    recording: RecordingModel, token: str
+    recording: RecordingModel,
+    token: str,
+    source_path: str | None = None,
 ) -> tuple[Path, dict[str, Any]]:
     """Read a completed audition only when it still matches this recording."""
     path = _asset_path(recording.project_id, recording.id, token)
     manifest = json.loads(path.with_suffix(".json").read_text())
-    if manifest["source_version"] != _source_version(recording.file_path):
+    resolved_source = source_path or manifest.get("source_path") or recording.file_path
+    if manifest["source_version"] != _source_version(resolved_source):
         raise ValueError("Source changed; plan and audition the recording again")
     if not path.is_file():
         raise FileNotFoundError("Audition audio is missing; render it again")
@@ -228,17 +256,32 @@ def seam_comparison_data(
     token: str,
     half_ms: float = 25.0,
     max_bins: int = 1200,
+    source_path: str | None = None,
 ) -> dict[str, Any]:
     """Compare rendered seam audio against un-crossfaded, un-nudged raw source."""
     if not math.isfinite(half_ms) or not (1.0 <= half_ms <= 500.0):
         raise ValueError("half_ms must be between 1 and 500")
-    path, manifest = audition_asset(recording, token)
+    path, manifest = audition_asset(recording, token, source_path=source_path)
     rendered, sr = sf.read(str(path), dtype="float32")
     if rendered.ndim > 1:
         rendered = rendered.mean(axis=1)
     sr = int(sr)
     stage = SlicingStage()
-    y, _ = stage._load_audio_file(recording.file_path, target_sr=sr)
+    resolved_source = source_path or manifest.get("source_path") or recording.file_path
+    span_offset = float(manifest.get("span_offset_sec") or 0.0)
+    span_end = manifest.get("span_end_sec")
+    if span_offset > 0.0 or span_end is not None:
+        from src.core.audio_span import read_audio_span
+
+        y, _ = read_audio_span(
+            resolved_source,
+            start_sec=span_offset,
+            end_sec=float(span_end) if span_end is not None else None,
+            target_sr=sr,
+            mono=True,
+        )
+    else:
+        y, _ = stage._load_audio_file(resolved_source, target_sr=sr)
     req_start = max(round(float(manifest["requested_start"]) * sr), 0)
     req_end = min(
         req_start

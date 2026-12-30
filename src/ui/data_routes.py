@@ -121,6 +121,7 @@ def view_recording(
             "prev_chunk": prev_chunk,
             "next_chunk": next_chunk,
             "child_chunks": child_chunks,
+            "has_virtual_chunks": any(c.is_virtual_span for c in child_chunks),
             "chunk_sample_counts": chunk_sample_counts,
             "latest_chunk_job": latest_chunk_job,
             "previous_chunk_job": previous_chunk_job,

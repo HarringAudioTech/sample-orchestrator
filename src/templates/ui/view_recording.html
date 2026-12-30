@@ -82,7 +82,12 @@
                     <button type="submit" id="chunk-submit-btn" class="btn btn-sm btn-secondary" {% if latest_chunk_job and latest_chunk_job.status in ('queued', 'running') %}disabled{% endif %}>
                         {% if child_chunks %}Re-split passages{% else %}Split into passages by silence{% endif %}
                     </button>
-                    <span class="text-xs text-base-content/70">1 bar @ 120 BPM = 2.0 s · @ 140 BPM = 1.7 s. Passages with saved samples are kept on re-split.</span>
+                    {% if has_virtual_chunks %}
+                    <button type="submit" formaction="{{ url_for('materialize_recording_passages', project_id=recording.project_id, recording_id=recording.id) }}" class="btn btn-sm btn-outline">
+                        Materialize Passage WAVs
+                    </button>
+                    {% endif %}
+                    <span class="text-xs text-base-content/70">1 bar @ 120 BPM = 2.0 s · @ 140 BPM = 1.7 s. Passages with saved samples or preserved loops are kept on re-split.</span>
                 </div>
             </form>
 
@@ -168,7 +173,14 @@
                             {% set cmeta = chunk.meta_data %}
                             <tr data-chunk-row="{{ chunk.chunk_index }}">
                                 <td class="font-mono text-xs">#{{ chunk.chunk_index }}</td>
-                                <td><a href="{{ url_for('view_recording', project_id=recording.project_id, recording_id=chunk.id) }}" class="font-medium text-primary underline">{{ chunk.name }}</a></td>
+                                <td>
+                                    <a href="{{ url_for('view_recording', project_id=recording.project_id, recording_id=chunk.id) }}" class="font-medium text-primary underline">{{ chunk.name }}</a>
+                                    {% if chunk.is_virtual_span %}
+                                    <span class="badge badge-xs badge-ghost ml-1" title="Reads directly from parent upload — zero extra disk space">Virtual</span>
+                                    {% else %}
+                                    <span class="badge badge-xs badge-outline ml-1" title="Standalone WAV written on disk">WAV</span>
+                                    {% endif %}
+                                </td>
                                 <td class="font-mono text-xs whitespace-nowrap">
                                     {% set s0 = chunk.source_start_time or 0 %}
                                     {% set s1 = chunk.source_end_time or 0 %}
