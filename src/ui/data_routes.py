@@ -47,6 +47,7 @@ def view_recording(
         "min_chunk_seconds": 1.5,
         "pad_seconds": 0.25,
         "fixed_threshold_db": "",
+        "split_on_tempo_changes": True,
     }
 
     if recording.parent_recording_id is not None:
@@ -103,6 +104,10 @@ def view_recording(
                 chunk_form_defaults["pad_seconds"] = params["pad_seconds"]
             if params.get("fixed_threshold_db") is not None:
                 chunk_form_defaults["fixed_threshold_db"] = params["fixed_threshold_db"]
+            if params.get("split_on_tempo_changes") is not None:
+                chunk_form_defaults["split_on_tempo_changes"] = bool(
+                    params["split_on_tempo_changes"]
+                )
             ready_indices = {
                 c.chunk_index for c in child_chunks if c.chunk_index is not None
             }

@@ -452,6 +452,54 @@ def test_nudge_loop_seam_preserve_length_vs_independent() -> None:
     assert evaluator._score_zero_crossings(y, ind_s, ind_e, sr) >= before
 
 
+def test_zero_crossing_nudge_avoids_peaks_and_snaps_to_zero() -> None:
+    """Zero-crossing nudge rejects matching peaks and cuts cleanly near zero amplitude."""
+    sr = 44100
+    t = np.arange(sr, dtype=np.float64) / sr
+    # 440 Hz sine => exact integer period of ~100.23 samples; pick a +peak start!
+    y = (0.5 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    peak_s = 25 + 1000  # sin ≈ +1.0 (peak!)
+    peak_e = peak_s + 22050  # exact half-second = 220 cycles
+
+    rigid_s, rigid_e = SlicingStage._nudge_zero_crossing_seam(
+        y, peak_s, peak_e, 15.0, sr, preserve_length=True
+    )
+    assert rigid_e - rigid_s == peak_e - peak_s
+    assert abs(float(y[rigid_s])) < 0.02
+    assert abs(float(y[rigid_e - 1])) < 0.02
+    s_slope = float(y[rigid_s + 1] - y[rigid_s])
+    e_slope = float(y[rigid_e - 1] - y[rigid_e - 2])
+    assert s_slope * e_slope >= 0.0
+
+    # Non-integer period: free zero-crossing snap ensures clean entry & exit diagnostics.
+    y_drift = (0.5 * np.sin(2.0 * np.pi * 437.3 * t)).astype(np.float32)
+    stage = SlicingStage()
+    rendered, act_s, act_e, _, _ = stage.render_loop_audio(
+        y_drift,
+        sr,
+        1234,
+        43000,
+        {
+            "loop_crossfade_ms": 0.0,
+            "seam_nudge_mode": "zero_crossing_free",
+            "seam_search_ms": 15.0,
+        },
+    )
+    diag = stage.compute_seam_diagnostics(
+        y=y_drift,
+        sr=sr,
+        req_start=1234,
+        req_end=43000,
+        actual_start=act_s,
+        actual_end=act_e,
+        rendered_audio=rendered,
+        crossfade_mode_used="none",
+        crossfade_samples=0,
+    )
+    assert diag["entry_zero_crossing"] is True
+    assert diag["exit_zero_crossing"] is True
+
+
 def test_crossfade_gain_curves() -> None:
     """All crossfade curves have valid endpoints and equal-power keeps unit energy."""
     for curve in ("equal_power", "smoothstep", "linear", "exponential"):
@@ -624,3 +672,215 @@ def test_seam_diagnostics_detects_out_of_phase_dip_and_equal_power_swell() -> No
     )
     assert ep_diag["crossfade_rms_peak_db"] > 1.5
     assert abs(ss_diag["crossfade_rms_peak_db"]) < 0.5
+
+
+def test_macro_slope_rejects_flat_trough_v_kink_and_auto_escalates() -> None:
+    """Screenshot regression: harmonic signal with shallow trough never gets a V-kink cut."""
+    stage = SlicingStage()
+    sr = 44100
+    t = np.arange(sr * 2, dtype=np.float64) / sr
+    # ~263 Hz fundamental + 2nd harmonic produces a shallow flat trough right near zero.
+    y = (
+        0.35 * np.sin(2.0 * np.pi * 263.0 * t) + 0.175 * np.cos(4.0 * np.pi * 263.0 * t)
+    ).astype(np.float32)
+    req_start = int(0.50 * sr)
+    # Non-integer cycle length (~0.35 cycle offset).
+    req_end = req_start + int(0.50 * sr) + int(round(0.35 * sr / 263.0))
+
+    # Construct an explicit V-kink clip (left ends at flat trough, right starts rising steeply).
+    zero_val = y[int(0.50 * sr) : int(0.51 * sr)]
+    trough_idx = int(np.argmin(np.abs(np.diff(zero_val))) + int(0.50 * sr))
+    rising_candidates = np.where(
+        (y[int(0.50 * sr) : int(0.51 * sr) - 1] < 0)
+        & (y[int(0.50 * sr) + 1 : int(0.51 * sr)] >= 0)
+    )[0]
+    rise_idx = int(0.50 * sr) + int(rising_candidates[0]) + 1
+    kinked = np.concatenate(
+        [y[rise_idx : rise_idx + 10000], y[trough_idx - 10000 : trough_idx]]
+    )
+    assert SlicingStage._check_macro_slope_aligned(kinked, sr) is False
+
+    # Rigid zero-crossing nudge must not degrade continuity into a V-kink.
+    from src.core.loop_evaluator import LoopEvaluator
+
+    ev = LoopEvaluator()
+    base_score = ev._score_zero_crossings(y, req_start, req_end, sr)
+    ns, ne = SlicingStage._nudge_zero_crossing_seam(
+        y, req_start, req_end, 15.0, sr, preserve_length=True
+    )
+    assert ne - ns == req_end - req_start
+    nudged_score = ev._score_zero_crossings(y, ns, ne, sr)
+    assert nudged_score >= base_score - 0.10
+
+    # Option B Auto Waterfall escalates cleanly with untouched exact sample count.
+    audio, _act_s, _act_e, mode, _ov, diag, resolved = stage.resolve_auto_seam(
+        y, sr, req_start, req_end, seam_search_ms=15.0
+    )
+    assert len(audio) == req_end - req_start
+    assert diag["seam_clean"] is True
+    assert diag["entry_zero_crossing"] is True
+    assert diag["exit_zero_crossing"] is True
+    assert diag["macro_slope_aligned"] is True
+    assert diag["rendered_seam_score"] >= 0.90
+    assert mode in ("pre", "post", "centered", "none")
+    assert resolved["seam_strategy"] == "auto"
+
+
+def test_resolve_auto_seam_keeps_natural_for_exact_integer_cycle() -> None:
+    """When Natural 0 ms is already clean, Auto Waterfall must NOT add any crossfade."""
+    stage = SlicingStage()
+    sr = 44100
+    t = np.arange(sr * 2, dtype=np.float64) / sr
+    y = (0.5 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    req_start = int(0.50 * sr) + 25  # deliberately off-zero (+peak)
+    req_end = req_start + sr  # exact 440 cycles
+    audio, act_s, act_e, mode, ov, diag, resolved = stage.resolve_auto_seam(
+        y, sr, req_start, req_end, seam_search_ms=15.0
+    )
+    assert len(audio) == sr
+    assert mode == "none"
+    assert ov == 0
+    assert diag["seam_clean"] is True
+    assert diag["seam_strategy_used"] == "natural_zero_crossing"
+    assert resolved["loop_crossfade_ms"] == 0.0
+    np.testing.assert_array_equal(audio, y[act_s:act_e])
+
+
+def test_resolve_auto_seam_flags_out_of_phase_unclean_failure() -> None:
+    """180° out-of-phase 50 Hz loop cannot be cleanly joined and is honestly flagged unclean."""
+    stage = SlicingStage()
+    sr = 44100
+    t = np.arange(sr * 2, dtype=np.float64) / sr
+    y = (0.5 * np.sin(2.0 * np.pi * 50.0 * t)).astype(np.float32)
+    req_start = int(0.50 * sr)
+    req_end = int(1.51 * sr)  # 50.5 cycles -> 180° out of phase
+    audio, _, _, _, _, diag, resolved = stage.resolve_auto_seam(
+        y, sr, req_start, req_end, seam_search_ms=15.0
+    )
+    assert len(audio) == req_end - req_start
+    assert diag["seam_clean"] is False
+    assert diag["seam_strategy_used"] == "unclean_fallback"
+    assert resolved["seam_strategy_used"] == "unclean_fallback"
+    assert len(diag["seam_rejection_reasons"]) > 0
+
+
+def test_crossfade_anchor_snaps_to_consecutive_zero_crossing_samples() -> None:
+    """Under pre crossfade, audio[0] and audio[-1] are consecutive zero-crossing source samples."""
+    stage = SlicingStage()
+    sr = 44100
+    t = np.arange(sr * 2, dtype=np.float64) / sr
+    y = (0.5 * np.sin(2.0 * np.pi * 437.3 * t)).astype(np.float32)
+    req_start = int(0.50 * sr) + 17  # non-zero
+    req_end = req_start + 22050
+    s, e, mode, ov = stage._nudge_crossfade_anchor_seam(
+        y, req_start, req_end, 15.0, sr, 10.0, mode_preference="pre"
+    )
+    assert mode == "pre"
+    assert ov == int(10.0 * sr / 1000.0)
+    assert y[s - 1] * y[s] <= 0.0
+    audio, actual_ov = stage._apply_source_backed_crossfade(
+        y, s, e, sr, 10.0, mode_preference="pre", curve="smoothstep"
+    )
+    assert actual_ov == ov
+    assert audio[0] == pytest.approx(y[s])
+    assert audio[-1] == pytest.approx(y[s - 1])
+
+
+def test_render_loop_file_auto_strategy_matches_diagnostics(tmp_path) -> None:
+    """render_loop_file with seam_strategy='auto' persists winning strategy metadata."""
+    stage = SlicingStage()
+    sr = 44100
+    t = np.arange(sr * 2, dtype=np.float64) / sr
+    y = (0.5 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
+    src = tmp_path / "sine.wav"
+    out = tmp_path / "out.wav"
+    sf.write(src, y, sr, subtype="PCM_24")
+    meta = stage.render_loop_file(
+        str(src),
+        str(out),
+        0.5,
+        1.5,
+        {"seam_strategy": "auto", "seam_search_ms": 15.0},
+    )
+    assert meta["seam_diagnostics"]["seam_clean"] is True
+    assert meta["seam_diagnostics"]["seam_strategy_used"] == "natural_zero_crossing"
+    assert meta["crossfade_samples"] == 0
+
+
+def test_full_file_loop_does_not_crash_edge_padding() -> None:
+    """Full-file spans (0..len(y)) must not raise ValueError in np.pad(mode='edge')."""
+    stage = SlicingStage()
+    sr = 22050
+    t = np.arange(sr * 2, dtype=np.float64) / sr
+    y = (0.4 * np.sin(2.0 * np.pi * 220.0 * t)).astype(np.float32)
+
+    s0, e0 = stage._nudge_zero_crossing_seam(
+        y, 0, len(y), 15.0, sr, preserve_length=True
+    )
+    assert e0 - s0 == len(y)
+    assert s0 == 0
+
+    audio, act_s, act_e, _mode, _ov, diag, _resolved = stage.resolve_auto_seam(
+        y, sr, 0, len(y), seam_search_ms=15.0
+    )
+    assert len(audio) == len(y)
+    assert act_e - act_s == len(y)
+    assert "seam_clean" in diag
+
+
+def test_compute_seam_diagnostics_calibrated_energy_and_broadband() -> None:
+    """Decay-tail->attack is clean; loud-tail->silent-head cutoff is flagged; continuous noise xfade passes."""
+    sr = 22050
+    n = sr
+    # 1. Musical decay-tail (quiet) -> downbeat attack (loud): +15 dB rms delta, clean zero-crossing.
+    t = np.arange(n, dtype=np.float64) / sr
+    env_decay = np.exp(-3.5 * t)
+    musical = (0.4 * env_decay * np.sin(2.0 * np.pi * 110.0 * t)).astype(np.float32)
+    diag_mus = SlicingStage.compute_seam_diagnostics(
+        y=musical,
+        sr=sr,
+        req_start=0,
+        req_end=n,
+        actual_start=0,
+        actual_end=n,
+        rendered_audio=musical,
+        crossfade_mode_used="none",
+        crossfade_samples=0,
+    )
+    assert diag_mus["rendered_rms_delta_db"] > 10.0
+    assert not any("cutoff" in r.lower() for r in diag_mus["seam_rejection_reasons"])
+
+    # 2. Abrupt loud-tail -> quiet-head cutoff: negative rms delta < -12 dB must be flagged.
+    abrupt = musical[::-1].copy()
+    diag_chop = SlicingStage.compute_seam_diagnostics(
+        y=abrupt,
+        sr=sr,
+        req_start=0,
+        req_end=n,
+        actual_start=0,
+        actual_end=n,
+        rendered_audio=abrupt,
+        crossfade_mode_used="none",
+        crossfade_samples=0,
+    )
+    assert diag_chop["rendered_rms_delta_db"] < -12.0
+    assert diag_chop["seam_clean"] is False
+    assert any(
+        "abrupt tail cutoff" in r.lower() for r in diag_chop["seam_rejection_reasons"]
+    )
+
+    # 3. Continuous broadband source-backed pre crossfade (real consecutive samples at seam).
+    rng = np.random.default_rng(42)
+    noise = rng.normal(0.0, 0.2, sr * 2).astype(np.float32)
+    stage = SlicingStage()
+    audio_n, _act_s, _act_e, mode_n, ov_n, diag_n, _ = stage.resolve_auto_seam(
+        noise, sr, sr // 4, sr // 4 + sr, seam_search_ms=15.0
+    )
+    assert len(audio_n) == sr
+    assert "seam_click_ratio" in diag_n
+    assert "crossfade_true_dip_db" in diag_n
+    assert "crossfade_true_swell_db" in diag_n
+    if mode_n in ("pre", "post") and ov_n >= 2:
+        assert not any(
+            "zero crossing" in r.lower() for r in diag_n["seam_rejection_reasons"]
+        )

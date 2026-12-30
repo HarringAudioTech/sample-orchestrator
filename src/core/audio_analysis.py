@@ -28,6 +28,13 @@ def detect_bpm(audio_path: str, sr: int | None = None) -> float:
     """
     try:
         y, sr = librosa.load(audio_path, sr=sr, mono=True)
+        sr_int = int(sr)
+        if len(y) >= int(sr_int * 1.5) and float(np.max(np.abs(y))) >= 1e-6:
+            from src.core.loop_evaluator import LoopEvaluator
+
+            bpm = float(LoopEvaluator._detect_bpm(y, sr_int))
+            if bpm > 0:
+                return bpm
 
         # First, get an estimate of the tempo
         tempo, _ = librosa.beat.beat_track(y=y, sr=sr)

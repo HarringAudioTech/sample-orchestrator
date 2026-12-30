@@ -1329,3 +1329,82 @@ class TestIntegerBpmSnappingAndOverride:
                 result = ev.evaluate("dummy.wav", bpm_override=128.0)
         mock_detect.assert_not_called()
         assert result.detected_bpm == 128.0
+
+    @pytest.mark.parametrize(
+        "target_bpm",
+        [82, 85, 95, 105, 115, 120, 125, 128, 135, 140, 141, 156, 160, 174, 185],
+    )
+    def test_global_comb_detects_wide_range_tempos(self, target_bpm):
+        y = _click_track(float(target_bpm), 12.0, sr=22050)
+        info = LoopEvaluator._detect_bpm_info(y, 22050)
+        assert info["bpm"] == float(target_bpm)
+        assert info["snapped"] is True
+        assert info["confidence"] >= 0.5
+        assert info["tempo_candidates"]
+        assert info["tempo_candidates"][0]["bpm"] == float(target_bpm)
+        assert info["grid_lock"] >= 0.6
+        assert info["grid_error_ms"] is not None
+        assert info["grid_drift_ms"] is not None
+        assert info["grid_drift_ms"] < 6.0
+
+    def test_verify_bpm_grid_alignment_distinguishes_locked_vs_wrong_tempo(self):
+        sr = 22050
+        y = _click_track(140.0, 12.0, sr=sr)
+        hop = max(64, int(round(sr / 200.0)))
+        env = librosa.onset.onset_strength(y=y, sr=sr, hop_length=hop)
+        env_sr = sr / hop
+        good = LoopEvaluator._verify_bpm_grid_alignment(env, env_sr, 140.0)
+        bad = LoopEvaluator._verify_bpm_grid_alignment(env, env_sr, 117.0)
+        assert good["grid_lock"] > 0.7
+        assert good["grid_drift_ms"] < 5.0
+        assert bad["grid_lock"] < 0.3
+        short = LoopEvaluator._verify_bpm_grid_alignment(np.zeros(10), env_sr, 120.0)
+        assert short["grid_lock"] == 0.0
+        assert short["grid_error_ms"] is None
+        assert short["grid_drift_ms"] is None
+
+    def test_global_comb_resists_dotted_eighth_94_alias_at_141(self):
+        """A syncopated 141 BPM groove with strong 3/16 accents must resolve to 141, not 94 or 70.5."""
+        sr = 22050
+        bpm = 141.0
+        step_sec = 60.0 / bpm / 4.0  # 16th-note grid
+        dur = 16.0
+        y = np.zeros(int(dur * sr), dtype=np.float32)
+        n_hit = int(0.04 * sr)
+        tt = np.arange(n_hit, dtype=np.float32) / sr
+        kick = (
+            0.8
+            * np.sin(2.0 * np.pi * (55.0 + 70.0 * np.exp(-30.0 * tt)) * tt)
+            * np.exp(-18.0 * tt)
+        )
+        accent = 0.65 * np.sin(2.0 * np.pi * 880.0 * tt) * np.exp(-35.0 * tt)
+        step = 0
+        while step * step_sec < dur - 0.05:
+            idx = int(round(step * step_sec * sr))
+            end = min(len(y), idx + n_hit)
+            k = end - idx
+            if step % 16 in (0, 6, 12):  # 3-step / dotted-eighth heavy pattern
+                y[idx:end] += accent[:k]
+            if step % 4 == 0:
+                y[idx:end] += kick[:k]
+            step += 1
+        info = LoopEvaluator._detect_bpm_info(y, sr)
+        assert info["bpm"] == 141.0
+        assert info["confidence"] >= 0.45
+
+    def test_get_beat_times_locks_to_explicit_bpm(self):
+        ev = LoopEvaluator()
+        with (
+            patch(
+                "src.core.loop_evaluator.librosa.beat.beat_track",
+                return_value=(141.0, np.array([10, 20])),
+            ) as mock_bt,
+            patch(
+                "src.core.loop_evaluator.librosa.frames_to_time",
+                return_value=np.array([0.23, 0.66]),
+            ),
+        ):
+            y = np.zeros(100, dtype=np.float32)
+            out = ev._get_beat_times(y, SR, bpm=141.0)
+        mock_bt.assert_called_once_with(y=y, sr=SR, bpm=141.0)
+        assert list(out) == [0.23, 0.66]

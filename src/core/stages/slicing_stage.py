@@ -38,7 +38,14 @@ VALID_CROSSFADE_MODES: tuple[str, ...] = (
     "centered",
     "internal",
 )
-VALID_SEAM_NUDGE_MODES: tuple[str, ...] = ("rigid", "independent", "off")
+VALID_SEAM_NUDGE_MODES: tuple[str, ...] = (
+    "zero_crossing",
+    "zero_crossing_free",
+    "rigid",
+    "independent",
+    "off",
+)
+VALID_SEAM_STRATEGIES: tuple[str, ...] = ("auto", "manual")
 
 
 class SlicingStage(AudioProcessingStage):
@@ -73,6 +80,7 @@ class SlicingStage(AudioProcessingStage):
             "crossfade_curve": "smoothstep",
             "crossfade_mode": "auto",
             "seam_nudge_mode": "rigid",
+            "seam_strategy": "manual",
             "seam_search_ms": 10.0,
             "preserve_loop_length": True,
             "write_smpl_metadata": True,
@@ -296,6 +304,58 @@ class SlicingStage(AudioProcessingStage):
         return np.concatenate([transition, y[start_sample + ov : end_sample]]), ov
 
     @staticmethod
+    def _macro_slope_kernel(
+        sr: int, max_len: int | None = None
+    ) -> tuple[np.ndarray, int]:
+        """Return a linear-regression slope kernel and window size (~0.25 ms)."""
+        w = max(4, min(int(round(0.00025 * sr)), 12))
+        if max_len is not None:
+            w = min(w, max_len // 4)
+        if w < 4:
+            return np.array([-1.0, 1.0], dtype=np.float64), 2
+        t = np.arange(w, dtype=np.float64) - 0.5 * (w - 1)
+        kernel = t / float(np.dot(t, t))
+        return kernel, w
+
+    @staticmethod
+    def _check_macro_slope_aligned(mono: np.ndarray, sr: int) -> bool:
+        """Verify entry and exit slopes share direction without a flat-trough V-kink."""
+        if len(mono) < 8:
+            return True
+        arr = np.asarray(mono, dtype=np.float64)
+        win = min(max(int(round(0.005 * sr)), 4), len(arr) // 2)
+        edges = np.concatenate([arr[:win], arr[-win:]])
+        edge_rms = float(np.sqrt(np.mean(edges**2)))
+        if edge_rms < 1e-5:
+            return True
+        kernel, w = SlicingStage._macro_slope_kernel(sr, max_len=len(arr))
+        if w < 2 or len(arr) < 2 * w:
+            return True
+        head_macro = float(np.dot(arr[:w], kernel))
+        tail_macro = float(np.dot(arr[-w:], kernel))
+        diffs = np.concatenate([np.diff(arr[:win]), np.diff(arr[-win:])])
+        slope_scale = (
+            max(float(np.sqrt(np.mean(diffs**2))), 1e-8) if len(diffs) else 1e-8
+        )
+        macro_parts: list[np.ndarray] = []
+        if win >= w:
+            macro_parts.append(np.correlate(arr[:win], kernel, mode="valid"))
+            macro_parts.append(np.correlate(arr[-win:], kernel, mode="valid"))
+        if macro_parts:
+            all_macro = np.concatenate(macro_parts)
+            macro_scale = max(
+                float(np.sqrt(np.mean(all_macro**2))), slope_scale * 0.5, 1e-8
+            )
+        else:
+            macro_scale = max(slope_scale * 0.5, 1e-8)
+        diff = abs(head_macro - tail_macro)
+        if head_macro * tail_macro < 0.0 and diff > 0.35 * macro_scale:
+            return False
+        if diff > 0.65 * macro_scale:
+            return False
+        return True
+
+    @staticmethod
     def compute_seam_diagnostics(
         y: np.ndarray,
         sr: int,
@@ -308,6 +368,7 @@ class SlicingStage(AudioProcessingStage):
         crossfade_samples: int,
         pre_overlap_samples: int | None = None,
         post_overlap_samples: int | None = None,
+        seam_strategy_used: str = "manual",
     ) -> dict[str, Any]:
         """Measure raw vs rendered seam continuity, jump dB, and overlap geometry."""
         from src.core.loop_evaluator import LoopEvaluator
@@ -317,13 +378,34 @@ class SlicingStage(AudioProcessingStage):
         def _boundary_metrics(audio: np.ndarray) -> dict[str, float]:
             mono = audio.mean(axis=1) if audio.ndim > 1 else audio
             if len(mono) < 2:
-                return {"seam_score": 0.0, "jump_db": 0.0, "rms_delta_db": 0.0}
+                return {
+                    "seam_score": 0.0,
+                    "jump_db": 0.0,
+                    "rms_delta_db": 0.0,
+                    "local_roughness_rms": 0.0,
+                    "click_ratio": 0.0,
+                }
             seam_score = evaluator._score_zero_crossings(mono, 0, len(mono), sr)
             win = min(max(int(0.025 * sr), 2), len(mono) // 2)
             head_rms = float(np.sqrt(np.mean(mono[:win] ** 2)))
             tail_rms = float(np.sqrt(np.mean(mono[-win:] ** 2)))
             edge_rms = max(float(np.sqrt(0.5 * (head_rms**2 + tail_rms**2))), 1e-8)
-            jump = abs(float(mono[0] - mono[-1]))
+            raw_step = float(mono[0] - mono[-1])
+            if len(mono) >= 4:
+                expected_step = 0.5 * (
+                    float(mono[1] - mono[0]) + float(mono[-1] - mono[-2])
+                )
+                jump = abs(raw_step - expected_step)
+            else:
+                jump = abs(raw_step)
+            if len(mono[:win]) >= 3 and len(mono[-win:]) >= 3:
+                curv = np.concatenate(
+                    [np.diff(mono[:win], n=2), np.diff(mono[-win:], n=2)]
+                )
+                local_roughness_rms = float(np.sqrt(np.mean(curv**2)))
+            else:
+                local_roughness_rms = 0.0
+            click_ratio = float(jump / max(local_roughness_rms, edge_rms * 0.04, 1e-8))
             jump_db = float(20.0 * np.log10(max(jump / edge_rms, 1e-6)))
             rms_delta_db = float(
                 20.0 * np.log10(max(head_rms, 1e-8) / max(tail_rms, 1e-8))
@@ -332,6 +414,16 @@ class SlicingStage(AudioProcessingStage):
                 "seam_score": float(seam_score),
                 "jump_db": jump_db,
                 "rms_delta_db": rms_delta_db,
+                "local_roughness_rms": local_roughness_rms,
+                "click_ratio": click_ratio,
+                "entry_level_db": float(
+                    20.0 * np.log10(max(abs(float(mono[0])) / edge_rms, 1e-6))
+                ),
+                "exit_level_db": float(
+                    20.0 * np.log10(max(abs(float(mono[-1])) / edge_rms, 1e-6))
+                ),
+                "entry_abs": abs(float(mono[0])),
+                "exit_abs": abs(float(mono[-1])),
             }
 
         raw_slice = y[req_start:req_end]
@@ -403,6 +495,8 @@ class SlicingStage(AudioProcessingStage):
         # Mid-fade RMS dip (phase cancellation) and swell (equal-power coherent boost).
         crossfade_rms_dip_db = 0.0
         crossfade_rms_peak_db = 0.0
+        crossfade_true_dip_db = 0.0
+        crossfade_true_swell_db = 0.0
         if (
             crossfade_samples >= 2
             and len(rendered_mono) >= 8
@@ -462,6 +556,106 @@ class SlicingStage(AudioProcessingStage):
                 crossfade_rms_peak_db = float(
                     20.0 * np.log10(max(max_rms, 1e-8) / ref_rms)
                 )
+                ref_min = (
+                    min(rms_before, rms_after)
+                    if (rms_before is not None and rms_after is not None)
+                    else ref_rms
+                )
+                ref_max = (
+                    max(rms_before, rms_after)
+                    if (rms_before is not None and rms_after is not None)
+                    else ref_rms
+                )
+                crossfade_true_dip_db = float(
+                    20.0 * np.log10(max(min_rms, 1e-8) / max(ref_min, 1e-8))
+                )
+                crossfade_true_swell_db = float(
+                    20.0 * np.log10(max(max_rms, 1e-8) / max(ref_max, 1e-8))
+                )
+
+        wraps_zero = (
+            len(rendered_mono) >= 2
+            and float(rendered_mono[0]) * float(rendered_mono[-1]) <= 0.0
+        )
+        is_source_backed_xfade = (
+            crossfade_mode_used in ("pre", "post") and crossfade_samples >= 2
+        )
+        entry_db = rendered_metrics.get("entry_level_db", 0.0)
+        exit_db = rendered_metrics.get("exit_level_db", 0.0)
+        entry_zero_crossing = bool(
+            entry_db <= -20.0
+            or rendered_metrics.get("entry_abs", 1.0) < 0.01
+            or (wraps_zero and max(entry_db, exit_db) <= -14.0)
+        )
+        exit_zero_crossing = bool(
+            exit_db <= -20.0
+            or rendered_metrics.get("exit_abs", 1.0) < 0.01
+            or (wraps_zero and max(entry_db, exit_db) <= -14.0)
+        )
+        macro_slope_aligned = SlicingStage._check_macro_slope_aligned(rendered_mono, sr)
+        rendered_seam_score = float(rendered_metrics["seam_score"])
+        rendered_jump_db = float(rendered_metrics["jump_db"])
+        rendered_rms_delta_db = float(rendered_metrics["rms_delta_db"])
+        click_ratio = float(rendered_metrics.get("click_ratio", 0.0))
+
+        seam_rejection_reasons: list[str] = []
+        if is_source_backed_xfade:
+            if not wraps_zero and max(entry_db, exit_db) > -10.0:
+                seam_rejection_reasons.append("Entry/exit not at zero crossing")
+        elif not (entry_zero_crossing and exit_zero_crossing) and not (
+            wraps_zero and click_ratio <= 2.0
+        ):
+            seam_rejection_reasons.append("Entry/exit not at zero crossing")
+        if not macro_slope_aligned:
+            seam_rejection_reasons.append("Slope kink at repeat boundary")
+        if is_source_backed_xfade:
+            if rendered_seam_score < 0.50 and click_ratio > 3.5:
+                seam_rejection_reasons.append(
+                    f"Low seam continuity ({round(rendered_seam_score * 100)}%)"
+                )
+        elif rendered_seam_score < 0.72 and click_ratio > 2.2:
+            seam_rejection_reasons.append(
+                f"Low seam continuity ({round(rendered_seam_score * 100)}%)"
+            )
+        if is_source_backed_xfade:
+            if rendered_jump_db > -18.0 and click_ratio > 3.5:
+                seam_rejection_reasons.append(
+                    f"Audible boundary jump ({rendered_jump_db:.1f} dB)"
+                )
+        elif rendered_jump_db > -24.0 and click_ratio > 2.5:
+            seam_rejection_reasons.append(
+                f"Audible boundary jump ({rendered_jump_db:.1f} dB)"
+            )
+        if (
+            crossfade_samples >= 2
+            and crossfade_rms_dip_db < -3.5
+            and crossfade_true_dip_db < -2.5
+        ):
+            seam_rejection_reasons.append(
+                f"Phase cancellation dip ({crossfade_rms_dip_db:.1f} dB)"
+            )
+        if (
+            crossfade_samples >= 2
+            and crossfade_rms_peak_db > 2.5
+            and crossfade_true_swell_db > 2.0
+            and seam_phase_corr is not None
+            and seam_phase_corr > 0.2
+        ):
+            seam_rejection_reasons.append(
+                f"Crossfade gain swell (+{crossfade_rms_peak_db:.1f} dB)"
+            )
+        if (
+            crossfade_samples >= 2
+            and seam_phase_corr is not None
+            and seam_phase_corr < -0.15
+        ):
+            seam_rejection_reasons.append(
+                f"Out-of-phase crossfade (corr {seam_phase_corr:.2f})"
+            )
+        if rendered_rms_delta_db < -12.0:
+            seam_rejection_reasons.append(
+                f"Abrupt tail cutoff ({rendered_rms_delta_db:+.1f} dB)"
+            )
 
         return {
             "nudge_delta_start_ms": (actual_start - req_start) / sr * 1000.0,
@@ -472,14 +666,25 @@ class SlicingStage(AudioProcessingStage):
             "pre_overlap_samples": pre_ov,
             "post_overlap_samples": post_ov,
             "raw_seam_score": raw_metrics["seam_score"],
-            "rendered_seam_score": rendered_metrics["seam_score"],
+            "rendered_seam_score": rendered_seam_score,
             "raw_jump_db": raw_metrics["jump_db"],
-            "rendered_jump_db": rendered_metrics["jump_db"],
+            "rendered_jump_db": rendered_jump_db,
+            "seam_click_ratio": click_ratio,
             "raw_rms_delta_db": raw_metrics["rms_delta_db"],
-            "rendered_rms_delta_db": rendered_metrics["rms_delta_db"],
+            "rendered_rms_delta_db": rendered_rms_delta_db,
+            "entry_level_db": rendered_metrics.get("entry_level_db", 0.0),
+            "exit_level_db": rendered_metrics.get("exit_level_db", 0.0),
+            "entry_zero_crossing": entry_zero_crossing,
+            "exit_zero_crossing": exit_zero_crossing,
+            "macro_slope_aligned": macro_slope_aligned,
+            "seam_clean": len(seam_rejection_reasons) == 0,
+            "seam_strategy_used": seam_strategy_used,
+            "seam_rejection_reasons": seam_rejection_reasons,
             "seam_phase_corr": seam_phase_corr,
             "crossfade_rms_dip_db": crossfade_rms_dip_db,
             "crossfade_rms_peak_db": crossfade_rms_peak_db,
+            "crossfade_true_dip_db": crossfade_true_dip_db,
+            "crossfade_true_swell_db": crossfade_true_swell_db,
         }
 
     @staticmethod
@@ -536,6 +741,436 @@ class SlicingStage(AudioProcessingStage):
             if score > best:
                 best_e, best = e, score
         return best_s, best_e
+
+    @staticmethod
+    def _nudge_zero_crossing_seam(
+        y: np.ndarray,
+        start_sample: int,
+        end_sample: int,
+        seam_search_ms: float,
+        sr: int,
+        preserve_length: bool = True,
+    ) -> tuple[int, int]:
+        """Snap loop entry and exit cuts to clean same-polarity zero crossings.
+
+        Uses macroscopic linear-regression slopes (~0.25 ms window) to reject
+        flat troughs resting on zero and prevent V-kink regressions where zero
+        amplitude would otherwise override broken phase continuity.
+        """
+        y_mono = (
+            np.asarray(y.mean(axis=1), dtype=np.float64)
+            if y.ndim > 1
+            else np.asarray(y, dtype=np.float64)
+        )
+        n_tot = len(y_mono)
+        radius = int(seam_search_ms * sr / 1000.0)
+        if radius < 1 or n_tot < 4 or start_sample >= end_sample:
+            return start_sample, end_sample
+
+        start_sample = max(0, min(start_sample, n_tot - 2))
+        end_sample = max(start_sample + 2, min(end_sample, n_tot))
+
+        kernel, w = SlicingStage._macro_slope_kernel(
+            sr, max_len=end_sample - start_sample
+        )
+        s_lo = max(0, start_sample - radius)
+        s_hi = min(n_tot, start_sample + radius + 1)
+        e_lo = max(0, end_sample - radius)
+        e_hi = min(n_tot, end_sample + radius + 1)
+        edges = np.concatenate([y_mono[s_lo:s_hi], y_mono[e_lo:e_hi]])
+        amp_scale = max(float(np.sqrt(np.mean(edges**2))), 1e-6)
+        diffs = np.concatenate([np.diff(y_mono[s_lo:s_hi]), np.diff(y_mono[e_lo:e_hi])])
+        slope_scale = (
+            max(float(np.sqrt(np.mean(diffs**2))), 1e-6) if len(diffs) else 1e-6
+        )
+
+        def _macro_at_indices(indices: np.ndarray, offset: int) -> np.ndarray:
+            """Evaluate linear-fit slope starting at ``indices + offset``."""
+            starts = indices + offset
+            # Vectorize via np.correlate over the contiguous bounding slice.
+            raw_lo = int(np.min(starts))
+            raw_hi = int(np.max(starts)) + w
+            pad_lo = max(0, -raw_lo)
+            pad_hi = max(0, raw_hi - n_tot)
+            slice_lo = max(0, raw_lo)
+            slice_hi = min(n_tot, raw_hi)
+            if slice_hi <= slice_lo:
+                return np.zeros(len(indices), dtype=np.float64)
+            seg = y_mono[slice_lo:slice_hi]
+            if pad_lo > 0 or pad_hi > 0:
+                seg = np.pad(seg, (pad_lo, pad_hi), mode="edge")
+            corr = np.correlate(seg, kernel, mode="valid")
+            return corr[starts - raw_lo]
+
+        if preserve_length:
+            min_shift = max(-radius, -start_sample)
+            max_shift = min(radius, n_tot - end_sample)
+            if min_shift > max_shift:
+                return start_sample, end_sample
+            d = np.arange(min_shift, max_shift + 1, dtype=np.int64)
+            s_idx = start_sample + d
+            e_idx = end_sample + d
+            s_val = y_mono[s_idx]
+            e_val = y_mono[e_idx - 1]
+            s_prev = y_mono[np.maximum(0, s_idx - 1)]
+            e_next = y_mono[np.minimum(n_tot - 1, e_idx)]
+            s_slope1 = y_mono[np.minimum(n_tot - 1, s_idx + 1)] - s_val
+            e_slope1 = e_val - y_mono[np.maximum(0, e_idx - 2)]
+
+            s_macro = _macro_at_indices(s_idx, 0)
+            s_pre_macro = _macro_at_indices(s_idx, -w)
+            e_macro = _macro_at_indices(e_idx, -w)
+            e_post_macro = _macro_at_indices(e_idx, 0)
+
+            all_macro = np.concatenate([s_macro, e_macro])
+            macro_scale = max(
+                float(np.sqrt(np.mean(all_macro**2))), slope_scale * 0.5, 1e-6
+            )
+
+            s_true_zc = (
+                (s_prev * s_val <= 0.0) & (s_pre_macro * s_macro > 0.0)
+            ).astype(np.float64)
+            e_true_zc = (
+                (e_val * e_next <= 0.0) & (e_macro * e_post_macro > 0.0)
+            ).astype(np.float64)
+            zero_score = 1.0 / (
+                1.0 + 25.0 * ((s_val / amp_scale) ** 2 + (e_val / amp_scale) ** 2)
+            )
+            join_step = s_val - e_val
+            val_err = (join_step - 0.5 * (s_slope1 + e_slope1)) / amp_scale
+            slp1_err = (s_slope1 - e_slope1) / slope_scale
+            slp_macro_err = (s_macro - e_macro) / macro_scale
+            wrap_score = 1.0 / (
+                1.0 + 16.0 * val_err**2 + slp1_err**2 + 3.0 * slp_macro_err**2
+            )
+            same_dir = np.where(
+                (s_macro * e_macro > 0.0)
+                & (np.abs(s_macro - e_macro) <= 0.65 * macro_scale),
+                1.0,
+                0.1,
+            )
+            tiebreak = 1.0 - 0.02 * (np.abs(d) / max(radius, 1))
+            scores = (
+                0.55 * wrap_score * same_dir
+                + 0.35 * zero_score * (0.25 + 0.75 * wrap_score)
+                + 0.10 * 0.5 * (s_true_zc + e_true_zc) * same_dir
+            ) * tiebreak
+
+            best_pos = int(np.argmax(scores))
+            zero_hits = np.where(d == 0)[0]
+            if len(zero_hits):
+                base_pos = int(zero_hits[0])
+                base_wrap = float(wrap_score[base_pos])
+                valid_mask = (wrap_score >= base_wrap - 0.10) | (
+                    (wrap_score >= 0.80) & (same_dir == 1.0)
+                )
+                if not bool(valid_mask[best_pos]):
+                    valid_indices = np.where(valid_mask)[0]
+                    if len(valid_indices):
+                        best_pos = int(
+                            valid_indices[int(np.argmax(scores[valid_indices]))]
+                        )
+                    else:
+                        best_pos = base_pos
+            best_d = int(d[best_pos])
+            return start_sample + best_d, end_sample + best_d
+
+        # Independent zero-crossing snap for both ends using macroscopic slopes.
+        s_end_limit = min(end_sample - 2, start_sample + radius)
+        s_candidates = np.arange(
+            max(0, start_sample - radius),
+            max(max(0, start_sample - radius), s_end_limit) + 1,
+            dtype=np.int64,
+        )
+        s_val = y_mono[s_candidates]
+        s_prev = y_mono[np.maximum(0, s_candidates - 1)]
+        s_macro = _macro_at_indices(s_candidates, 0)
+        s_pre_macro = _macro_at_indices(s_candidates, -w)
+        s_true_zc = ((s_prev * s_val <= 0.0) & (s_pre_macro * s_macro > 0.0)).astype(
+            np.float64
+        )
+        s_zero = 1.0 / (1.0 + 25.0 * (s_val / amp_scale) ** 2)
+        s_tie = 1.0 - 0.05 * (np.abs(s_candidates - start_sample) / max(radius, 1))
+        s_scores = (s_zero + 0.25 * s_true_zc) * s_tie
+        best_s_pos = int(np.argmax(s_scores))
+        best_s = int(s_candidates[best_s_pos])
+        best_s_macro = float(s_macro[best_s_pos])
+
+        e_start_limit = max(best_s + 2, end_sample - radius)
+        e_max_limit = min(n_tot, end_sample + radius)
+        if e_start_limit > e_max_limit:
+            return best_s, end_sample
+        e_candidates = np.arange(e_start_limit, e_max_limit + 1, dtype=np.int64)
+        e_val = y_mono[e_candidates - 1]
+        e_next = y_mono[np.minimum(n_tot - 1, e_candidates)]
+        e_macro = _macro_at_indices(e_candidates, -w)
+        e_post_macro = _macro_at_indices(e_candidates, 0)
+        e_true_zc = ((e_val * e_next <= 0.0) & (e_macro * e_post_macro > 0.0)).astype(
+            np.float64
+        )
+        macro_scale = max(
+            float(np.sqrt(np.mean(np.concatenate([s_macro, e_macro]) ** 2))),
+            slope_scale * 0.5,
+            1e-6,
+        )
+        e_zero = 1.0 / (1.0 + 25.0 * (e_val / amp_scale) ** 2)
+        same_dir_e = np.where(
+            (e_macro * best_s_macro > 0.0)
+            & (np.abs(e_macro - best_s_macro) <= 0.65 * macro_scale),
+            1.0,
+            0.0,
+        )
+        e_tie = 1.0 - 0.05 * (np.abs(e_candidates - end_sample) / max(radius, 1))
+        e_scores = (e_zero + 0.25 * e_true_zc + 0.45 * same_dir_e) * e_tie
+        best_e = int(e_candidates[int(np.argmax(e_scores))])
+        return best_s, best_e
+
+    @staticmethod
+    def _overlap_phase_corr(
+        y_mono: np.ndarray,
+        s: int,
+        e: int,
+        ov: int,
+        mode: str,
+    ) -> float | None:
+        """Compute phase correlation across a source-backed crossfade overlap."""
+        n_tot = len(y_mono)
+        if ov < 2:
+            return None
+        if mode == "pre" and s >= ov and e >= ov:
+            a = y_mono[e - ov : e]
+            b = y_mono[s - ov : s]
+        elif mode == "post" and e + ov <= n_tot and s + ov <= n_tot:
+            a = y_mono[e : e + ov]
+            b = y_mono[s : s + ov]
+        else:
+            return None
+        na = float(np.linalg.norm(a))
+        nb = float(np.linalg.norm(b))
+        if na <= 1e-12 or nb <= 1e-12:
+            return None
+        return float(np.clip(np.dot(a, b) / (na * nb), -1.0, 1.0))
+
+    @staticmethod
+    def _nudge_crossfade_anchor_seam(
+        y: np.ndarray,
+        start_sample: int,
+        end_sample: int,
+        seam_search_ms: float,
+        sr: int,
+        crossfade_ms: float,
+        mode_preference: str = "auto",
+    ) -> tuple[int, int, str, int]:
+        """Rigidly shift bounds so a source-backed crossfade wraps at a zero crossing.
+
+        For ``pre`` mode the rendered wrap boundary is ``y[start-1] -> y[start]``;
+        for ``post`` mode it is ``y[end-1] -> y[end]``. Choosing a true zero
+        crossing at that anchor guarantees click-free entry/exit while keeping
+        adjacent-sample continuity across the repeat boundary.
+        """
+        n_tot = len(y)
+        start_sample = max(0, min(start_sample, n_tot - 2))
+        end_sample = max(start_sample + 2, min(end_sample, n_tot))
+        mode, ov = SlicingStage._source_crossfade_plan(
+            n_tot,
+            start_sample,
+            end_sample,
+            sr,
+            crossfade_ms,
+            mode_preference=mode_preference,
+        )
+        radius = int(seam_search_ms * sr / 1000.0)
+        if mode not in ("pre", "post") or ov < 2 or radius < 1:
+            return start_sample, end_sample, mode, ov
+
+        y_mono = (
+            np.asarray(y.mean(axis=1), dtype=np.float64)
+            if y.ndim > 1
+            else np.asarray(y, dtype=np.float64)
+        )
+        if mode == "pre":
+            min_shift = max(-radius, ov - start_sample)
+            max_shift = min(radius, n_tot - end_sample)
+        else:
+            min_shift = max(-radius, -start_sample)
+            max_shift = min(radius, n_tot - ov - end_sample)
+
+        if min_shift > max_shift:
+            return start_sample, end_sample, mode, ov
+
+        d = np.arange(min_shift, max_shift + 1, dtype=np.int64)
+        anchors = (start_sample + d) if mode == "pre" else (end_sample + d)
+        kernel, w = SlicingStage._macro_slope_kernel(
+            sr, max_len=end_sample - start_sample
+        )
+
+        raw_lo = int(np.min(anchors)) - w
+        raw_hi = int(np.max(anchors)) + w
+        pad_lo = max(0, -raw_lo)
+        pad_hi = max(0, raw_hi - n_tot)
+        s_lo = max(0, raw_lo)
+        s_hi = min(n_tot, raw_hi)
+        if s_hi <= s_lo:
+            pre_macro = np.zeros(len(anchors), dtype=np.float64)
+            post_macro = np.zeros(len(anchors), dtype=np.float64)
+        else:
+            seg = y_mono[s_lo:s_hi]
+            if pad_lo > 0 or pad_hi > 0:
+                seg = np.pad(seg, (pad_lo, pad_hi), mode="edge")
+            corr_slope = np.correlate(seg, kernel, mode="valid")
+            pre_macro = corr_slope[anchors - w - raw_lo]
+            post_macro = corr_slope[anchors - raw_lo]
+
+        a_val = y_mono[np.minimum(n_tot - 1, anchors)]
+        a_prev = y_mono[np.maximum(0, anchors - 1)]
+        amp_scale = max(float(np.sqrt(np.mean(a_val**2 + a_prev**2))), 1e-6)
+        anchor_zero_score = 1.0 / (
+            1.0 + 40.0 * ((a_val / amp_scale) ** 2 + (a_prev / amp_scale) ** 2) * 0.5
+        )
+        anchor_true_zc = (
+            (a_prev * a_val <= 0.0) & (pre_macro * post_macro > 0.0)
+        ).astype(np.float64)
+        tiebreak = 1.0 - 0.03 * (np.abs(d) / max(radius, 1))
+        pre_score = (0.70 * anchor_zero_score + 0.30 * anchor_true_zc) * tiebreak
+
+        # Evaluate overlap phase correlation only across the top ~32 anchor candidates.
+        top_k = min(32, len(d))
+        top_indices = np.argpartition(pre_score, -top_k)[-top_k:]
+        best_d = int(d[int(top_indices[0])])
+        best_total = -1e9
+        for pos in top_indices:
+            shift = int(d[int(pos)])
+            s_c = start_sample + shift
+            e_c = end_sample + shift
+            p_corr = SlicingStage._overlap_phase_corr(y_mono, s_c, e_c, ov, mode)
+            phase_term = 0.0 if p_corr is None else p_corr
+            total = float(pre_score[int(pos)]) + 0.25 * phase_term
+            if total > best_total:
+                best_total = total
+                best_d = shift
+
+        return start_sample + best_d, end_sample + best_d, mode, ov
+
+    def resolve_auto_seam(
+        self,
+        y: np.ndarray,
+        sr: int,
+        start_sample: int,
+        end_sample: int,
+        seam_search_ms: float = 15.0,
+    ) -> tuple[np.ndarray, int, int, str, int, dict[str, Any], dict[str, Any]]:
+        """Option B Auto Waterfall: Natural 0 ms first, then source-backed crossfades.
+
+        Strictly preserves original untouched sample count with zero resampling
+        or time-stretching. Returns ``(audio, actual_start, actual_end, mode,
+        overlap_samples, diagnostics, resolved_settings)``.
+        """
+        y_mono = (
+            np.asarray(y.mean(axis=1), dtype=np.float64)
+            if y.ndim > 1
+            else np.asarray(y, dtype=np.float64)
+        )
+        req_start = start_sample
+        req_end = end_sample
+
+        def _rank_key(diag: dict[str, Any]) -> tuple[int, float]:
+            n_reasons = len(diag.get("seam_rejection_reasons") or [])
+            dip = min(0.0, float(diag.get("crossfade_rms_dip_db", 0.0)))
+            score = (
+                float(diag.get("rendered_seam_score", 0.0))
+                - 0.1 * n_reasons
+                + dip * 0.05
+            )
+            return (1 if diag.get("seam_clean") else 0, score)
+
+        # Tier 1: Natural (0 ms crossfade, rigid same-polarity zero-crossing cut)
+        s0, e0 = self._nudge_zero_crossing_seam(
+            y, req_start, req_end, seam_search_ms, sr, preserve_length=True
+        )
+        audio0 = y[s0:e0].copy()
+        diag0 = self.compute_seam_diagnostics(
+            y=y,
+            sr=sr,
+            req_start=req_start,
+            req_end=req_end,
+            actual_start=s0,
+            actual_end=e0,
+            rendered_audio=audio0,
+            crossfade_mode_used="none",
+            crossfade_samples=0,
+            seam_strategy_used="natural_zero_crossing",
+        )
+        settings0: dict[str, Any] = {
+            "seam_strategy": "auto",
+            "seam_strategy_used": "natural_zero_crossing",
+            "loop_crossfade_ms": 0.0,
+            "crossfade_curve": "smoothstep",
+            "crossfade_mode": "auto",
+            "seam_nudge_mode": "zero_crossing",
+            "seam_search_ms": float(seam_search_ms),
+        }
+        if diag0["seam_clean"] and diag0["rendered_rms_delta_db"] >= -6.0:
+            return audio0, s0, e0, "none", 0, diag0, settings0
+
+        best = (audio0, s0, e0, "none", 0, diag0, settings0)
+        best_rank = _rank_key(diag0)
+
+        # Tier 2: Escalating source-backed crossfades preserving exact length
+        for xf_ms in (5.0, 15.0, 30.0):
+            s_x, e_x, mode_x, ov_x = self._nudge_crossfade_anchor_seam(
+                y, req_start, req_end, seam_search_ms, sr, xf_ms, mode_preference="auto"
+            )
+            if mode_x == "internal" or mode_x == "none":
+                continue
+            p_corr = (
+                self._overlap_phase_corr(y_mono, s_x, e_x, ov_x, mode_x)
+                if mode_x in ("pre", "post")
+                else None
+            )
+            curve = (
+                "smoothstep" if (p_corr is None or p_corr >= 0.25) else "equal_power"
+            )
+            audio_x, actual_ov = self._apply_source_backed_crossfade(
+                y, s_x, e_x, sr, xf_ms, mode_preference=mode_x, curve=curve
+            )
+            strat = f"auto_crossfade_{int(xf_ms)}ms"
+            diag_x = self.compute_seam_diagnostics(
+                y=y,
+                sr=sr,
+                req_start=req_start,
+                req_end=req_end,
+                actual_start=s_x,
+                actual_end=e_x,
+                rendered_audio=audio_x,
+                crossfade_mode_used=mode_x,
+                crossfade_samples=actual_ov,
+                seam_strategy_used=strat,
+            )
+            settings_x: dict[str, Any] = {
+                "seam_strategy": "auto",
+                "seam_strategy_used": strat,
+                "loop_crossfade_ms": float(xf_ms),
+                "crossfade_curve": curve,
+                "crossfade_mode": mode_x,
+                "seam_nudge_mode": "zero_crossing",
+                "seam_search_ms": float(seam_search_ms),
+            }
+            if diag_x["seam_clean"]:
+                return audio_x, s_x, e_x, mode_x, actual_ov, diag_x, settings_x
+            rk = _rank_key(diag_x)
+            if rk > best_rank:
+                best_rank = rk
+                best = (audio_x, s_x, e_x, mode_x, actual_ov, diag_x, settings_x)
+
+        # Tier 3: Honest failure — return least-bad candidate flagged unclean.
+        b_audio, b_s, b_e, b_mode, b_ov, b_diag, b_settings = best
+        b_diag = {
+            **b_diag,
+            "seam_clean": False,
+            "seam_strategy_used": "unclean_fallback",
+        }
+        b_settings = {**b_settings, "seam_strategy_used": "unclean_fallback"}
+        return b_audio, b_s, b_e, b_mode, b_ov, b_diag, b_settings
 
     @staticmethod
     def _write_smpl_chunk(
@@ -747,14 +1382,24 @@ class SlicingStage(AudioProcessingStage):
         is_unstretched = abs(stretch_factor - 1.0) <= 1e-4
 
         if is_unstretched and nudge_mode != "off" and seam_search_ms > 0:
-            start_sample, end_sample = self._nudge_loop_seam(
-                y,
-                start_sample,
-                end_sample,
-                seam_search_ms,
-                sr,
-                preserve_length=(nudge_mode == "rigid"),
-            )
+            if nudge_mode in ("zero_crossing", "zero_crossing_free"):
+                start_sample, end_sample = self._nudge_zero_crossing_seam(
+                    y,
+                    start_sample,
+                    end_sample,
+                    seam_search_ms,
+                    sr,
+                    preserve_length=(nudge_mode == "zero_crossing"),
+                )
+            else:
+                start_sample, end_sample = self._nudge_loop_seam(
+                    y,
+                    start_sample,
+                    end_sample,
+                    seam_search_ms,
+                    sr,
+                    preserve_length=(nudge_mode == "rigid"),
+                )
 
         raw_frag = y[start_sample:end_sample]
         if len(raw_frag) < 2 or target_samples < 2:
@@ -854,6 +1499,21 @@ class SlicingStage(AudioProcessingStage):
             return self.render_tiled_loop_audio(
                 y, sr, start_sample, end_sample, target_samples, params
             )
+        seam_strategy = str(params.get("seam_strategy", "manual"))
+        if seam_strategy not in VALID_SEAM_STRATEGIES:
+            raise ValueError(f"Unknown seam strategy '{seam_strategy}'")
+        if seam_strategy == "auto":
+            seam_search_ms = float(params.get("seam_search_ms", 15.0))
+            slice_audio, actual_s, actual_e, _, _, _, _ = self.resolve_auto_seam(
+                y, sr, start_sample, end_sample, seam_search_ms=seam_search_ms
+            )
+            tail_end_sample = actual_e
+            if tail_end_time is not None:
+                tail_end_sample = min(max(int(tail_end_time * sr), actual_e), len(y))
+            loop_frames = len(slice_audio)
+            if tail_end_sample > actual_e:
+                slice_audio = np.concatenate([slice_audio, y[actual_e:tail_end_sample]])
+            return slice_audio, actual_s, actual_e, tail_end_sample, loop_frames
         preserve_length = params.get("preserve_loop_length", True)
         nudge_mode = params.get("seam_nudge_mode")
         if nudge_mode is None:
@@ -867,17 +1527,45 @@ class SlicingStage(AudioProcessingStage):
             raise ValueError(f"Unknown crossfade curve '{curve}'")
         if mode_preference not in VALID_CROSSFADE_MODES:
             raise ValueError(f"Unknown crossfade mode '{mode_preference}'")
+        crossfade_ms = float(params.get("loop_crossfade_ms", 10.0))
+        apply_fades = bool(params.get("apply_fades", True))
         # For loops, first nudge bounds to the cleanest local wraparound
         # seam — good boundary placement beats any crossfade.
         if nudge_mode != "off" and seam_search_ms > 0:
-            start_sample, end_sample = self._nudge_loop_seam(
-                y,
-                start_sample,
-                end_sample,
-                seam_search_ms,
-                sr,
-                preserve_length=(nudge_mode == "rigid"),
-            )
+            if (
+                apply_fades
+                and crossfade_ms > 0.0
+                and nudge_mode == "zero_crossing"
+                and preserve_length
+                and mode_preference != "internal"
+            ):
+                start_sample, end_sample, _, _ = self._nudge_crossfade_anchor_seam(
+                    y,
+                    start_sample,
+                    end_sample,
+                    seam_search_ms,
+                    sr,
+                    crossfade_ms,
+                    mode_preference=mode_preference,
+                )
+            elif nudge_mode in ("zero_crossing", "zero_crossing_free"):
+                start_sample, end_sample = self._nudge_zero_crossing_seam(
+                    y,
+                    start_sample,
+                    end_sample,
+                    seam_search_ms,
+                    sr,
+                    preserve_length=(nudge_mode == "zero_crossing"),
+                )
+            else:
+                start_sample, end_sample = self._nudge_loop_seam(
+                    y,
+                    start_sample,
+                    end_sample,
+                    seam_search_ms,
+                    sr,
+                    preserve_length=(nudge_mode == "rigid"),
+                )
         # Optional imbricate tail: the exported file keeps the natural
         # decay past the musical boundary so the next chunk can overlap
         # it instead of needing a crossfade.
@@ -949,65 +1637,95 @@ class SlicingStage(AudioProcessingStage):
             raise ValueError("Loop is shorter than the minimum sample length")
         req_start = max(round(start_time * sr), 0)
         req_end = min(req_start + round((end_time - start_time) * sr), len(y))
-        audio, start, end, _, frames = self.render_loop_audio(
-            y, sr, req_start, req_end, settings
-        )
         target_duration = settings.get("target_duration")
         is_tiled = (
             isinstance(target_duration, (int, float))
             and np.isfinite(target_duration)
             and target_duration > 0
         )
-        crossfade_samples = 0
-        crossfade_mode_used = "none"
-        pre_ov: int | None = None
-        post_ov: int | None = None
-        mode_preference = str(settings.get("crossfade_mode", "auto"))
-        if settings.get("apply_fades", True):
-            if is_tiled:
-                crossfade_samples = max(
-                    int(settings.get("loop_crossfade_ms", 10.0) * sr / 1000.0), 0
-                )
-                crossfade_mode_used = "tiled" if crossfade_samples >= 2 else "none"
-            elif mode_preference == "internal":
-                crossfade_samples = max(0, end - start - frames)
-                crossfade_mode_used = "internal" if crossfade_samples >= 2 else "none"
-            elif settings.get("preserve_loop_length", True):
-                crossfade_mode_used, crossfade_samples = self._source_crossfade_plan(
-                    len(y),
-                    start,
-                    end,
-                    sr,
-                    settings.get("loop_crossfade_ms", 10.0),
-                    mode_preference=mode_preference,
-                )
-                if crossfade_mode_used == "centered":
-                    raw_ov = min(
-                        max(
-                            int(settings.get("loop_crossfade_ms", 10.0) * sr / 1000.0),
-                            0,
-                        ),
-                        (end - start) // 2,
+        if not is_tiled and settings.get("seam_strategy") == "auto":
+            (
+                audio,
+                start,
+                end,
+                crossfade_mode_used,
+                crossfade_samples,
+                seam_diagnostics,
+                resolved_settings,
+            ) = self.resolve_auto_seam(
+                y,
+                sr,
+                req_start,
+                req_end,
+                seam_search_ms=float(settings.get("seam_search_ms", 15.0)),
+            )
+            frames = len(audio)
+            settings = {**settings, **resolved_settings}
+        else:
+            audio, start, end, _, frames = self.render_loop_audio(
+                y, sr, req_start, req_end, settings
+            )
+            crossfade_samples = 0
+            crossfade_mode_used = "none"
+            pre_ov: int | None = None
+            post_ov: int | None = None
+            mode_preference = str(settings.get("crossfade_mode", "auto"))
+            if settings.get("apply_fades", True):
+                if is_tiled:
+                    crossfade_samples = max(
+                        int(settings.get("loop_crossfade_ms", 10.0) * sr / 1000.0), 0
                     )
-                    pre_ov, post_ov = self._centered_overlap_split(
-                        len(y), start, end, raw_ov
+                    crossfade_mode_used = "tiled" if crossfade_samples >= 2 else "none"
+                elif mode_preference == "internal":
+                    crossfade_samples = max(0, end - start - frames)
+                    crossfade_mode_used = (
+                        "internal" if crossfade_samples >= 2 else "none"
                     )
-            else:
-                crossfade_samples = max(0, end - start - frames)
-                crossfade_mode_used = "internal" if crossfade_samples >= 2 else "none"
-        seam_diagnostics = self.compute_seam_diagnostics(
-            y=y,
-            sr=sr,
-            req_start=req_start,
-            req_end=req_end,
-            actual_start=start,
-            actual_end=end,
-            rendered_audio=audio,
-            crossfade_mode_used=crossfade_mode_used,
-            crossfade_samples=crossfade_samples,
-            pre_overlap_samples=pre_ov,
-            post_overlap_samples=post_ov,
-        )
+                elif settings.get("preserve_loop_length", True):
+                    crossfade_mode_used, crossfade_samples = (
+                        self._source_crossfade_plan(
+                            len(y),
+                            start,
+                            end,
+                            sr,
+                            settings.get("loop_crossfade_ms", 10.0),
+                            mode_preference=mode_preference,
+                        )
+                    )
+                    if crossfade_mode_used == "centered":
+                        raw_ov = min(
+                            max(
+                                int(
+                                    settings.get("loop_crossfade_ms", 10.0)
+                                    * sr
+                                    / 1000.0
+                                ),
+                                0,
+                            ),
+                            (end - start) // 2,
+                        )
+                        pre_ov, post_ov = self._centered_overlap_split(
+                            len(y), start, end, raw_ov
+                        )
+                else:
+                    crossfade_samples = max(0, end - start - frames)
+                    crossfade_mode_used = (
+                        "internal" if crossfade_samples >= 2 else "none"
+                    )
+            seam_diagnostics = self.compute_seam_diagnostics(
+                y=y,
+                sr=sr,
+                req_start=req_start,
+                req_end=req_end,
+                actual_start=start,
+                actual_end=end,
+                rendered_audio=audio,
+                crossfade_mode_used=crossfade_mode_used,
+                crossfade_samples=crossfade_samples,
+                pre_overlap_samples=pre_ov,
+                post_overlap_samples=post_ov,
+                seam_strategy_used=str(settings.get("seam_strategy_used", "manual")),
+            )
         self._save_audio_slice(
             audio, sr, output_path, settings["bit_depth"], settings["normalize"]
         )

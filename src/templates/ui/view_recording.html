@@ -55,7 +55,7 @@
         data-active-job-url="{{ url_for('project_job_status', project_id=recording.project_id, job_id=latest_chunk_job.id) }}"
         {% endif %}>
         <div class="panel-heading">
-            <h2 class="text-lg">Passage Chunks (Silence Splitting)</h2>
+            <h2 class="text-lg">Passage Chunks (Silence &amp; Tempo Splitting)</h2>
             <span id="passage-count-badge" class="badge badge-ghost">{{ child_chunks|length }} passages</span>
         </div>
         <div class="card-body space-y-4">
@@ -79,6 +79,11 @@
                     </div>
                 </div>
                 <div class="flex flex-wrap items-center gap-3">
+                    <label for="chunk_split_tempo" class="flex items-center gap-2 text-sm cursor-pointer">
+                        <input type="hidden" name="split_on_tempo_changes" value="false">
+                        <input id="chunk_split_tempo" name="split_on_tempo_changes" type="checkbox" value="true" class="checkbox checkbox-sm" {% if chunk_form_defaults.split_on_tempo_changes %}checked{% endif %}>
+                        <span>Split on tempo changes</span>
+                    </label>
                     <button type="submit" id="chunk-submit-btn" class="btn btn-sm btn-secondary" {% if latest_chunk_job and latest_chunk_job.status in ('queued', 'running') %}disabled{% endif %}>
                         {% if child_chunks %}Re-split passages{% else %}Split into passages by silence{% endif %}
                     </button>
@@ -144,7 +149,7 @@
                         <button type="button" id="tl-pan-right" class="btn btn-xs btn-outline">Later</button>
                         <span id="tl-window-label" class="text-xs font-mono text-base-content/70"></span>
                     </div>
-                    <svg id="chunk-timeline-svg" viewBox="0 0 1200 160" class="w-full border border-base-300 rounded-box bg-base-100" role="img" aria-label="Full recording timeline showing kept passages and discarded silence">{{ timeline_svg_inner | safe }}</svg>
+                    <div id="chunk-timeline-waveform" class="w-full max-w-full overflow-hidden border border-base-300 rounded-box bg-base-100 p-2" role="region" aria-label="Full recording timeline showing kept passages and discarded silence">{{ timeline_svg_inner | safe }}</div>
                     <svg id="chunk-level-svg" viewBox="0 0 1200 90" class="w-full border border-base-300 rounded-box bg-base-100" role="img" aria-label="Recording loudness profile with noise floor and hysteresis thresholds">{{ level_svg_inner | safe }}</svg>
                 </div>
             </div>
@@ -180,6 +185,9 @@
                                     {% else %}
                                     <span class="badge badge-xs badge-outline ml-1" title="Standalone WAV written on disk">WAV</span>
                                     {% endif %}
+                                    {% if cmeta.get('provenance', {}).get('split_reason') == 'tempo_change' %}
+                                    <span class="badge badge-xs badge-info ml-1" title="Split at an intra-passage tempo change">Tempo split</span>
+                                    {% endif %}
                                 </td>
                                 <td class="font-mono text-xs whitespace-nowrap">
                                     {% set s0 = chunk.source_start_time or 0 %}
@@ -187,7 +195,12 @@
                                     {{ '%d:%04.1f'|format((s0 // 60)|int, s0 % 60) }}–{{ '%d:%04.1f'|format((s1 // 60)|int, s1 % 60) }}
                                 </td>
                                 <td class="font-mono text-xs whitespace-nowrap">{{ '%.1f'|format(chunk.duration or 0) }} s</td>
-                                <td class="font-mono text-xs whitespace-nowrap">{% if cmeta.get('detected_bpm') %}{{ '%.0f'|format(cmeta.get('detected_bpm')) }}{% else %}—{% endif %}</td>
+                                <td class="font-mono text-xs whitespace-nowrap">
+                                    {% if cmeta.get('detected_bpm') %}{{ '%.0f'|format(cmeta.get('detected_bpm')) }}{% else %}—{% endif %}
+                                    {% if chunk.needs_bpm_review %}
+                                    <span class="badge badge-xs badge-warning ml-1" title="Low grid alignment or drifting tempo — review BPM">?</span>
+                                    {% endif %}
+                                </td>
                                 <td class="font-mono text-xs whitespace-nowrap">{% if cmeta.get('rms_db') is not none %}{{ '%.1f'|format(cmeta.get('rms_db')) }} dB{% else %}—{% endif %}</td>
                                 <td class="font-mono text-xs">{{ chunk_sample_counts.get(chunk.id, 0) }}</td>
                                 <td><audio controls preload="none" class="h-8 max-w-[180px]" src="{{ url_for('recording_source_audio', project_id=recording.project_id, recording_id=chunk.id) }}"></audio></td>
@@ -313,5 +326,10 @@
 
 {% block scripts %}
 {{ super() }}
+<script src="{{ url_for('static', path='vendor/wavesurfer/wavesurfer.min.js') }}{% if asset_v is defined %}?v={{ asset_v('vendor/wavesurfer/wavesurfer.min.js') }}{% endif %}"></script>
+<script src="{{ url_for('static', path='vendor/wavesurfer/regions.min.js') }}{% if asset_v is defined %}?v={{ asset_v('vendor/wavesurfer/regions.min.js') }}{% endif %}"></script>
+<script src="{{ url_for('static', path='vendor/wavesurfer/timeline.min.js') }}{% if asset_v is defined %}?v={{ asset_v('vendor/wavesurfer/timeline.min.js') }}{% endif %}"></script>
+<script src="{{ url_for('static', path='vendor/wavesurfer/zoom.min.js') }}{% if asset_v is defined %}?v={{ asset_v('vendor/wavesurfer/zoom.min.js') }}{% endif %}"></script>
+<script src="{{ url_for('static', path='wavesurfer-helpers.js') }}{% if asset_v is defined %}?v={{ asset_v('wavesurfer-helpers.js') }}{% endif %}"></script>
 <script src="{{ url_for('static', path='chunking-monitor.js') }}{% if asset_v is defined %}?v={{ asset_v('chunking-monitor.js') }}{% endif %}"></script>
 {% endblock %}

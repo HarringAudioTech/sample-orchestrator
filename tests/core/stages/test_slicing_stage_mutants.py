@@ -72,6 +72,7 @@ class TestDefaultsAndProperties:
             "crossfade_curve": "smoothstep",
             "crossfade_mode": "auto",
             "seam_nudge_mode": "rigid",
+            "seam_strategy": "manual",
             "seam_search_ms": 10.0,
             "preserve_loop_length": True,
             "write_smpl_metadata": True,

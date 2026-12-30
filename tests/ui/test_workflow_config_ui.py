@@ -69,6 +69,9 @@ class TestGuidedLoopPlanning:
         data = overview.json()
         assert data["duration"] == 1.0
         assert data["bpm"] == 120.0
+        assert "bpm_confidence" in data
+        assert "needs_bpm_review" in data
+        assert isinstance(data["tempo_candidates"], list)
         assert len(data["peaks"]) == 1200
         assert data["rms_reference"] > 0
         assert client.get(f"{base}/source").content.startswith(b"RIFF")
@@ -84,7 +87,10 @@ class TestGuidedLoopPlanning:
         assert response.status_code == 200
         assert response.json()["slices"] == []
         assert captured["path"] == str(path)
-        assert captured["params"]["loop_detection"]["min_score"] == 0.6
+        assert captured["params"]["loop_detection"]["min_score"] == 0.74
+        assert captured["params"]["loop_detection"]["seam_policy"] == "strict"
+        assert captured["params"]["loop_detection"]["exclude_drones"] is True
+        assert captured["params"]["loop_detection"]["max_same_scale_overlap"] == 0.50
         assert (
             session.query(SampleModel)
             .filter(SampleModel.recording_id == recording.id)
@@ -95,9 +101,9 @@ class TestGuidedLoopPlanning:
             client.get(f"/projects/999/recordings/{recording.id}/source").status_code
             == 404
         )
-        assert (
-            client.post(f"{base}/plan", data={"loop_count": "10000"}).status_code == 422
-        )
+        assert captured["params"]["loop_detection"]["exhaustive"] is True
+        assert captured["params"]["loop_detection"]["reject_unclean_seams"] is True
+        assert "max_candidates" not in captured["params"]["loop_detection"]
 
     def test_source_errors_and_fallback(
         self, client: TestClient, session: Session, tmp_path, monkeypatch
@@ -199,11 +205,27 @@ class TestGuidedLoopPlanning:
 
         params = _guided_loop_params({}, 120.0)
         assert params["one_shot_detection"] == {"enabled": False}
+        assert params["loop_detection"]["exhaustive"] is True
+        assert params["loop_detection"]["bar_counts"] == (1, 2, 4)
+        assert params["loop_detection"]["min_score"] == 0.65
+        assert params["loop_detection"]["seam_policy"] == "clean"
+        assert params["loop_detection"]["reject_unclean_seams"] is True
+        assert params["loop_detection"]["exclude_drones"] is True
+        assert params["loop_detection"]["max_same_scale_overlap"] == 0.75
         assert params["loop_detection"]["min_loop_length"] == 2.0
         assert params["loop_detection"]["max_loop_length"] == 8.0
+        assert params["loop_detection"]["silence_top_db"] is None
+        assert "max_candidates" not in params["loop_detection"]
+        explore = _guided_loop_params({"loop_selectivity": "explore"}, 120.0)
+        assert explore["loop_detection"]["min_score"] == 0.48
+        assert explore["loop_detection"]["seam_policy"] == "permissive"
+        assert explore["loop_detection"]["reject_unclean_seams"] is False
+        assert explore["loop_detection"]["exclude_drones"] is False
+        assert explore["loop_detection"]["max_same_scale_overlap"] is None
         eight_bar = _guided_loop_params(
             {"loop_min_bars": "1", "loop_max_bars": "8"}, 120.0
         )
+        assert eight_bar["loop_detection"]["bar_counts"] == (1, 2, 4, 8)
         assert eight_bar["loop_detection"]["max_loop_length"] == 16.0
         for form in (
             {"loop_min_bars": "4", "loop_max_bars": "1"},
@@ -217,6 +239,92 @@ class TestGuidedLoopPlanning:
                 _guided_loop_params(form, 120.0)
             assert error.value.status_code == 422
 
+    def test_guided_preview_is_uncapped_and_responds_to_settings(self, tmp_path):
+        """Guided exhaustive preview returns > 12 candidates and reacts to bar/selectivity."""
+        import numpy as np
+        import soundfile as sf
+
+        from src.ui.routes import _guided_loop_params, _preview_loop_plan
+
+        sr = 22050
+        beat = int(0.5 * sr)
+        bar = 4 * beat
+        one_bar = np.zeros(bar, dtype=np.float32)
+        t_hit = np.arange(int(0.18 * sr), dtype=np.float32) / sr
+        kick = (
+            0.7
+            * np.sin(2 * np.pi * (55 + 90 * np.exp(-25 * t_hit)) * t_hit)
+            * np.exp(-12 * t_hit)
+        )
+        for b in range(4):
+            one_bar[b * beat : b * beat + len(kick)] += kick.astype(np.float32)
+        audio = np.tile(one_bar, 6)  # 6 bars = 12 s @ 120 BPM
+        path = tmp_path / "groove.wav"
+        sf.write(path, audio, sr)
+
+        one_to_four = _preview_loop_plan(
+            str(path),
+            _guided_loop_params(
+                {
+                    "loop_min_bars": "1",
+                    "loop_max_bars": "4",
+                    "loop_selectivity": "explore",
+                    "loop_bpm": "120",
+                },
+                120.0,
+            ),
+        )
+        one_only = _preview_loop_plan(
+            str(path),
+            _guided_loop_params(
+                {
+                    "loop_min_bars": "1",
+                    "loop_max_bars": "1",
+                    "loop_selectivity": "explore",
+                    "loop_bpm": "120",
+                },
+                120.0,
+            ),
+        )
+        assert len(one_to_four) > 12
+        assert len(one_to_four) > len(one_only)
+        assert all(s["metadata"]["source"] == "loop_detection" for s in one_to_four)
+        assert all(
+            s["metadata"]["cluster_role"] in ("lead", "variant")
+            and "cluster_id" in s["metadata"]
+            and "lead_index" in s["metadata"]
+            and "relation_summary" in s["metadata"]
+            for s in one_to_four
+        )
+        assert getattr(one_to_four, "cluster_count", 0) >= 1
+
+        # Selectivity presets produce monotonic candidate counts
+        strict_plan = _preview_loop_plan(
+            str(path),
+            _guided_loop_params(
+                {
+                    "loop_min_bars": "1",
+                    "loop_max_bars": "4",
+                    "loop_selectivity": "strict",
+                    "loop_bpm": "120",
+                },
+                120.0,
+            ),
+        )
+        balanced_plan = _preview_loop_plan(
+            str(path),
+            _guided_loop_params(
+                {
+                    "loop_min_bars": "1",
+                    "loop_max_bars": "4",
+                    "loop_selectivity": "balanced",
+                    "loop_bpm": "120",
+                },
+                120.0,
+            ),
+        )
+        assert len(strict_plan) <= len(balanced_plan) <= len(one_to_four)
+
 
 class TestWorkflowConfigUI:
     def test_process_page_renders_stage_params(
@@ -228,6 +336,9 @@ class TestWorkflowConfigUI:
             f"/projects/{recording.project_id}/recordings/{recording.id}/process"
         )
         assert response.status_code == 200
+        assert 'id="loop_silence"' not in response.text
+        assert 'id="loop_count"' not in response.text
+        assert 'id="loop-seam-nudge-mode"' not in response.text
         html = response.text
         # Typed widgets: int/float/str/bool/json all appear somewhere
         assert 'name="param_0_amount"' in html  # noise_reduction float

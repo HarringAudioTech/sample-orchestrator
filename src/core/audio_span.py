@@ -221,7 +221,10 @@ def analyze_passage_span(src_path: str, passage: DetectedPassage) -> dict[str, A
     bpm_info = LoopEvaluator._detect_bpm_info(mono, sr)
     bpm = float(bpm_info["bpm"])
     snapped = bool(bpm_info["snapped"])
-    reliable = snapped and bpm > 0
+    bpm_confidence = float(
+        bpm_info.get("confidence", 0.85 if (snapped and bpm > 0) else 0.25)
+    )
+    needs_review = bpm <= 0 or bpm_confidence < 0.45
     return {
         "file_size_bytes": 0,
         "sample_rate": int(sr),
@@ -230,6 +233,10 @@ def analyze_passage_span(src_path: str, passage: DetectedPassage) -> dict[str, A
         "detected_bpm": bpm,
         "raw_bpm": float(bpm_info["raw_bpm"]),
         "bpm_snapped": snapped,
-        "bpm_confidence": 0.85 if reliable else 0.25,
-        "needs_bpm_review": not reliable,
+        "bpm_confidence": bpm_confidence,
+        "needs_bpm_review": needs_review,
+        "tempo_candidates": list(bpm_info.get("tempo_candidates") or []),
+        "bpm_grid_lock": float(bpm_info.get("grid_lock", 0.0)),
+        "bpm_grid_error_ms": bpm_info.get("grid_error_ms"),
+        "bpm_grid_drift_ms": bpm_info.get("grid_drift_ms"),
     }

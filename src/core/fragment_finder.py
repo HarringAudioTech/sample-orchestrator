@@ -191,6 +191,8 @@ class FragmentLoopFinder:
         max_stretch_ratio: float = 0.05,
         allow_marginal_stretch: bool = True,
         silence_top_db: float | None = 40.0,
+        exhaustive: bool = False,
+        micro_jitter_ms: float = 75.0,
     ) -> None:
         if max_raw_candidates < 1:
             raise ValueError("max_raw_candidates must be positive")
@@ -204,6 +206,8 @@ class FragmentLoopFinder:
         self.max_stretch_ratio = max_stretch_ratio
         self.allow_marginal_stretch = allow_marginal_stretch
         self.silence_top_db = silence_top_db
+        self.exhaustive = exhaustive
+        self.micro_jitter_ms = micro_jitter_ms
 
     def _detect_onsets(
         self, y: np.ndarray, sr: int
@@ -375,7 +379,7 @@ class FragmentLoopFinder:
             self._score_fragment(c, y, sr, evaluator, harmonic_profile)
             for c in retained
         ]
-        return self._select_best(scored)
+        return self._select_best(scored, bpm=bpm)
 
     def _maybe_seam_slide_candidate(
         self,
@@ -586,19 +590,32 @@ class FragmentLoopFinder:
         self,
         scored: list[ScoredFragmentCandidate],
         overlap_threshold: float = 0.5,
+        bpm: float | None = None,
     ) -> list[ScoredFragmentCandidate]:
-        """Rank fragments descending and suppress heavily overlapping same-bar hits."""
+        """Rank fragments descending and suppress duplicates or heavy overlaps.
+
+        In exhaustive mode, bypasses max_candidates and collapses only same-bar
+        micro-jittered starts within ``min(micro_jitter_ms, 0.25 * beat_period)``.
+        """
         filtered = [sc for sc in scored if sc.overall_score >= self.min_score]
         filtered.sort(key=lambda sc: sc.overall_score, reverse=True)
         selected: list[ScoredFragmentCandidate] = []
         for sc in filtered:
-            if len(selected) >= self.max_candidates:
+            if not self.exhaustive and len(selected) >= self.max_candidates:
                 break
             ca = sc.candidate
+            eff_bpm = bpm or ca.bpm or 120.0
+            beat_dur = 60.0 / eff_bpm if eff_bpm > 0 else 0.5
+            jitter_sec = min(max(0.0, self.micro_jitter_ms) / 1000.0, 0.25 * beat_dur)
             overlaps = False
             for existing in selected:
                 cb = existing.candidate
                 if ca.target_bars != cb.target_bars:
+                    continue
+                if self.exhaustive:
+                    if abs(ca.start_time - cb.start_time) <= jitter_sec:
+                        overlaps = True
+                        break
                     continue
                 ov = max(
                     0.0,

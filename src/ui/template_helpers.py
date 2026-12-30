@@ -28,7 +28,7 @@ def _fmt_clock(sec: float) -> str:
 def build_passage_timeline_svg(
     result: dict[str, Any] | None, ready_indices: set[int]
 ) -> tuple[str, str]:
-    """Build server-rendered SVG inner markup for the passage map and dBFS profile."""
+    """Build SSR fallback passage markers (WaveSurfer replaces on mount) and dBFS profile SVG."""
     if not result:
         return "", ""
     peaks = result.get("timeline_peaks") or []
@@ -36,91 +36,37 @@ def build_passage_timeline_svg(
     if not peaks or duration <= 0.0:
         return "", ""
 
-    def x(t: float) -> float:
-        return max(0.0, min(1200.0, (t / duration) * 1200.0))
-
-    # 1) Main waveform + kept/pending/silence ribbon & shaded spans
-    parts: list[str] = []
+    # 1) Non-SVG semantic SSR fallback markers (replaced by WaveSurfer on mount)
+    marker_parts: list[str] = [
+        '<div data-ssr-passage-markers="true" class="flex flex-wrap gap-1 text-xs text-base-content/70">'
+    ]
     for gap in result.get("silence_gaps") or []:
         if len(gap) != 2:
             continue
         s, e = float(gap[0]), float(gap[1])
-        x0 = x(s)
-        w = max(1.0, x(e) - x0)
         tip = html.escape(
             f"Discarded silence: {_fmt_clock(s)}–{_fmt_clock(e)} ({e - s:.1f} s)"
         )
-        # High-contrast top ribbon marker (visible even on 30+ min timelines)
-        parts.append(
-            f'<rect x="{x0:.1f}" y="2" width="{w:.1f}" height="6" fill="#e11d48" />'
+        marker_parts.append(
+            f'<span class="badge badge-xs badge-ghost" data-silence-gap="true" title="{tip}">'
+            f"Silence {_fmt_clock(s)}–{_fmt_clock(e)}</span>"
         )
-        parts.append(
-            f'<rect x="{x0:.1f}" y="10" width="{w:.1f}" height="122" '
-            f'fill="#64748b" fill-opacity="0.24" data-silence-gap="true">'
-            f"<title>{tip}</title></rect>"
-        )
-
     for p in result.get("planned_passages") or []:
         idx = int(p.get("index") or 0)
         a0 = float(p.get("active_start") or 0.0)
         a1 = float(p.get("active_end") or 0.0)
-        rms_db = float(p.get("rms_db") or 0.0)
         is_ready = idx in ready_indices
-        x0 = x(a0)
-        w = max(2.0, x(a1) - x0)
         status = "ready" if is_ready else "pending"
-        color = "#047857" if is_ready else "#d97706"
-        ribbon_color = "#059669" if is_ready else "#d97706"
-        dash = "" if is_ready else ' stroke-dasharray="4 2"'
-        cursor = "cursor: pointer" if is_ready else "cursor: default"
+        badge_cls = "badge-success" if is_ready else "badge-warning"
         tip = html.escape(
             f"Passage #{idx} ({'ready' if is_ready else 'extracting'}): "
-            f"{_fmt_clock(a0)}–{_fmt_clock(a1)} ({a1 - a0:.1f} s, {rms_db:.1f} dBFS)"
+            f"{_fmt_clock(a0)}–{_fmt_clock(a1)} ({a1 - a0:.1f} s)"
         )
-        parts.append(
-            f'<rect x="{x0:.1f}" y="2" width="{w:.1f}" height="6" fill="{ribbon_color}" />'
+        marker_parts.append(
+            f'<span class="badge badge-xs {badge_cls}" data-passage-status="{status}" '
+            f'data-passage-index="{idx}" title="{tip}">#{idx} {_fmt_clock(a0)}–{_fmt_clock(a1)}</span>'
         )
-        parts.append(
-            f'<rect x="{x0:.1f}" y="10" width="{w:.1f}" height="122" '
-            f'fill="{color}" fill-opacity="0.18" stroke="{color}" stroke-width="1.5"{dash} '
-            f'data-passage-status="{status}" data-passage-index="{idx}" style="{cursor}">'
-            f"<title>{tip}</title></rect>"
-        )
-        if w >= 26.0:
-            lbl_color = "#065f46" if is_ready else "#92400e"
-            parts.append(
-                f'<text x="{x0 + 4:.1f}" y="24" fill="{lbl_color}" '
-                f'font-size="11" font-weight="600" pointer-events="none">#{idx}</text>'
-            )
-
-    max_peak = max((float(v) for v in peaks), default=0.0)
-    scale = max(max_peak, 1e-4)
-    mid_y = 72.0
-    amp = 52.0
-    n_peaks = len(peaks)
-    path_cmds = []
-    for i, raw_v in enumerate(peaks):
-        v = float(raw_v)
-        px = ((i + 0.5) / n_peaks) * 1200.0
-        dy = (v / scale) * amp
-        path_cmds.append(f"M{px:.1f},{mid_y - dy:.1f}V{mid_y + dy:.1f}")
-    parts.append(
-        f'<line x1="0" x2="1200" y1="{mid_y}" y2="{mid_y}" '
-        f'stroke="#cbd5e1" stroke-width="1" pointer-events="none" />'
-    )
-    parts.append(
-        f'<path d="{" ".join(path_cmds)}" stroke="#0369a1" stroke-width="1.0" '
-        f'fill="none" pointer-events="none" />'
-    )
-    for i in range(5):
-        t = duration * i / 4.0
-        tx = 1192.0 if i == 4 else max(6.0, i * 300.0)
-        anchor = "end" if i == 4 else ("start" if i == 0 else "middle")
-        parts.append(
-            f'<text x="{tx:.1f}" y="152" text-anchor="{anchor}" '
-            f'fill="currentColor" opacity="0.75" font-size="12" pointer-events="none">'
-            f"{html.escape(_fmt_clock(t))}</text>"
-        )
+    marker_parts.append("</div>")
 
     # 2) Loudness profile (dBFS) with floor and hysteresis threshold lines
     level_parts: list[str] = []
@@ -193,4 +139,4 @@ def build_passage_timeline_svg(
             exit_db, "#047857", f"Exit {float(exit_db):.1f} dB", "data-exit-db", -3.0
         )
 
-    return "".join(parts), "".join(level_parts)
+    return "".join(marker_parts), "".join(level_parts)

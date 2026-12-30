@@ -14,7 +14,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const audio = $('source-audio');
     const transport = $('loop-transport');
     const submit = form.querySelector('button[type="submit"]');
-    const svgNS = 'http://www.w3.org/2000/svg';
+    const WS = window.SampleWaveSurfer;
 
     const DEFAULT_WEIGHTS = {
         beat_alignment: 0.12,
@@ -44,6 +44,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const RAW_SEAM_SETTINGS = Object.freeze({
         preset: 'natural',
+        seam_strategy: 'manual',
         crossfade_ms: 0.0,
         crossfade_curve: 'smoothstep',
         crossfade_mode: 'auto',
@@ -52,22 +53,41 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     const SEAM_PRESETS = {
-        natural: { ...RAW_SEAM_SETTINGS },
+        auto: {
+            preset: 'auto',
+            seam_strategy: 'auto',
+            crossfade_ms: 0.0,
+            crossfade_curve: 'smoothstep',
+            crossfade_mode: 'auto',
+            seam_nudge_mode: 'zero_crossing',
+            seam_search_ms: 15.0,
+        },
+        natural: {
+            preset: 'natural',
+            seam_strategy: 'manual',
+            crossfade_ms: 0.0,
+            crossfade_curve: 'smoothstep',
+            crossfade_mode: 'auto',
+            seam_nudge_mode: 'zero_crossing',
+            seam_search_ms: 15.0,
+        },
         smooth: {
             preset: 'smooth',
+            seam_strategy: 'manual',
             crossfade_ms: 10.0,
             crossfade_curve: 'smoothstep',
             crossfade_mode: 'auto',
-            seam_nudge_mode: 'rigid',
-            seam_search_ms: 10.0,
+            seam_nudge_mode: 'zero_crossing',
+            seam_search_ms: 15.0,
         },
         soft: {
             preset: 'soft',
+            seam_strategy: 'manual',
             crossfade_ms: 30.0,
             crossfade_curve: 'smoothstep',
             crossfade_mode: 'auto',
-            seam_nudge_mode: 'rigid',
-            seam_search_ms: 10.0,
+            seam_nudge_mode: 'zero_crossing',
+            seam_search_ms: 15.0,
         },
     };
 
@@ -76,43 +96,60 @@ document.addEventListener('DOMContentLoaded', () => {
         'loop-crossfade-ms',
         'loop-crossfade-curve',
         'loop-crossfade-mode',
-        'loop-seam-nudge-mode',
-        'loop-seam-search-ms',
     ]);
 
-    const defaultSeamSettings = () => ({ ...SEAM_PRESETS.smooth });
+    const defaultSeamSettings = () => ({ ...SEAM_PRESETS.auto });
     const seamSignature = s =>
-        `${s.crossfade_ms}:${s.crossfade_curve}:${s.crossfade_mode}:${s.seam_nudge_mode}:${s.seam_search_ms}`;
+        `${s.seam_strategy || 'auto'}:${s.crossfade_ms}:${s.crossfade_curve}:${s.crossfade_mode}:${s.seam_nudge_mode}:${s.seam_search_ms}`;
 
-    function seamSummaryText(s) {
+    function seamSummaryText(s, diag = null, defaultMetaSeam = null) {
         if (!s) return '';
+        const effectiveDiag = diag || (defaultMetaSeam?.seam_strategy_used ? {
+            seam_strategy_used: defaultMetaSeam.seam_strategy_used,
+            crossfade_ms_actual: defaultMetaSeam.loop_crossfade_ms,
+            crossfade_mode_used: defaultMetaSeam.crossfade_mode,
+        } : null);
+        if ((s.preset || 'auto') === 'auto' || s.seam_strategy === 'auto') {
+            if (effectiveDiag && effectiveDiag.seam_strategy_used) {
+                if (effectiveDiag.seam_strategy_used === 'natural_zero_crossing') {
+                    return 'Auto → Natural 0ms';
+                }
+                if (effectiveDiag.seam_strategy_used === 'unclean_fallback') {
+                    return 'Auto · rough seam';
+                }
+                const xf = Number(effectiveDiag.crossfade_ms_actual) || 0;
+                const mode = effectiveDiag.crossfade_mode_used || 'auto';
+                return `Auto → ${xf.toFixed(xf % 1 === 0 ? 0 : 1)}ms ${mode}`;
+            }
+            return 'Auto (Natural first)';
+        }
         const xfade = Number(s.crossfade_ms) || 0;
-        const nudge = s.seam_nudge_mode === 'off'
-            ? 'no nudge'
-            : `${s.seam_nudge_mode} ±${Number(s.seam_search_ms) || 0}ms`;
-        if (xfade <= 0 && s.seam_nudge_mode === 'off') return 'Raw · 0ms · no nudge';
-        if (xfade <= 0) return `0ms · ${nudge}`;
-        return `${xfade.toFixed(xfade % 1 === 0 ? 0 : 1)}ms · ${s.crossfade_curve} · ${s.crossfade_mode} · ${nudge}`;
+        if (xfade <= 0) return 'Natural · 0ms';
+        return `${xfade.toFixed(xfade % 1 === 0 ? 0 : 1)}ms · ${s.crossfade_curve} · ${s.crossfade_mode}`;
     }
 
-    let overview, windowData, context;
+    let overview, context;
+    let sourceTimeline = null;
+    let loopWaveform = null;
+    let seamMagnifier = null;
+    const cardWaveSurfers = new Map();
+    let cardObserver = null;
+    let syncingRegions = false;
     let playing = null;
     let playingA = null;
     let gainB = null;
     let gainA = null;
     let slices = [];
+    let groupView = true;
     let selected = -1;
+    const hasClusterVariants = () => slices.some(slice => slice.metadata?.cluster_role === 'variant');
     let revision = 0;
-    let windowRevision = 0;
     let playbackRevision = 0;
     let renderRevision = 0;
     let seamDataRevision = 0;
     let planToken = null;
     let busy = false;
     let exporting = false;
-    let viewStart = 0;
-    let viewEnd = 1;
-    let drag = null;
     let editTimer;
     let advancedRegions = null;
     let regionsRevision = 0;
@@ -138,12 +175,6 @@ document.addEventListener('DOMContentLoaded', () => {
         const val = input ? Number(input.value) : NaN;
         if (Number.isFinite(val) && val >= 20 && val <= 300) return val;
         return overview?.bpm || 120;
-    };
-    const element = (tag, attrs, parent = waveform) => {
-        const node = document.createElementNS(svgNS, tag);
-        Object.entries(attrs).forEach(([key, value]) => node.setAttribute(key, value));
-        parent.append(node);
-        return node;
     };
     async function readResponse(response) {
         if (!response.ok) {
@@ -177,9 +208,11 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function clearRenderedView() {
-        $('rendered-seam').replaceChildren();
-        $('full-loop-waveform').replaceChildren();
-        $('seam-diagnostics').replaceChildren();
+        if (seamMagnifier) { seamMagnifier.destroy(); seamMagnifier = null; }
+        if (loopWaveform) { loopWaveform.destroy(); loopWaveform = null; }
+        $('rendered-seam')?.replaceChildren();
+        $('full-loop-waveform')?.replaceChildren();
+        $('seam-diagnostics')?.replaceChildren();
         $('loop-progress').value = 0;
         $('render-details').textContent = 'Waiting for the updated production render.';
         currentBuffer = null;
@@ -187,6 +220,15 @@ document.addEventListener('DOMContentLoaded', () => {
         currentAsset = null;
         delete transport.dataset.renderToken;
         delete transport.dataset.renderedDuration;
+    }
+
+    function destroyCardWaveSurfers() {
+        if (cardObserver) {
+            cardObserver.disconnect();
+            cardObserver = null;
+        }
+        cardWaveSurfers.forEach(instance => instance.destroy());
+        cardWaveSurfers.clear();
     }
 
     function updateAbUi() {
@@ -215,6 +257,36 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
+    function renderBpmCandidates() {
+        const wrap = $('bpm-candidates');
+        if (!wrap) return;
+        wrap.replaceChildren();
+        const candidates = overview?.tempo_candidates || [];
+        if (candidates.length <= 1) return;
+        const current = effectiveBpm();
+        const lbl = document.createElement('span');
+        lbl.className = 'text-xs text-base-content/60 mr-1';
+        lbl.textContent = 'Alt tempos:';
+        wrap.append(lbl);
+        candidates.forEach(item => {
+            const val = Number(item.bpm);
+            if (!Number.isFinite(val) || val <= 0) return;
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            const active = Math.abs(current - val) < 0.25;
+            btn.className = `btn btn-xs font-mono ${active ? 'btn-primary' : 'btn-outline'}`;
+            btn.dataset.bpmCandidate = String(val);
+            btn.textContent = `${val % 1 === 0 ? val.toFixed(0) : val.toFixed(1)}`;
+            btn.addEventListener('click', () => {
+                if ($('loop_bpm')) $('loop_bpm').value = String(val);
+                updateSourceSummary();
+                renderBpmCandidates();
+                invalidate();
+            });
+            wrap.append(btn);
+        });
+    }
+
     function updateSourceSummary() {
         if (!overview) return;
         const bpm = effectiveBpm();
@@ -227,14 +299,6 @@ document.addEventListener('DOMContentLoaded', () => {
                     ? `(snapped from ${overview.raw_bpm.toFixed(2)})`
                     : '(estimated)';
         $('source-summary').textContent = `${seconds(overview.duration)} · ${overview.sample_rate} Hz · ${bpm.toFixed(bpm % 1 === 0 ? 1 : 2)} BPM ${label} · one bar ≈ ${seconds(240 / bpm)}`;
-    }
-
-    function loopPhaseToFullX(phase, duration) {
-        if (duration <= 0) return 0;
-        const p = ((phase % duration) + duration) % duration;
-        if (loopViewMode === 'linear') return p / duration * 800;
-        const half = duration / 2;
-        return p >= half ? (p - half) / duration * 800 : (p + half) / duration * 800;
     }
 
     function animate() {
@@ -258,38 +322,15 @@ document.addEventListener('DOMContentLoaded', () => {
                 transport.textContent = `Loop ${selected + 1} · pass ${pass} · ${seconds(phase)} / ${seconds(playingDuration)}${abEnabled ? ` · [${abActiveSlot}]` : ''}`;
             }
             $('loop-progress').value = phase / playingDuration;
-            const playhead = $('full-loop-waveform')?.querySelector('[data-playhead="true"]');
-            if (playhead) {
-                const px = loopPhaseToFullX(phase, playingDuration);
-                playhead.setAttribute('x1', px);
-                playhead.setAttribute('x2', px);
-                playhead.setAttribute('visibility', 'visible');
-            }
-            const seamPlayhead = $('rendered-seam')?.querySelector('[data-seam-playhead="true"]');
-            if (seamPlayhead) {
-                const halfS = (currentSeamData?.half_ms || seamZoomMs) / 1000.0;
-                const distFromEnd = playingDuration - phase;
-                if (distFromEnd <= halfS) {
-                    const sx = (1 - distFromEnd / halfS) * 400;
-                    seamPlayhead.setAttribute('x1', sx);
-                    seamPlayhead.setAttribute('x2', sx);
-                    seamPlayhead.setAttribute('visibility', 'visible');
-                } else if (phase <= halfS) {
-                    const sx = 400 + (phase / halfS) * 400;
-                    seamPlayhead.setAttribute('x1', sx);
-                    seamPlayhead.setAttribute('x2', sx);
-                    seamPlayhead.setAttribute('visibility', 'visible');
-                } else {
-                    seamPlayhead.setAttribute('visibility', 'hidden');
-                }
-            }
+            loopWaveform?.setPhase(phase);
+            seamMagnifier?.setLoopPhase(phase, playingDuration);
         }
         requestAnimationFrame(animate);
     }
 
     function activeRegions() {
         if (!overview) return [];
-        if (mode.value === 'guided') return overview.regions[form.elements.loop_silence.value] || [];
+        if (mode.value === 'guided') return overview.silent ? [] : [[0, overview.duration]];
         return advancedRegions || [[0, overview.duration]];
     }
 
@@ -314,122 +355,110 @@ document.addEventListener('DOMContentLoaded', () => {
         }, 250);
     }
 
-    function draw() {
+    function updateTimelineWindowLabel() {
         if (!overview) return;
-        const focusedBoundary = document.activeElement?.dataset.boundary;
-        waveform.replaceChildren();
-        const span = viewEnd - viewStart;
-        const x = time => (time - viewStart) / span * 1200;
-        const rect = (start, end, attrs) => {
-            if (end <= viewStart || start >= viewEnd) return null;
-            return element('rect', {
-                x: Math.max(0, x(start)),
-                y: 8,
-                width: Math.max(1, Math.min(1200, x(end)) - Math.max(0, x(start))),
-                height: 208,
-                ...attrs,
-            });
-        };
+        const win = sourceTimeline ? sourceTimeline.getVisibleWindow() : { start: 0, end: overview.duration };
+        $('timeline-window').textContent = `Showing ${seconds(win.start)}–${seconds(win.end)} of ${seconds(overview.duration)}`;
+    }
+
+    function updateBoundarySliders() {
+        const wrap = $('source-boundary-sliders');
+        const hStart = $('handle-loop-start');
+        const hEnd = $('handle-loop-end');
+        if (!wrap || !hStart || !hEnd) return;
+        if (!overview || selected < 0 || !slices[selected]) {
+            wrap.hidden = true;
+            return;
+        }
+        const slice = slices[selected];
+        wrap.hidden = false;
+        hStart.setAttribute('aria-valuemax', overview.duration.toFixed(6));
+        hStart.setAttribute('aria-valuenow', slice.start_time.toFixed(6));
+        hStart.setAttribute('aria-valuetext', seconds(slice.start_time));
+        hStart.textContent = `Start: ${seconds(slice.start_time)}`;
+        hEnd.setAttribute('aria-valuemax', overview.duration.toFixed(6));
+        hEnd.setAttribute('aria-valuenow', slice.end_time.toFixed(6));
+        hEnd.setAttribute('aria-valuetext', seconds(slice.end_time));
+        hEnd.textContent = `End: ${seconds(slice.end_time)}`;
+    }
+
+    function updateRegionSummary() {
+        if (!overview) return;
         let cursor = 0;
         let excluded = 0;
         activeRegions().forEach(([start, end]) => {
-            if (start > cursor) {
-                rect(cursor, start, { fill: '#64748b', 'fill-opacity': 0.22, 'data-excluded': 'true' });
-                excluded += start - cursor;
-            }
+            if (start > cursor) excluded += start - cursor;
             cursor = end;
         });
-        if (cursor < overview.duration) {
-            rect(cursor, overview.duration, { fill: '#64748b', 'fill-opacity': 0.22, 'data-excluded': 'true' });
-            excluded += overview.duration - cursor;
-        }
+        if (cursor < overview.duration) excluded += overview.duration - cursor;
         $('region-summary').textContent = overview.silent
             ? 'No audible material detected. Choose another source recording.'
-            : mode.value === 'advanced' && !advancedRegions
-                ? 'Updating quiet-passage analysis…'
-                : `${seconds(excluded)} of quiet gaps excluded automatically · ${activeRegions().length} active passages`;
-        const data = windowData || { start: 0, end: overview.duration, waveform: overview.waveform };
-        const scale = Math.max(overview.peak, 1e-10);
-        const y = value => 112 - value / scale * 98;
-        const path = data.waveform.map(([low, high], i) => {
-            const time = data.start + i / data.waveform.length * (data.end - data.start);
-            return time >= viewStart && time <= viewEnd ? `M${x(time)},${y(low)}V${y(high)}` : '';
-        }).join(' ');
-        element('path', { d: path, stroke: '#0369a1', 'stroke-width': 1, 'pointer-events': 'none' });
-        for (let i = 0; i <= 4; i++) {
-            const label = element('text', { x: i * 290 + 5, y: 236, fill: 'currentColor', 'font-size': 16 });
-            label.textContent = seconds(viewStart + span * i / 4);
-        }
-        slices.forEach((slice, index) => {
-            const region = rect(slice.start_time, slice.end_time, {
-                fill: index === selected ? '#047857' : '#0f766e',
-                'fill-opacity': index === selected ? 0.25 : 0.1,
-                stroke: '#047857',
-                'stroke-width': index === selected ? 3 : 1,
-                'data-candidate': index,
-                cursor: 'pointer',
-            });
-            if (region) {
-                const title = document.createElementNS(svgNS, 'title');
-                title.textContent = `Loop ${index + 1}: ${seconds(slice.start_time)}–${seconds(slice.end_time)}`;
-                region.append(title);
-            }
-        });
-        if (selected >= 0) {
-            const slice = slices[selected];
-            for (const boundary of ['start', 'end']) {
-                const time = slice[`${boundary}_time`];
-                if (time < viewStart || time > viewEnd) continue;
-                element('rect', {
-                    x: Math.min(1182, Math.max(0, x(time) - 9)),
-                    y: 4,
-                    width: 18,
-                    height: 216,
-                    fill: '#92400e',
-                    'fill-opacity': 0.65,
-                    'data-boundary': boundary,
-                    role: 'slider',
-                    tabindex: 0,
-                    'aria-label': `Loop ${boundary}`,
-                    'aria-valuemin': 0,
-                    'aria-valuemax': overview.duration,
-                    'aria-valuenow': time.toFixed(3),
-                    'aria-valuetext': seconds(time),
-                    cursor: 'ew-resize',
-                });
-            }
-        }
-        $('timeline-window').textContent = `Showing ${seconds(viewStart)}–${seconds(viewEnd)} of ${seconds(overview.duration)}`;
-        if (focusedBoundary) waveform.querySelector(`[data-boundary="${focusedBoundary}"]`)?.focus({ preventScroll: true });
+            : mode.value === 'guided'
+                ? 'Searching full recording (silence splitting happens during passage chunking).'
+                : !advancedRegions
+                    ? 'Updating quiet-passage analysis…'
+                    : `${seconds(excluded)} of quiet gaps excluded automatically · ${activeRegions().length} active passages`;
     }
 
-    async function setWindow(start, end) {
+    function draw() {
         if (!overview) return;
-        const span = Math.min(overview.duration, Math.max(0.05, end - start));
-        viewStart = Math.max(0, Math.min(start, overview.duration - span));
-        viewEnd = viewStart + span;
-        windowData = null;
-        const request = ++windowRevision;
-        draw();
-        if (span >= overview.duration * 0.99) return;
-        const url = new URL(bench.dataset.waveformUrl);
-        url.searchParams.set('start', viewStart);
-        url.searchParams.set('end', viewEnd);
+        updateRegionSummary();
+        updateBoundarySliders();
+        updateTimelineWindowLabel();
+        if (!sourceTimeline) return;
+        syncingRegions = true;
         try {
-            const data = await json(await fetch(url));
-            if (request !== windowRevision) return;
-            windowData = data;
-            draw();
-        } catch (error) {
-            if (request === windowRevision) status.textContent = error.message;
+            sourceTimeline.regions.clearRegions();
+            let cursor = 0;
+            let exIdx = 0;
+            activeRegions().forEach(([start, end]) => {
+                if (start > cursor) {
+                    sourceTimeline.regions.addRegion({
+                        id: `excluded-${exIdx++}`,
+                        start: cursor,
+                        end: start,
+                        color: 'rgba(100, 116, 139, 0.24)',
+                        drag: false,
+                        resize: false,
+                    });
+                }
+                cursor = end;
+            });
+            if (cursor < overview.duration) {
+                sourceTimeline.regions.addRegion({
+                    id: `excluded-${exIdx++}`,
+                    start: cursor,
+                    end: overview.duration,
+                    color: 'rgba(100, 116, 139, 0.24)',
+                    drag: false,
+                    resize: false,
+                });
+            }
+            const showOnlyLeads = groupView && hasClusterVariants();
+            slices.forEach((slice, index) => {
+                const isSelected = index === selected;
+                if (showOnlyLeads && !isSelected && slice.metadata?.cluster_role === 'variant') return;
+                sourceTimeline.regions.addRegion({
+                    id: `candidate-${index}`,
+                    start: slice.start_time,
+                    end: slice.end_time,
+                    color: isSelected ? 'rgba(4, 120, 87, 0.28)' : 'rgba(15, 118, 110, 0.14)',
+                    drag: isSelected,
+                    resize: isSelected,
+                    minLength: 0.02,
+                });
+            });
+        } finally {
+            syncingRegions = false;
         }
     }
 
     function fitSelected() {
-        if (selected < 0) return;
+        if (selected < 0 || !sourceTimeline || !overview) return;
         const slice = slices[selected];
         const padding = (slice.end_time - slice.start_time) * 0.15;
-        setWindow(slice.start_time - padding, slice.end_time + padding);
+        sourceTimeline.fitRange(slice.start_time - padding, slice.end_time + padding);
+        updateTimelineWindowLabel();
     }
 
     function bufferBins(buffer, targetBins = 240) {
@@ -453,107 +482,23 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function renderFullLoopWaveform(buffer, diag = null) {
-        const svg = $('full-loop-waveform');
-        if (!svg || !buffer) return;
-        svg.replaceChildren();
-        const width = 800;
-        const height = 130;
-        const midY = 62;
-        const duration = buffer.duration;
-        const sr = buffer.sampleRate;
-        const bins = bufferBins(buffer, 600);
-        const centered = loopViewMode === 'centered';
-
-        // Shade crossfade region
-        if (diag && (diag.pre_overlap_samples > 0 || diag.post_overlap_samples > 0)) {
-            const preS = (diag.pre_overlap_samples || 0) / sr;
-            const postS = (diag.post_overlap_samples || 0) / sr;
-            if (centered) {
-                if (preS > 0) {
-                    const w = Math.max(2, preS / duration * width);
-                    element('rect', { x: 400 - w, y: 6, width: w, height: 102, fill: '#f59e0b', 'fill-opacity': 0.22, 'pointer-events': 'none' }, svg);
-                }
-                if (postS > 0) {
-                    const w = Math.max(2, postS / duration * width);
-                    element('rect', { x: 400, y: 6, width: w, height: 102, fill: '#f59e0b', 'fill-opacity': 0.22, 'pointer-events': 'none' }, svg);
-                }
-            } else {
-                if (preS > 0) {
-                    const w = Math.max(2, preS / duration * width);
-                    element('rect', { x: width - w, y: 6, width: w, height: 102, fill: '#f59e0b', 'fill-opacity': 0.22, 'pointer-events': 'none' }, svg);
-                }
-                if (postS > 0) {
-                    const w = Math.max(2, postS / duration * width);
-                    element('rect', { x: 0, y: 6, width: w, height: 102, fill: '#f59e0b', 'fill-opacity': 0.22, 'pointer-events': 'none' }, svg);
-                }
-            }
-        }
-
-        // Beat grid
-        const beatDur = 60.0 / effectiveBpm();
-        if (beatDur > 0 && duration / beatDur <= 64) {
-            for (let t = beatDur; t < duration; t += beatDur) {
-                const bx = loopPhaseToFullX(t, duration);
-                const beatIdx = Math.round(t / beatDur);
-                const isBar = beatIdx % 4 === 0;
-                element('line', {
-                    x1: bx, x2: bx, y1: 6, y2: 108,
-                    stroke: isBar ? '#64748b' : '#cbd5e1',
-                    'stroke-width': isBar ? 1.2 : 0.75,
-                    'stroke-opacity': isBar ? 0.6 : 0.45,
-                    'stroke-dasharray': isBar ? 'none' : '3 3',
-                    'pointer-events': 'none',
-                }, svg);
-            }
-        }
-
-        element('line', { x1: 0, x2: width, y1: midY, y2: midY, stroke: '#cbd5e1', 'stroke-width': 1, 'stroke-opacity': 0.6, 'pointer-events': 'none' }, svg);
-
-        const rotated = centered && bins.length
-            ? [...bins.slice(Math.floor(bins.length / 2)), ...bins.slice(0, Math.floor(bins.length / 2))]
-            : bins;
-        if (rotated.length) {
-            let peak = 0;
-            rotated.forEach(([lo, hi]) => { peak = Math.max(peak, Math.abs(lo), Math.abs(hi)); });
-            const scale = Math.max(peak, 1e-4);
-            const y = val => midY - val / scale * 48;
-            const path = rotated.map(([lo, hi], i) => {
-                const bx = (i + 0.5) / rotated.length * width;
-                let yHi = y(hi);
-                let yLo = y(lo);
-                if (Math.abs(yLo - yHi) < 1) { yHi -= 0.5; yLo += 0.5; }
-                return `M${bx},${yHi}V${yLo}`;
-            }).join(' ');
-            element('path', { d: path, stroke: '#0369a1', 'stroke-width': 1.15, fill: 'none', 'pointer-events': 'none' }, svg);
-        }
-
-        if (centered) {
-            element('line', { x1: 400, x2: 400, y1: 4, y2: 110, stroke: '#92400e', 'stroke-width': 2, 'stroke-dasharray': '4 2', 'pointer-events': 'none' }, svg);
-            const seamTxt = element('text', { x: 406, y: 18, fill: '#92400e', 'font-size': 11, 'font-weight': 600, 'pointer-events': 'none' }, svg);
-            seamTxt.textContent = 'SEAM';
-            const l = element('text', { x: 8, y: 124, fill: 'currentColor', opacity: 0.7, 'font-size': 11, 'pointer-events': 'none' }, svg);
-            l.textContent = `${seconds(duration / 2)}`;
-            const m = element('text', { x: 400, y: 124, 'text-anchor': 'middle', fill: '#92400e', 'font-size': 11, 'pointer-events': 'none' }, svg);
-            m.textContent = `${seconds(duration)} / 0.000 s`;
-            const r = element('text', { x: 792, y: 124, 'text-anchor': 'end', fill: 'currentColor', opacity: 0.7, 'font-size': 11, 'pointer-events': 'none' }, svg);
-            r.textContent = `${seconds(duration / 2)}`;
-        } else {
-            const l = element('text', { x: 8, y: 124, fill: 'currentColor', opacity: 0.7, 'font-size': 11, 'pointer-events': 'none' }, svg);
-            l.textContent = '0.000 s';
-            const m = element('text', { x: 400, y: 124, 'text-anchor': 'middle', fill: 'currentColor', opacity: 0.7, 'font-size': 11, 'pointer-events': 'none' }, svg);
-            m.textContent = seconds(duration / 2);
-            const r = element('text', { x: 792, y: 124, 'text-anchor': 'end', fill: 'currentColor', opacity: 0.7, 'font-size': 11, 'pointer-events': 'none' }, svg);
-            r.textContent = seconds(duration);
-        }
-
-        element('line', {
-            x1: 0, x2: 0, y1: 2, y2: 112,
-            stroke: '#dc2626', 'stroke-width': 2,
-            'data-playhead': 'true', visibility: 'hidden',
-            'pointer-events': 'none',
-        }, svg);
-        svg.dataset.mode = loopViewMode;
-        svg.dataset.duration = String(duration);
+        const container = $('full-loop-waveform');
+        if (!container || !buffer) return;
+        if (loopWaveform) { loopWaveform.destroy(); loopWaveform = null; }
+        container.replaceChildren();
+        loopWaveform = WS.createLoopWaveform({
+            container,
+            samples: buffer.getChannelData(0),
+            duration: buffer.duration,
+            sr: buffer.sampleRate,
+            centered: loopViewMode === 'centered',
+            diag,
+            bpm: effectiveBpm(),
+            onSeek: seekLoop,
+        });
+        container.dataset.mode = loopViewMode;
+        container.dataset.duration = String(buffer.duration);
+        container.dataset.ready = 'true';
     }
 
     function renderDiagnosticsBadges(diag) {
@@ -569,9 +514,39 @@ document.addEventListener('DOMContentLoaded', () => {
         };
         const hasDip = diag.crossfade_rms_dip_db !== undefined && diag.crossfade_rms_dip_db < -3.0;
         const hasSwell = diag.crossfade_rms_peak_db !== undefined && diag.crossfade_rms_peak_db > 1.5;
+        const macroOk = diag.macro_slope_aligned !== false;
+        const isClean = diag.seam_clean === true;
+        const strategyLabels = {
+            natural_zero_crossing: 'Natural (0 ms)',
+            auto_crossfade_5ms: 'Auto crossfade (5 ms)',
+            auto_crossfade_15ms: 'Auto crossfade (15 ms)',
+            auto_crossfade_30ms: 'Auto crossfade (30 ms)',
+            unclean_fallback: 'Unclean fallback',
+            manual: 'Manual',
+        };
+        if (isClean) {
+            const stratLabel = strategyLabels[diag.seam_strategy_used] || `${(diag.crossfade_ms_actual || 0).toFixed(0)} ms`;
+            badge(`Clean · ${stratLabel}`, 'badge-success');
+        } else if (diag.seam_clean === false) {
+            badge('Seam issue', 'badge-error');
+            (diag.seam_rejection_reasons || []).forEach(reason => {
+                badge(reason, 'badge-warning');
+            });
+        }
+        if (diag.entry_zero_crossing === true && diag.exit_zero_crossing === true && macroOk && diag.seam_clean !== false) {
+            badge('Zero-crossing cut', 'badge-success');
+        } else if (diag.entry_zero_crossing === false || diag.exit_zero_crossing === false) {
+            const inDb = diag.entry_level_db !== undefined ? diag.entry_level_db.toFixed(0) : '?';
+            const outDb = diag.exit_level_db !== undefined ? diag.exit_level_db.toFixed(0) : '?';
+            if (diag.seam_clean !== false) {
+                badge(`Non-zero edge (in ${inDb} dB / out ${outDb} dB) — may click on entry/exit`, 'badge-warning');
+            }
+        } else if (!macroOk && diag.seam_clean !== false) {
+            badge('Slope kink at repeat boundary', 'badge-warning');
+        }
         if (diag.raw_jump_db !== undefined && diag.rendered_jump_db !== undefined) {
             const improved = diag.rendered_jump_db <= diag.raw_jump_db - 1.0;
-            badge(`Jump: ${diag.raw_jump_db.toFixed(1)} → ${diag.rendered_jump_db.toFixed(1)} dB`, improved && !hasDip && !hasSwell ? 'badge-success' : 'badge-ghost');
+            badge(`Jump: ${diag.raw_jump_db.toFixed(1)} → ${diag.rendered_jump_db.toFixed(1)} dB`, improved && !hasDip && !hasSwell && isClean ? 'badge-success' : 'badge-ghost');
         }
         if (hasDip) {
             const corrNote = diag.seam_phase_corr !== null && diag.seam_phase_corr !== undefined
@@ -587,57 +562,16 @@ document.addEventListener('DOMContentLoaded', () => {
         if (diag.crossfade_mode_used) {
             badge(`Mode: ${diag.crossfade_mode_used} (${(diag.crossfade_ms_actual || 0).toFixed(1)} ms)`);
         }
-        if (diag.nudge_delta_start_ms !== undefined && diag.nudge_delta_end_ms !== undefined) {
-            const fmt = v => `${v >= 0 ? '+' : ''}${v.toFixed(2)}`;
-            badge(`Nudge: Δs ${fmt(diag.nudge_delta_start_ms)} ms, Δe ${fmt(diag.nudge_delta_end_ms)} ms`);
-        }
         if (diag.raw_seam_score !== undefined && diag.rendered_seam_score !== undefined) {
             badge(`Seam: ${Math.round(diag.raw_seam_score * 100)}% → ${Math.round(diag.rendered_seam_score * 100)}%`);
         }
     }
 
-    function segmentToPolylinePoints(seg, xStart, xEnd, scale, midY) {
-        if (!seg) return [];
-        const span = xEnd - xStart;
-        if (seg.mode === 'samples' && seg.values?.length) {
-            const vals = seg.values;
-            const denom = Math.max(vals.length - 1, 1);
-            return vals.map((v, i) => `${(xStart + i / denom * span).toFixed(2)},${(midY - v / scale * 72).toFixed(2)}`);
-        }
-        if (seg.mode === 'envelope' && seg.bins?.length) {
-            const bins = seg.bins;
-            const denom = Math.max(bins.length - 1, 1);
-            return bins.map(([lo, hi], i) => `${(xStart + i / denom * span).toFixed(2)},${(midY - ((lo + hi) * 0.5) / scale * 72).toFixed(2)}`);
-        }
-        return [];
-    }
-
-    function segmentToPath(seg, xStart, xEnd, scale, midY) {
-        if (!seg) return '';
-        const span = xEnd - xStart;
-        if (seg.mode === 'samples' && seg.values?.length) {
-            const vals = seg.values;
-            const denom = Math.max(vals.length - 1, 1);
-            return vals.map((v, i) => `${i === 0 ? 'M' : 'L'}${(xStart + i / denom * span).toFixed(2)},${(midY - v / scale * 72).toFixed(2)}`).join(' ');
-        }
-        if (seg.mode === 'envelope' && seg.bins?.length) {
-            const bins = seg.bins;
-            return bins.map(([lo, hi], i) => {
-                const bx = (xStart + (i + 0.5) / bins.length * span).toFixed(2);
-                const yHi = (midY - hi / scale * 72).toFixed(2);
-                const yLo = (midY - lo / scale * 72).toFixed(2);
-                return `M${bx},${yHi}V${yLo}`;
-            }).join(' ');
-        }
-        return '';
-    }
-
-    function drawSeamSvg(seamData, fallbackBuffer = null) {
-        const svg = $('rendered-seam');
-        svg.replaceChildren();
-        const width = 800;
-        const height = 180;
-        const midY = 90;
+    function drawSeamView(seamData, fallbackBuffer = null) {
+        const container = $('rendered-seam');
+        if (!container) return 0;
+        if (seamMagnifier) { seamMagnifier.destroy(); seamMagnifier = null; }
+        container.replaceChildren();
         const showRaw = $('toggle-raw-overlay')?.checked !== false;
 
         let halfMs;
@@ -674,104 +608,18 @@ document.addEventListener('DOMContentLoaded', () => {
             return 0;
         }
 
-        const halfSec = halfMs / 1000;
-
-        // Crossfade shading + gain curve guides
-        const preS = (diag.pre_overlap_samples || 0) / (sr || 44100);
-        const postS = (diag.post_overlap_samples || 0) / (sr || 44100);
-        if (preS > 0 || postS > 0) {
-            const prePx = Math.min(400, preS / halfSec * 400);
-            const postPx = Math.min(400, postS / halfSec * 400);
-            if (prePx > 0) {
-                element('rect', { x: 400 - prePx, y: 12, width: prePx, height: 146, fill: '#f59e0b', 'fill-opacity': 0.14, 'pointer-events': 'none' }, svg);
-            }
-            if (postPx > 0) {
-                element('rect', { x: 400, y: 12, width: postPx, height: 146, fill: '#f59e0b', 'fill-opacity': 0.14, 'pointer-events': 'none' }, svg);
-            }
-            const x0 = 400 - prePx;
-            const x1 = 400 + postPx;
-            if (x1 > x0) {
-                element('path', { d: `M${x0},22 L${x1},152`, stroke: '#d97706', 'stroke-width': 1, 'stroke-dasharray': '3 3', opacity: 0.65, fill: 'none', 'pointer-events': 'none' }, svg);
-                element('path', { d: `M${x0},152 L${x1},22`, stroke: '#0f766e', 'stroke-width': 1, 'stroke-dasharray': '3 3', opacity: 0.65, fill: 'none', 'pointer-events': 'none' }, svg);
-            }
-        }
-
-        element('line', { x1: 0, x2: width, y1: midY, y2: midY, stroke: '#cbd5e1', 'stroke-width': 1, 'stroke-opacity': 0.6, 'pointer-events': 'none' }, svg);
-
-        // Compute shared scale across raw + rendered
-        let peak = 0;
-        const measure = seg => {
-            if (!seg) return;
-            if (seg.mode === 'samples') seg.values?.forEach(v => { peak = Math.max(peak, Math.abs(v)); });
-            else seg.bins?.forEach(([lo, hi]) => { peak = Math.max(peak, Math.abs(lo), Math.abs(hi)); });
-        };
-        measure(renderedTail);
-        measure(renderedHead);
-        if (showRaw) { measure(rawTail); measure(rawHead); }
-        const scale = Math.max(peak, 1e-4);
-
-        // Optional raw ghost trace
-        if (showRaw && rawTail && rawHead) {
-            const rawPath = `${segmentToPath(rawTail, 0, 400, scale, midY)} ${segmentToPath(rawHead, 400, 800, scale, midY)}`;
-            element('path', {
-                d: rawPath,
-                stroke: '#94a3b8',
-                'stroke-width': rawTail.mode === 'samples' ? 1.5 : 1.0,
-                'stroke-dasharray': rawTail.mode === 'samples' ? '4 3' : 'none',
-                opacity: 0.75,
-                fill: 'none',
-                'data-raw-seam': 'true',
-                'pointer-events': 'none',
-            }, svg);
-        }
-
-        // Envelope min/max bars when zoomed out
-        if (renderedTail?.mode === 'envelope' || renderedHead?.mode === 'envelope') {
-            const envPath = `${segmentToPath(renderedTail, 0, 400, scale, midY)} ${segmentToPath(renderedHead, 400, 800, scale, midY)}`;
-            element('path', {
-                d: envPath,
-                stroke: '#0369a1',
-                'stroke-width': 1.1,
-                opacity: 0.7,
-                fill: 'none',
-                'pointer-events': 'none',
-            }, svg);
-        }
-
-        // Always emit exactly one <polyline> for rendered trace (exact samples when zoomed in, envelope center when zoomed out)
-        const polyPts = [
-            ...segmentToPolylinePoints(renderedTail, 0, 400, scale, midY),
-            ...segmentToPolylinePoints(renderedHead, 400, 800, scale, midY),
-        ];
-        element('polyline', {
-            points: polyPts.join(' '),
-            stroke: '#0369a1',
-            'stroke-width': renderedTail?.mode === 'samples' ? 1.8 : 0.9,
-            fill: 'none',
-            'data-rendered-seam': 'true',
-            'pointer-events': 'none',
-        }, svg);
-
-        // Repeat boundary marker
-        element('line', { x1: 400, x2: 400, y1: 0, y2: height, stroke: '#92400e', 'stroke-width': 2, 'pointer-events': 'none' }, svg);
-        const modeTag = renderedTail?.mode === 'samples' ? 'exact samples' : 'min/max envelope';
-        const label = element('text', { x: 408, y: 18, fill: '#92400e', 'font-size': 12, 'font-weight': 600, 'pointer-events': 'none' }, svg);
-        label.textContent = `repeat boundary (${modeTag})`;
-
-        const leftTxt = element('text', { x: 8, y: 172, fill: 'currentColor', opacity: 0.7, 'font-size': 11, 'pointer-events': 'none' }, svg);
-        leftTxt.textContent = `-${halfMs.toFixed(1)} ms`;
-        const rightTxt = element('text', { x: 792, y: 172, 'text-anchor': 'end', fill: 'currentColor', opacity: 0.7, 'font-size': 11, 'pointer-events': 'none' }, svg);
-        rightTxt.textContent = `+${halfMs.toFixed(1)} ms`;
-
-        element('line', {
-            x1: 400, x2: 400, y1: 0, y2: height,
-            stroke: '#dc2626', 'stroke-width': 2,
-            'data-seam-playhead': 'true', visibility: 'hidden',
-            'pointer-events': 'none',
-        }, svg);
-
-        svg.dataset.zoomMs = String(seamZoomMs);
-        svg.dataset.renderMode = renderedTail?.mode || 'fallback';
+        seamMagnifier = WS.createSeamMagnifier({
+            container,
+            halfMs,
+            requestedZoomMs: seamZoomMs,
+            sr,
+            renderedTail,
+            renderedHead,
+            rawTail,
+            rawHead,
+            showRaw,
+            diag,
+        });
         renderDiagnosticsBadges(diag);
         return halfMs;
     }
@@ -782,12 +630,11 @@ document.addEventListener('DOMContentLoaded', () => {
         const cacheKey = `${asset.token}:${seamZoomMs}`;
         if (slice.seamDataCache[cacheKey]) {
             currentSeamData = slice.seamDataCache[cacheKey];
-            const ms = drawSeamSvg(currentSeamData, buffer);
+            const ms = drawSeamView(currentSeamData, buffer);
             renderFullLoopWaveform(buffer, currentSeamData.seam_diagnostics);
             return ms;
         }
-        // Paint immediate fallback while fetching exact raw comparison
-        const fallbackMs = drawSeamSvg(null, buffer);
+        const fallbackMs = drawSeamView(null, buffer);
         renderFullLoopWaveform(buffer, asset.metadata?.seam_diagnostics);
         try {
             const url = `${asset.audio_url}/seam-data?half_ms=${encodeURIComponent(seamZoomMs)}`;
@@ -795,7 +642,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (req !== seamDataRevision || slice !== slices[selected]) return fallbackMs;
             slice.seamDataCache[cacheKey] = data;
             currentSeamData = data;
-            const ms = drawSeamSvg(data, buffer);
+            const ms = drawSeamView(data, buffer);
             renderFullLoopWaveform(buffer, data.seam_diagnostics);
             return ms;
         } catch (_) {
@@ -804,9 +651,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function sourceSliceBins(slice) {
-        const source = windowData && slice.start_time >= windowData.start && slice.end_time <= windowData.end
-            ? { start: windowData.start, end: windowData.end, waveform: windowData.waveform }
-            : overview ? { start: 0, end: overview.duration, waveform: overview.waveform } : null;
+        const source = overview ? { start: 0, end: overview.duration, waveform: overview.waveform } : null;
         if (!source || !source.waveform?.length || source.end <= source.start) return [];
         const len = source.waveform.length;
         const span = source.end - source.start;
@@ -821,43 +666,21 @@ document.addEventListener('DOMContentLoaded', () => {
         return sourceSliceBins(slice);
     }
 
-    function renderLoopPreview(svg, slice, index) {
-        svg.replaceChildren();
-        const bins = loopPreviewBins(slice);
-        const mid = Math.floor(bins.length / 2);
-        const rotated = bins.length ? [...bins.slice(mid), ...bins.slice(0, mid)] : [];
-        const seamX = rotated.length ? ((rotated.length - mid) / rotated.length) * 360 : 180;
-        const title = document.createElementNS(svgNS, 'title');
-        title.textContent = slice.renderedWaveform
-            ? `Loop ${index + 1} rendered waveform (repeat seam centered)`
-            : `Loop ${index + 1} waveform preview (repeat seam centered)`;
-        svg.append(title);
-        element('rect', { x: seamX, y: 4, width: 360 - seamX, height: 80, fill: '#047857', 'fill-opacity': 0.06, 'pointer-events': 'none' }, svg);
-        element('line', { x1: 0, x2: 360, y1: 44, y2: 44, stroke: '#cbd5e1', 'stroke-width': 1, 'stroke-opacity': 0.6, 'pointer-events': 'none' }, svg);
-        if (rotated.length) {
-            let clipPeak = 0;
-            rotated.forEach(([low, high]) => {
-                clipPeak = Math.max(clipPeak, Math.abs(low), Math.abs(high));
-            });
-            const scale = Math.max(clipPeak, (overview?.peak || 1) * 0.05, 1e-6);
-            const y = value => 44 - (value / scale) * 30;
-            const path = rotated.map(([low, high], i) => {
-                const bx = (i + 0.5) / rotated.length * 360;
-                let yHi = y(high);
-                let yLo = y(low);
-                if (Math.abs(yLo - yHi) < 1) { yHi -= 0.5; yLo += 0.5; }
-                return `M${bx},${yHi}V${yLo}`;
-            }).join(' ');
-            element('path', { d: path, stroke: '#0369a1', 'stroke-width': 1.25, fill: 'none', 'pointer-events': 'none' }, svg);
+    function renderLoopPreview(container, slice, index) {
+        if (cardWaveSurfers.has(index)) {
+            cardWaveSurfers.get(index).destroy();
+            cardWaveSurfers.delete(index);
         }
-        element('line', { x1: seamX, x2: seamX, y1: 4, y2: 84, stroke: '#92400e', 'stroke-width': 2, 'stroke-dasharray': '4 2', 'data-seam-line': 'true', 'pointer-events': 'none' }, svg);
-        const leftLabel = element('text', { x: 6, y: 13, fill: 'currentColor', opacity: 0.65, 'font-size': 10, 'pointer-events': 'none' }, svg);
-        leftLabel.textContent = '2nd half →';
-        const seamLabel = element('text', { x: Math.min(seamX + 4, 320), y: 13, fill: '#92400e', 'font-size': 10, 'font-weight': 600, 'pointer-events': 'none' }, svg);
-        seamLabel.textContent = 'seam';
-        const rightLabel = element('text', { x: 354, y: 13, 'text-anchor': 'end', fill: 'currentColor', opacity: 0.65, 'font-size': 10, 'pointer-events': 'none' }, svg);
-        rightLabel.textContent = '→ 1st half';
-        svg.dataset.source = slice.renderedWaveform ? 'rendered' : 'source';
+        container.replaceChildren();
+        const bins = loopPreviewBins(slice);
+        const dur = Math.max(0.02, (slice.end_time - slice.start_time) || 1);
+        const instance = WS.createCardPreview({
+            container,
+            bins,
+            duration: dur,
+            sourceTag: slice.renderedWaveform ? 'rendered' : 'source',
+        });
+        cardWaveSurfers.set(index, instance);
     }
 
     function renderScoreBreakdown(slice) {
@@ -904,7 +727,9 @@ document.addEventListener('DOMContentLoaded', () => {
             barWrap.append(bar);
             const numbers = document.createElement('span');
             numbers.className = 'col-span-3 text-right font-mono';
-            numbers.textContent = `${Math.round(score * 100)}% (×${Math.round(weight * 100)}% = ${(contrib * 100).toFixed(1)})`;
+            numbers.textContent = weight > 0
+                ? `${Math.round(score * 100)}% (×${Math.round(weight * 100)}% = ${(contrib * 100).toFixed(1)})`
+                : `${Math.round(score * 100)}%`;
             row.append(label, barWrap, numbers);
             container.append(row);
         });
@@ -942,20 +767,29 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!slice) return;
         const s = slice.seamSettings || defaultSeamSettings();
         slice.seamSettings = s;
-        if ($('loop-seam')) $('loop-seam').value = s.preset || 'custom';
-        if ($('loop-crossfade-ms')) $('loop-crossfade-ms').value = String(s.crossfade_ms);
-        if ($('loop-crossfade-ms-value')) {
-            const v = Number(s.crossfade_ms) || 0;
-            $('loop-crossfade-ms-value').textContent = `${v.toFixed(1)} ms`;
+        const isAuto = (s.preset || 'auto') === 'auto' || s.seam_strategy === 'auto';
+        const diag = slice.asset?.metadata?.seam_diagnostics || null;
+        if ($('loop-seam')) $('loop-seam').value = s.preset || 'auto';
+        if ($('loop-crossfade-ms')) {
+            const displayMs = isAuto && diag?.crossfade_ms_actual !== undefined
+                ? Number(diag.crossfade_ms_actual)
+                : Number(s.crossfade_ms) || 0;
+            $('loop-crossfade-ms').value = String(displayMs);
+            if ($('loop-crossfade-ms-value')) {
+                $('loop-crossfade-ms-value').textContent = `${displayMs.toFixed(1)} ms`;
+            }
         }
-        if ($('loop-crossfade-curve')) $('loop-crossfade-curve').value = s.crossfade_curve;
-        if ($('loop-crossfade-mode')) $('loop-crossfade-mode').value = s.crossfade_mode;
-        if ($('loop-seam-nudge-mode')) $('loop-seam-nudge-mode').value = s.seam_nudge_mode;
-        if ($('loop-seam-search-ms')) {
-            $('loop-seam-search-ms').value = String(s.seam_search_ms);
-            $('loop-seam-search-ms').disabled = section.hidden || mode.value !== 'guided' || s.seam_nudge_mode === 'off';
+        const noFade = (Number(s.crossfade_ms) || 0) <= 0;
+        const disableBase = section.hidden || mode.value !== 'guided';
+        if ($('loop-crossfade-curve')) {
+            $('loop-crossfade-curve').value = s.crossfade_curve;
+            $('loop-crossfade-curve').disabled = disableBase || isAuto || noFade;
         }
-        if ($('loop-seam-summary')) $('loop-seam-summary').textContent = seamSummaryText(s);
+        if ($('loop-crossfade-mode')) {
+            $('loop-crossfade-mode').value = s.crossfade_mode;
+            $('loop-crossfade-mode').disabled = disableBase || isAuto || noFade;
+        }
+        if ($('loop-seam-summary')) $('loop-seam-summary').textContent = seamSummaryText(s, diag);
     }
 
     async function rendered(slice, overrideSeam = null) {
@@ -970,11 +804,13 @@ document.addEventListener('DOMContentLoaded', () => {
         body.set('start', slice.start_time);
         body.set('end', slice.end_time);
         if (isGuided) {
-            body.set('loop_seam', seam.preset || 'custom');
-            body.set('loop_crossfade_ms', String(seam.crossfade_ms));
-            body.set('loop_crossfade_curve', seam.crossfade_curve);
-            body.set('loop_crossfade_mode', seam.crossfade_mode);
-            body.set('loop_seam_nudge_mode', seam.seam_nudge_mode);
+            body.set('loop_seam', seam.preset || 'auto');
+            if ((seam.preset || 'auto') !== 'auto' && seam.seam_strategy !== 'auto') {
+                body.set('loop_crossfade_ms', String(seam.crossfade_ms));
+                body.set('loop_crossfade_curve', seam.crossfade_curve);
+                body.set('loop_crossfade_mode', seam.crossfade_mode);
+                body.set('loop_seam_nudge_mode', seam.seam_nudge_mode);
+            }
             body.set('loop_seam_search_ms', String(seam.seam_search_ms));
         }
         if (planToken) {
@@ -1149,6 +985,9 @@ document.addEventListener('DOMContentLoaded', () => {
             transport.dataset.renderToken = asset.token;
             transport.dataset.renderedDuration = buffer.duration;
             slice.renderedWaveform = bufferBins(buffer, 240);
+            syncSeamControlsFromSlice(slice);
+            const activeBadge = list.querySelector(`[data-seam-badge="${index}"]`);
+            if (activeBadge) activeBadge.textContent = seamSummaryText(slice.seamSettings, asset.metadata?.seam_diagnostics);
             const previewSvg = list.querySelector(`[data-loop-preview="${index}"]`);
             if (previewSvg) renderLoopPreview(previewSvg, slice, index);
             const seamMs = await fetchAndDrawSeam(slice, asset, buffer);
@@ -1188,54 +1027,162 @@ document.addEventListener('DOMContentLoaded', () => {
         return `Loop ${index + 1} · ${bars.toFixed(2)} bars · ${seconds(slice.start_time)}–${seconds(slice.end_time)}${detail} · ${score}`;
     }
 
-    function drawList() {
-        list.replaceChildren();
-        slices.forEach((slice, index) => {
-            slice.seamSettings ||= defaultSeamSettings();
-            const card = document.createElement('div');
-            card.className = `border rounded-box p-3 space-y-2 ${index === selected ? 'border-primary ring-1 ring-primary/40' : 'border-base-300'}`;
-            const header = document.createElement('div');
-            header.className = 'flex flex-wrap items-center justify-between gap-2';
-            const label = document.createElement('label');
-            label.className = 'flex items-center gap-2';
-            const checkbox = document.createElement('input');
-            checkbox.type = 'checkbox';
-            checkbox.className = 'checkbox checkbox-sm';
-            checkbox.checked = slice.included !== false;
-            checkbox.setAttribute('aria-label', `Create loop ${index + 1}`);
-            checkbox.addEventListener('change', () => { slice.included = checkbox.checked; });
-            label.append(checkbox, `Create loop ${index + 1}`);
-            const seamBadge = document.createElement('span');
-            seamBadge.className = 'badge badge-xs badge-outline font-mono';
-            seamBadge.dataset.seamBadge = String(index);
-            seamBadge.textContent = seamSummaryText(slice.seamSettings);
-            header.append(label, seamBadge);
+    function buildCard(slice, index, variants, useLazyObserver) {
+        slice.seamSettings ||= defaultSeamSettings();
+        const card = document.createElement('div');
+        card.className = `border rounded-box p-3 space-y-2 ${index === selected ? 'border-primary ring-1 ring-primary/40' : 'border-base-300'}`;
+        const header = document.createElement('div');
+        header.className = 'flex flex-wrap items-center justify-between gap-2';
+        const label = document.createElement('label');
+        label.className = 'flex items-center gap-2';
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.className = 'checkbox checkbox-sm';
+        checkbox.checked = slice.included !== false;
+        checkbox.setAttribute('aria-label', `Create loop ${index + 1}`);
+        checkbox.addEventListener('change', () => { slice.included = checkbox.checked; });
+        label.append(checkbox, `Create loop ${index + 1}`);
+        const seamBadge = document.createElement('span');
+        seamBadge.className = 'badge badge-xs badge-outline font-mono';
+        seamBadge.dataset.seamBadge = String(index);
+        seamBadge.textContent = seamSummaryText(slice.seamSettings, slice.asset?.metadata?.seam_diagnostics, slice.metadata?.default_seam_settings);
+        header.append(label, seamBadge);
 
-            const play = document.createElement('button');
-            play.type = 'button';
-            play.className = 'btn btn-outline btn-sm w-full h-auto text-left';
-            play.textContent = `Audition loop ${index + 1}`;
-            play.setAttribute('aria-pressed', index === selected);
-            play.addEventListener('click', () => selectCandidate(index));
-            const description = document.createElement('p');
-            description.textContent = candidateLabel(slice, index);
-            const previewSvg = document.createElementNS(svgNS, 'svg');
-            previewSvg.setAttribute('viewBox', '0 0 360 88');
-            previewSvg.setAttribute('class', 'w-full border border-base-300 rounded-box bg-base-100 cursor-pointer');
-            previewSvg.setAttribute('role', 'img');
-            previewSvg.setAttribute('aria-label', `Loop ${index + 1} waveform with seam centered`);
-            previewSvg.dataset.loopPreview = String(index);
-            previewSvg.addEventListener('click', () => selectCandidate(index));
-            renderLoopPreview(previewSvg, slice, index);
-            card.append(header, description, previewSvg, play);
-            if (!slice.edited && slice.metadata?.issues?.length) {
-                const issues = document.createElement('p');
-                issues.className = 'text-xs text-warning';
-                issues.textContent = slice.metadata.issues.join('; ');
-                card.append(issues);
+        const play = document.createElement('button');
+        play.type = 'button';
+        play.className = 'btn btn-outline btn-sm w-full h-auto text-left';
+        play.textContent = `Audition loop ${index + 1}`;
+        play.setAttribute('aria-pressed', index === selected);
+        play.addEventListener('click', () => selectCandidate(index));
+        const description = document.createElement('p');
+        description.textContent = candidateLabel(slice, index);
+        const previewEl = document.createElement('div');
+        previewEl.className = 'w-full max-w-full overflow-hidden border border-base-300 rounded-box bg-base-100 cursor-pointer p-1 min-h-[72px]';
+        previewEl.setAttribute('role', 'region');
+        previewEl.setAttribute('aria-label', `Loop ${index + 1} waveform with seam centered`);
+        previewEl.dataset.loopPreview = String(index);
+        previewEl.addEventListener('click', () => selectCandidate(index));
+        card.append(header, description, previewEl, play);
+        if (!slice.edited && slice.metadata?.issues?.length) {
+            const issues = document.createElement('p');
+            issues.className = 'text-xs text-warning';
+            issues.textContent = slice.metadata.issues.join('; ');
+            card.append(issues);
+        }
+        if (variants && variants.length) {
+            const details = document.createElement('details');
+            details.className = 'border-t border-base-300/70 pt-2 mt-1';
+            details.dataset.variantDrawer = String(index);
+            if (variants.some(v => v.index === selected)) details.open = true;
+            const summary = document.createElement('summary');
+            summary.className = 'cursor-pointer text-xs font-medium text-base-content/80';
+            summary.textContent = `+${variants.length} related take${variants.length === 1 ? '' : 's'} (repeats / rotations / variants)`;
+            details.append(summary);
+            const rowsWrap = document.createElement('div');
+            rowsWrap.className = 'space-y-2 pt-2';
+            variants.forEach(({ slice: vSlice, index: vIdx }) => {
+                vSlice.seamSettings ||= defaultSeamSettings();
+                const row = document.createElement('div');
+                row.className = `flex flex-wrap items-center justify-between gap-2 rounded border p-2 text-xs ${vIdx === selected ? 'border-primary bg-primary/5' : 'border-base-300/70'}`;
+                row.dataset.variantRow = String(vIdx);
+                const left = document.createElement('div');
+                left.className = 'flex flex-wrap items-center gap-2 min-w-0';
+                const vCheck = document.createElement('input');
+                vCheck.type = 'checkbox';
+                vCheck.className = 'checkbox checkbox-xs';
+                vCheck.checked = vSlice.included !== false;
+                vCheck.setAttribute('aria-label', `Create loop ${vIdx + 1}`);
+                vCheck.addEventListener('change', () => { vSlice.included = vCheck.checked; });
+                const relBadge = document.createElement('span');
+                relBadge.className = 'badge badge-xs badge-ghost';
+                relBadge.textContent = vSlice.metadata?.relation_summary || 'Variant';
+                const vInfo = document.createElement('span');
+                const vBpm = effectiveBpm();
+                const vBars = (vSlice.end_time - vSlice.start_time) * vBpm / 240;
+                const vScore = vSlice.edited ? 'edited' : `${Math.round((vSlice.metadata?.confidence || 0) * 100)}%`;
+                vInfo.className = 'font-mono text-base-content/80';
+                vInfo.textContent = `#${vIdx + 1} · ${vBars.toFixed(1)}b · ${seconds(vSlice.start_time)}–${seconds(vSlice.end_time)} · ${vScore}`;
+                left.append(vCheck, relBadge, vInfo);
+
+                const right = document.createElement('div');
+                right.className = 'flex items-center gap-1';
+                const vSeam = document.createElement('span');
+                vSeam.className = 'badge badge-xs badge-outline font-mono';
+                vSeam.dataset.seamBadge = String(vIdx);
+                vSeam.textContent = seamSummaryText(vSlice.seamSettings, vSlice.asset?.metadata?.seam_diagnostics, vSlice.metadata?.default_seam_settings);
+                const vBtn = document.createElement('button');
+                vBtn.type = 'button';
+                vBtn.className = 'btn btn-xs btn-outline';
+                vBtn.textContent = 'Audition';
+                vBtn.setAttribute('aria-label', `Audition loop ${vIdx + 1}`);
+                vBtn.setAttribute('aria-pressed', vIdx === selected);
+                vBtn.addEventListener('click', () => selectCandidate(vIdx));
+                right.append(vSeam, vBtn);
+                row.append(left, right);
+                rowsWrap.append(row);
+            });
+            details.append(rowsWrap);
+            card.append(details);
+        }
+        list.append(card);
+        if (index < 12 || index === selected || !useLazyObserver) {
+            renderLoopPreview(previewEl, slice, index);
+        } else {
+            cardObserver.observe(previewEl);
+        }
+    }
+
+    function drawList() {
+        destroyCardWaveSurfers();
+        list.replaceChildren();
+        const clusterControls = $('plan-cluster-controls');
+        const clusterSummary = $('plan-cluster-summary');
+        const toggleBtn = $('toggle-cluster-view');
+        const groupedAvailable = hasClusterVariants();
+        if (clusterControls) clusterControls.hidden = !groupedAvailable;
+        if (groupedAvailable) {
+            const leadCount = slices.filter(s => s.metadata?.cluster_role !== 'variant').length;
+            if (clusterSummary) {
+                clusterSummary.textContent = `${leadCount} distinct loop famil${leadCount === 1 ? 'y' : 'ies'} · ${slices.length} total takes`;
             }
-            list.append(card);
-        });
+            if (toggleBtn) {
+                toggleBtn.textContent = groupView ? 'Show all takes flat' : 'Group by family';
+            }
+        }
+        const useLazyObserver = typeof IntersectionObserver !== 'undefined';
+        if (useLazyObserver) {
+            cardObserver = new IntersectionObserver(entries => {
+                entries.forEach(entry => {
+                    if (!entry.isIntersecting) return;
+                    const el = entry.target;
+                    const idx = Number(el.dataset.loopPreview);
+                    cardObserver?.unobserve(el);
+                    if (Number.isInteger(idx) && slices[idx] && !cardWaveSurfers.has(idx)) {
+                        renderLoopPreview(el, slices[idx], idx);
+                    }
+                });
+            }, { rootMargin: '200px 0px' });
+        }
+        if (groupView && groupedAvailable) {
+            const variantsByLead = new Map();
+            const leads = [];
+            slices.forEach((slice, index) => {
+                if (slice.metadata?.cluster_role === 'variant' && Number.isInteger(slice.metadata.lead_index) && slices[slice.metadata.lead_index]) {
+                    const lIdx = slice.metadata.lead_index;
+                    if (!variantsByLead.has(lIdx)) variantsByLead.set(lIdx, []);
+                    variantsByLead.get(lIdx).push({ slice, index });
+                } else {
+                    leads.push({ slice, index });
+                }
+            });
+            leads.forEach(({ slice, index }) => {
+                buildCard(slice, index, variantsByLead.get(index) || [], useLazyObserver);
+            });
+        } else {
+            slices.forEach((slice, index) => {
+                buildCard(slice, index, [], useLazyObserver);
+            });
+        }
     }
 
     function selectCandidate(index) {
@@ -1260,6 +1207,7 @@ document.addEventListener('DOMContentLoaded', () => {
         syncSeamControlsFromSlice(slice);
         renderScoreBreakdown(slice);
         updateAbUi();
+        draw();
         drawList();
         updateMode();
         fitSelected();
@@ -1327,12 +1275,14 @@ document.addEventListener('DOMContentLoaded', () => {
         });
         section.querySelector('.advanced-params').open = !guided;
         const disableGuidedSeam = !guided || section.hidden;
+        const activeSeam = selected >= 0 ? slices[selected]?.seamSettings : null;
+        const isAuto = !activeSeam || (activeSeam.preset || 'auto') === 'auto' || activeSeam.seam_strategy === 'auto';
+        const currentNoFade = (Number(activeSeam ? activeSeam.crossfade_ms : $('loop-crossfade-ms')?.value) || 0) <= 0;
         GRANULAR_SEAM_IDS.forEach(id => {
             const el = $(id);
             if (!el) return;
-            if (id === 'loop-seam-search-ms') {
-                const nudgeMode = selected >= 0 ? slices[selected]?.seamSettings?.seam_nudge_mode : $('loop-seam-nudge-mode')?.value;
-                el.disabled = disableGuidedSeam || nudgeMode === 'off';
+            if (id === 'loop-crossfade-curve' || id === 'loop-crossfade-mode') {
+                el.disabled = disableGuidedSeam || isAuto || currentNoFade;
             } else {
                 el.disabled = disableGuidedSeam;
             }
@@ -1363,6 +1313,9 @@ document.addEventListener('DOMContentLoaded', () => {
         stop();
         audio.pause();
         $('loop-editor').hidden = true;
+        const clusterControls = $('plan-cluster-controls');
+        if (clusterControls) clusterControls.hidden = true;
+        destroyCardWaveSurfers();
         list.replaceChildren();
         status.textContent = 'Search settings changed. Find loops again to update the plan.';
         draw();
@@ -1394,33 +1347,28 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (SEAM_PRESETS[presetName]) {
                     updateSelectedSeam(s => Object.assign(s, SEAM_PRESETS[presetName]));
                 } else {
-                    updateSelectedSeam(s => { s.preset = 'custom'; });
+                    updateSelectedSeam(s => {
+                        s.preset = 'custom';
+                        s.seam_strategy = 'manual';
+                    });
                 }
             } else if (target.id === 'loop-crossfade-ms') {
                 updateSelectedSeam(s => {
                     s.preset = 'custom';
+                    s.seam_strategy = 'manual';
                     s.crossfade_ms = Math.max(0, Number(target.value) || 0);
                 });
             } else if (target.id === 'loop-crossfade-curve') {
                 updateSelectedSeam(s => {
                     s.preset = 'custom';
+                    s.seam_strategy = 'manual';
                     s.crossfade_curve = target.value;
                 });
             } else if (target.id === 'loop-crossfade-mode') {
                 updateSelectedSeam(s => {
                     s.preset = 'custom';
+                    s.seam_strategy = 'manual';
                     s.crossfade_mode = target.value;
-                });
-            } else if (target.id === 'loop-seam-nudge-mode') {
-                updateSelectedSeam(s => {
-                    s.preset = 'custom';
-                    s.seam_nudge_mode = target.value;
-                    if (target.value !== 'off' && s.seam_search_ms <= 0) s.seam_search_ms = 10.0;
-                });
-            } else if (target.id === 'loop-seam-search-ms') {
-                updateSelectedSeam(s => {
-                    s.preset = 'custom';
-                    s.seam_search_ms = Math.max(0, Math.min(50, Number(target.value) || 0));
                 });
             }
             return;
@@ -1431,6 +1379,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         if (target.id === 'loop_bpm') {
             updateSourceSummary();
+            renderBpmCandidates();
             invalidate();
             return;
         }
@@ -1450,6 +1399,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const ms = Number(btn.dataset.xfadeMs);
             updateSelectedSeam(s => {
                 s.preset = 'custom';
+                s.seam_strategy = 'manual';
                 s.crossfade_ms = ms;
             });
         });
@@ -1460,6 +1410,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const ms = Math.min(250, Math.round(beats * (60000 / effectiveBpm()) * 2) / 2);
             updateSelectedSeam(s => {
                 s.preset = 'custom';
+                s.seam_strategy = 'manual';
                 s.crossfade_ms = ms;
             });
         });
@@ -1485,18 +1436,21 @@ document.addEventListener('DOMContentLoaded', () => {
         const next = Math.max(20, Math.round(effectiveBpm() * 0.5 * 100) / 100);
         $('loop_bpm').value = String(next);
         updateSourceSummary();
+        renderBpmCandidates();
         invalidate();
     });
     $('bpm-double')?.addEventListener('click', () => {
         const next = Math.min(300, Math.round(effectiveBpm() * 2 * 100) / 100);
         $('loop_bpm').value = String(next);
         updateSourceSummary();
+        renderBpmCandidates();
         invalidate();
     });
     $('bpm-reset')?.addEventListener('click', () => {
         if (!overview) return;
         $('loop_bpm').value = String(overview.bpm);
         updateSourceSummary();
+        renderBpmCandidates();
         invalidate();
     });
 
@@ -1583,16 +1537,6 @@ document.addEventListener('DOMContentLoaded', () => {
         $('loop-view-centered').setAttribute('aria-pressed', 'false');
         if (currentBuffer) renderFullLoopWaveform(currentBuffer, currentSeamData?.seam_diagnostics || currentAsset?.metadata?.seam_diagnostics);
     });
-    $('full-loop-waveform')?.addEventListener('click', event => {
-        if (!currentBuffer) return;
-        const svg = $('full-loop-waveform');
-        const rect = svg.getBoundingClientRect();
-        if (!rect.width) return;
-        const frac = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
-        const dur = currentBuffer.duration;
-        const target = loopViewMode === 'centered' ? ((frac + 0.5) % 1) * dur : frac * dur;
-        seekLoop(target);
-    });
 
     // Seam magnifier zoom buttons & raw overlay toggle
     bench.querySelectorAll('[data-seam-zoom]').forEach(btn => {
@@ -1612,7 +1556,7 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     });
     $('toggle-raw-overlay')?.addEventListener('change', () => {
-        if (currentBuffer) drawSeamSvg(currentSeamData, currentBuffer);
+        if (currentBuffer) drawSeamView(currentSeamData, currentBuffer);
     });
 
     // Keyboard shortcuts (ignored while typing in form fields)
@@ -1639,58 +1583,59 @@ document.addEventListener('DOMContentLoaded', () => {
     $('loop-start').addEventListener('change', event => editBoundary('start', Number(event.target.value)));
     $('loop-end').addEventListener('change', event => editBoundary('end', Number(event.target.value)));
     $('zoom-selection').addEventListener('click', fitSelected);
-    $('zoom-all').addEventListener('click', () => setWindow(0, overview.duration));
+    $('zoom-all').addEventListener('click', () => {
+        if (!sourceTimeline || !overview) return;
+        sourceTimeline.ws.zoom(0);
+        sourceTimeline.ws.setScroll(0);
+        updateTimelineWindowLabel();
+    });
     $('zoom-in').addEventListener('click', () => {
-        const center = (viewStart + viewEnd) / 2;
-        const span = (viewEnd - viewStart) / 4;
-        setWindow(center - span, center + span);
+        if (!sourceTimeline || !overview) return;
+        const win = sourceTimeline.getVisibleWindow();
+        const center = (win.start + win.end) / 2;
+        const span = Math.max(0.05, (win.end - win.start) / 4);
+        sourceTimeline.fitRange(center - span / 2, center + span / 2);
+        updateTimelineWindowLabel();
     });
     $('zoom-out').addEventListener('click', () => {
-        const center = (viewStart + viewEnd) / 2;
-        const span = viewEnd - viewStart;
-        setWindow(center - span, center + span);
+        if (!sourceTimeline || !overview) return;
+        const win = sourceTimeline.getVisibleWindow();
+        const center = (win.start + win.end) / 2;
+        const span = Math.min(overview.duration, (win.end - win.start) * 2);
+        sourceTimeline.fitRange(center - span / 2, center + span / 2);
+        updateTimelineWindowLabel();
     });
     $('pan-left').addEventListener('click', () => {
-        const span = viewEnd - viewStart;
-        setWindow(viewStart - span / 2, viewEnd - span / 2);
+        if (!sourceTimeline || !overview) return;
+        const win = sourceTimeline.getVisibleWindow();
+        const span = win.end - win.start;
+        sourceTimeline.ws.setScrollTime(Math.max(0, win.start - span / 2));
+        updateTimelineWindowLabel();
     });
     $('pan-right').addEventListener('click', () => {
-        const span = viewEnd - viewStart;
-        setWindow(viewStart + span / 2, viewEnd + span / 2);
+        if (!sourceTimeline || !overview) return;
+        const win = sourceTimeline.getVisibleWindow();
+        const span = win.end - win.start;
+        sourceTimeline.ws.setScrollTime(Math.min(Math.max(0, overview.duration - span), win.start + span / 2));
+        updateTimelineWindowLabel();
     });
 
-    const pointerTime = event =>
-        viewStart + Math.max(0, Math.min(1, (event.clientX - waveform.getBoundingClientRect().left) / waveform.getBoundingClientRect().width)) * (viewEnd - viewStart);
-    waveform.addEventListener('pointerdown', event => {
-        if (event.target.dataset.boundary) {
+    ['handle-loop-start', 'handle-loop-end'].forEach(id => {
+        const handle = $(id);
+        if (!handle) return;
+        handle.addEventListener('keydown', event => {
+            const boundary = handle.dataset.boundary;
+            if (!boundary || selected < 0 || !['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
             event.preventDefault();
-            drag = event.target.dataset.boundary;
-            waveform.setPointerCapture(event.pointerId);
-        }
+            editBoundary(boundary, slices[selected][`${boundary}_time`] + (event.key === 'ArrowLeft' ? -1 : 1) * (event.shiftKey ? 0.1 : 0.001));
+            handle.focus({ preventScroll: true });
+        });
     });
-    waveform.addEventListener('pointermove', event => {
-        if (drag) editBoundary(drag, pointerTime(event), false);
-    });
-    waveform.addEventListener('pointerup', event => {
-        if (drag) {
-            editBoundary(drag, pointerTime(event));
-            drag = null;
-            waveform.releasePointerCapture(event.pointerId);
-            return;
-        }
-        if (event.target.dataset.candidate !== undefined) selectCandidate(Number(event.target.dataset.candidate));
-        else if (overview) {
-            audio.currentTime = pointerTime(event);
-            status.textContent = `Source cued at ${seconds(audio.currentTime)}. Open original source playback to listen outside the selected loop.`;
-        }
-    });
-    waveform.addEventListener('pointercancel', () => { drag = null; });
-    waveform.addEventListener('keydown', event => {
-        const boundary = event.target.dataset.boundary;
-        if (!boundary || !['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
-        event.preventDefault();
-        editBoundary(boundary, slices[selected][`${boundary}_time`] + (event.key === 'ArrowLeft' ? -1 : 1) * (event.shiftKey ? 0.1 : 0.001));
-        waveform.querySelector(`[data-boundary="${boundary}"]`)?.focus({ preventScroll: true });
+
+    $('toggle-cluster-view')?.addEventListener('click', () => {
+        groupView = !groupView;
+        drawList();
+        draw();
     });
 
     preview.addEventListener('click', async () => {
@@ -1703,9 +1648,10 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             const result = await json(await fetch(bench.dataset.planUrl, { method: 'POST', body: new FormData(form) }));
             if (request !== revision) return;
+            groupView = true;
             slices = result.slices.map(slice => ({
                 ...slice,
-                included: true,
+                included: slice.metadata?.cluster_role !== 'variant',
                 planned_start_time: slice.start_time,
                 planned_end_time: slice.end_time,
                 seamSettings: defaultSeamSettings(),
@@ -1714,9 +1660,14 @@ document.addEventListener('DOMContentLoaded', () => {
             planToken = result.plan_token;
             drawList();
             draw();
-            status.textContent = slices.length
-                ? `${slices.length} loops found. Select one to hear its processed repeat, edit its boundaries or per-loop seam settings, and choose loops to create.`
-                : 'No loops found. Try Explore, include softer material, or allow shorter loops.';
+            if (slices.length) {
+                const leadCount = slices.filter(s => s.metadata?.cluster_role !== 'variant').length;
+                status.textContent = hasClusterVariants()
+                    ? `${leadCount} loop famil${leadCount === 1 ? 'y' : 'ies'} (${slices.length} total takes). Select one to hear its processed repeat, edit its boundaries or per-loop seam settings, and choose loops to create.`
+                    : `${slices.length} loops found. Select one to hear its processed repeat, edit its boundaries or per-loop seam settings, and choose loops to create.`;
+            } else {
+                status.textContent = 'No loops found. Try Explore, adjust BPM, or allow shorter/longer loops.';
+            }
         } catch (error) {
             if (request === revision) status.textContent = error.message;
         } finally {
@@ -1789,22 +1740,109 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     });
 
-    window.addEventListener('pagehide', () => { stop(); context?.close(); });
+    window.addEventListener('pagehide', () => {
+        stop();
+        destroyCardWaveSurfers();
+        if (seamMagnifier) { seamMagnifier.destroy(); seamMagnifier = null; }
+        if (loopWaveform) { loopWaveform.destroy(); loopWaveform = null; }
+        if (sourceTimeline) { sourceTimeline.destroy(); sourceTimeline = null; }
+        context?.close();
+    });
     updateMode();
     animate();
     fetch(bench.dataset.overviewUrl).then(json).then(result => {
         overview = result;
-        viewEnd = result.duration;
         if ($('loop_bpm')) $('loop_bpm').value = String(result.bpm);
         if ($('bpm-snap-note')) {
-            if (result.tempo_fallback) $('bpm-snap-note').textContent = 'Fallback tempo — adjust if known';
-            else if (result.bpm_snapped) $('bpm-snap-note').textContent = `Snapped to integer from ${result.raw_bpm.toFixed(2)} BPM`;
-            else $('bpm-snap-note').textContent = `Estimated ${result.bpm.toFixed(1)} BPM`;
+            const confPct = Math.round((Number(result.bpm_confidence) || 0) * 100);
+            const gridErr = result.bpm_grid_error_ms;
+            const gridDrift = result.bpm_grid_drift_ms;
+            const gridParts = [];
+            if (gridErr !== null && gridErr !== undefined && Number.isFinite(Number(gridErr))) {
+                gridParts.push(`grid ±${Number(gridErr).toFixed(1)} ms`);
+            }
+            if (gridDrift !== null && gridDrift !== undefined && Number.isFinite(Number(gridDrift))) {
+                gridParts.push(`drift ${Number(gridDrift).toFixed(1)} ms`);
+            }
+            const gridNote = gridParts.length ? ` · ${gridParts.join(', ')}` : '';
+            if (result.tempo_fallback) {
+                $('bpm-snap-note').textContent = 'Fallback tempo — adjust if known';
+                $('bpm-snap-note').className = 'text-xs text-warning';
+            } else if (result.needs_bpm_review) {
+                $('bpm-snap-note').textContent = `Low tempo confidence (${confPct}%)${gridNote} — verify BPM or pick an alternate tempo`;
+                $('bpm-snap-note').className = 'text-xs text-warning';
+            } else if (result.bpm_snapped) {
+                $('bpm-snap-note').textContent = `Snapped to integer from ${result.raw_bpm.toFixed(2)} BPM (${confPct}% confidence${gridNote})`;
+                $('bpm-snap-note').className = 'text-xs text-base-content/70';
+            } else {
+                $('bpm-snap-note').textContent = `Estimated ${result.bpm.toFixed(1)} BPM (${confPct}% confidence${gridNote})`;
+                $('bpm-snap-note').className = 'text-xs text-base-content/70';
+            }
         }
+        renderBpmCandidates();
         updateSourceSummary();
         status.textContent = result.silent
             ? 'No audible material detected; loop search is disabled for this source.'
             : 'Quiet gaps have been identified automatically. Find loops to start listening and editing.';
+        if (sourceTimeline) { sourceTimeline.destroy(); sourceTimeline = null; }
+        sourceTimeline = WS.createSourceTimeline({
+            container: waveform,
+            media: audio,
+            height: 150,
+            onReady: () => {
+                draw();
+                updateTimelineWindowLabel();
+            },
+            onZoom: updateTimelineWindowLabel,
+            onScroll: updateTimelineWindowLabel,
+            onInteraction: time => {
+                if (overview) {
+                    status.textContent = `Source cued at ${seconds(time)}. Open original source playback to listen outside the selected loop.`;
+                }
+            },
+            onRegionClick: region => {
+                const idx = Number(region.id.slice('candidate-'.length));
+                if (Number.isInteger(idx) && slices[idx]) selectCandidate(idx);
+            },
+            onRegionUpdated: (region, side) => {
+                if (syncingRegions) return;
+                const idx = Number(region.id.slice('candidate-'.length));
+                if (idx !== selected || !slices[idx]) return;
+                if (side === 'start') {
+                    editBoundary('start', region.start, true);
+                } else if (side === 'end') {
+                    editBoundary('end', region.end, true);
+                } else {
+                    const slice = slices[idx];
+                    slice.start_time = Math.max(0, Math.min(region.start, overview.duration - 0.02));
+                    slice.end_time = Math.min(overview.duration, Math.max(region.end, slice.start_time + 0.02));
+                    slice.edited = true;
+                    slice.asset = null;
+                    slice.rawAsset = null;
+                    slice.rawBuffer = null;
+                    slice.renderedWaveform = null;
+                    slice.seamDataCache = {};
+                    stop();
+                    clearRenderedView();
+                    $('loop-start').value = slice.start_time.toFixed(6);
+                    $('loop-end').value = slice.end_time.toFixed(6);
+                    updateBoundarySliders();
+                    renderScoreBreakdown(slice);
+                    drawList();
+                    clearTimeout(editTimer);
+                    editTimer = setTimeout(() => audition(), 300);
+                }
+            },
+        });
+        if (result.silent) {
+            sourceTimeline.ws.load('', [new Float32Array([0, 0])], Math.max(result.duration || 1, 0.01));
+        } else if (result.waveform?.length) {
+            const peaks = new Float32Array(result.waveform.length * 2);
+            result.waveform.forEach(([lo, hi], i) => { peaks[i * 2] = lo; peaks[i * 2 + 1] = hi; });
+            sourceTimeline.ws.load(audio.src, [peaks], result.duration);
+        } else {
+            sourceTimeline.ws.load(audio.src);
+        }
         draw();
         updateMode();
     }).catch(error => {

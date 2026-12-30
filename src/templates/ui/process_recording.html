@@ -64,9 +64,7 @@
                     <div id="guided-loop-controls"><div class="grid gap-4 sm:grid-cols-2">
                         <div class="field"><label for="loop_min_bars">Shortest loop</label><select id="loop_min_bars" name="loop_min_bars"><option value="1">1 bar</option><option value="2">2 bars</option><option value="4">4 bars</option><option value="8">8 bars</option></select></div>
                         <div class="field"><label for="loop_max_bars">Longest loop</label><select id="loop_max_bars" name="loop_max_bars"><option value="1">1 bar</option><option value="2">2 bars</option><option value="4" selected>4 bars</option><option value="8">8 bars</option></select></div>
-                        <div class="field"><label for="loop_selectivity">Candidate selectivity</label><select id="loop_selectivity" name="loop_selectivity"><option value="explore">Explore — more alternatives, including rough seams</option><option value="balanced" selected>Balanced — useful starting point</option><option value="strict">Selective — fewer, cleaner candidates</option></select></div>
-                        <div class="field"><label for="loop_silence">Quiet passages</label><select id="loop_silence" name="loop_silence"><option value="keep">Keep softer material</option><option value="balanced" selected>Skip quiet gaps</option><option value="strong">Focus on louder passages</option></select></div>
-                        <div class="field"><label for="loop_count">Maximum loops to review</label><input id="loop_count" name="loop_count" type="number" min="1" max="50" value="12"></div>
+                        <div class="field"><label for="loop_selectivity">Candidate selectivity</label><select id="loop_selectivity" name="loop_selectivity"><option value="explore">Explore — broader search, includes borderline seams</option><option value="balanced" selected>Balanced — clean loops grouped by family</option><option value="strict">Selective — fewer, highest-confidence clean loops</option></select></div>
                         <div class="field">
                             <label for="loop_bpm">Tempo (BPM)</label>
                             <div class="flex flex-wrap items-center gap-2">
@@ -76,11 +74,12 @@
                                 <button type="button" id="bpm-reset" class="btn btn-xs btn-ghost">Reset</button>
                             </div>
                             <span id="bpm-snap-note" class="text-xs text-base-content/70"></span>
+                            <div id="bpm-candidates" class="flex flex-wrap items-center gap-1 pt-1" aria-label="Detected tempo candidates"></div>
                         </div>
                         <label class="label cursor-pointer justify-start gap-3 sm:col-span-2" for="allow_marginal_stretch"><input id="allow_marginal_stretch" name="allow_marginal_stretch" type="checkbox" class="checkbox checkbox-sm" checked><span class="text-sm">Allow marginal time-stretch (±5%) for fractional-repeat seams</span></label>
                     </div></div>
                     <p class="text-sm">Searches 1, 2, 4 and 8 bar phrases in 4/4 using estimated tempo. Candidates clamp to exact bar intervals and crossfades preserve exact loop length when surrounding source audio is available. Guided mode uses the workflow’s default click-prevention fades and rendering settings.</p>
-                    <p id="source-summary" role="status">Analyzing audio and finding quiet gaps…</p>
+                    <p id="source-summary" role="status">Analyzing audio…</p>
                     <p id="region-summary" class="text-sm"></p>
                     <div class="flex flex-wrap gap-2" aria-label="Timeline navigation">
                         <button type="button" id="zoom-in" class="btn btn-sm btn-outline">Zoom in</button>
@@ -90,10 +89,15 @@
                         <button type="button" id="pan-left" class="btn btn-sm btn-outline" aria-label="Earlier in recording">Earlier</button>
                         <button type="button" id="pan-right" class="btn btn-sm btn-outline" aria-label="Later in recording">Later</button>
                     </div>
-                    <svg id="source-waveform" viewBox="0 0 1200 240" class="w-full border border-base-300 rounded-box" style="touch-action: none" role="group" aria-label="Interactive source timeline" tabindex="0"><title>Interactive source timeline</title></svg>
+                    <div id="source-waveform" class="w-full max-w-full overflow-hidden border border-base-300 rounded-box bg-base-100 p-2" role="region" aria-label="Interactive source timeline" tabindex="0"></div>
+                    <div id="source-boundary-sliders" hidden><div class="flex flex-wrap items-center gap-3 text-xs text-base-content/80">
+                        <span class="font-semibold">Keyboard nudge (←/→ ±1 ms · Shift ±100 ms):</span>
+                        <span id="handle-loop-start" class="badge badge-outline cursor-ew-resize font-mono" role="slider" tabindex="0" aria-label="Loop start" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" data-boundary="start">Start: 0.000 s</span>
+                        <span id="handle-loop-end" class="badge badge-outline cursor-ew-resize font-mono" role="slider" tabindex="0" aria-label="Loop end" aria-valuemin="0" aria-valuemax="0" aria-valuenow="0" data-boundary="end">End: 0.000 s</span>
+                    </div></div>
                     <p id="timeline-window" class="text-sm"></p>
-                    <p class="text-sm">Gray regions are excluded quiet gaps detected automatically. Green regions are proposed loops; click one to select and hear it. Drag the selected loop’s start/end handles, or focus a handle and use arrow keys (Shift for larger steps). Click elsewhere to cue the source player.</p>
-                    <details><summary class="cursor-pointer">Original source playback (unprocessed)</summary><audio id="source-audio" class="w-full" controls preload="none" src="{{ url_for('recording_source_audio', project_id=project.id, recording_id=recording.id) }}"></audio></details>
+                    <p class="text-sm">Green regions are proposed loops; click one to select and hear it. Drag the selected loop’s start/end handles, or focus a handle and use arrow keys (Shift for larger steps). Click elsewhere to cue the source player.</p>
+                    <details><summary class="cursor-pointer">Original source playback (unprocessed)</summary><audio id="source-audio" class="w-full" controls preload="metadata" src="{{ url_for('recording_source_audio', project_id=project.id, recording_id=recording.id) }}"></audio></details>
                     <div class="flex flex-wrap gap-2">
                         <button type="button" id="preview-plan" class="btn btn-secondary" disabled>Find loops</button>
                         <span id="preview-fragments-wrap" hidden><button type="button" id="preview-fragments" class="btn btn-outline" disabled>Find fractional-repeat loops</button></span>
@@ -110,20 +114,20 @@
                         <div class="grid gap-3 sm:grid-cols-3">
                             <div class="field"><label for="loop-start">Source start (seconds)</label><input id="loop-start" type="number" min="0" step="any"></div>
                             <div class="field"><label for="loop-end">Source end (seconds)</label><input id="loop-end" type="number" min="0" step="any"></div>
-                            <div class="field"><label for="loop-seam">Seam preset (this loop)</label><select id="loop-seam" name="loop_seam"><option value="natural">Natural — raw exact, no nudge</option><option value="smooth" selected>Smooth — 10 ms smoothstep</option><option value="soft">Softer — 30 ms smoothstep</option><option value="custom">Custom — granular settings below</option></select></div>
+                            <div class="field"><label for="loop-seam">Seam preset (this loop)</label><select id="loop-seam" name="loop_seam"><option value="auto" selected>Auto — Natural first, crossfade if needed</option><option value="natural">Natural — 0 ms (no crossfade)</option><option value="smooth">Crossfade — 10 ms</option><option value="soft">Crossfade — 30 ms</option><option value="custom">Custom crossfade</option></select></div>
                         </div>
                         <div class="border border-base-300/70 rounded-box p-3 space-y-3 bg-base-200/30">
                             <div class="flex flex-wrap items-center justify-between gap-2">
-                                <span class="text-xs font-semibold uppercase tracking-wide text-base-content/70">Granular Seam Controls</span>
+                                <span class="text-xs font-semibold uppercase tracking-wide text-base-content/70">Crossfade Controls (zero-crossing cuts automatic)</span>
                                 <span id="loop-seam-summary" class="text-xs font-mono text-base-content/80"></span>
                             </div>
-                            <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-                                <div class="field sm:col-span-2 lg:col-span-1">
+                            <div class="grid gap-3 sm:grid-cols-3">
+                                <div class="field">
                                     <label for="loop-crossfade-ms" class="flex items-center justify-between gap-2">
                                         <span>Crossfade (ms)</span>
-                                        <span id="loop-crossfade-ms-value" class="font-mono text-xs">10.0 ms</span>
+                                        <span id="loop-crossfade-ms-value" class="font-mono text-xs">0.0 ms</span>
                                     </label>
-                                    <input id="loop-crossfade-ms" name="loop_crossfade_ms" type="range" min="0" max="250" step="0.5" value="10" class="range range-xs range-primary">
+                                    <input id="loop-crossfade-ms" name="loop_crossfade_ms" type="range" min="0" max="250" step="0.5" value="0" class="range range-xs range-primary">
                                     <div class="flex flex-wrap gap-1 pt-1" aria-label="Crossfade quick presets">
                                         <button type="button" class="btn btn-xs btn-outline" data-xfade-ms="0">0ms</button>
                                         <button type="button" class="btn btn-xs btn-outline" data-xfade-ms="5">5ms</button>
@@ -152,19 +156,6 @@
                                         <option value="internal">Internal overlap</option>
                                     </select>
                                 </div>
-                                <div class="field">
-                                    <label for="loop-seam-nudge-mode">Boundary nudge</label>
-                                    <select id="loop-seam-nudge-mode" name="loop_seam_nudge_mode">
-                                        <option value="rigid" selected>Rigid shift (keeps length)</option>
-                                        <option value="independent">Independent start/end</option>
-                                        <option value="off">Off (raw exact bounds)</option>
-                                    </select>
-                                    <div class="flex items-center gap-2 pt-1">
-                                        <label for="loop-seam-search-ms" class="text-xs whitespace-nowrap">Search ±</label>
-                                        <input id="loop-seam-search-ms" name="loop_seam_search_ms" type="number" min="0" max="50" step="1" value="10" class="w-16 text-xs">
-                                        <span class="text-xs text-base-content/70">ms</span>
-                                    </div>
-                                </div>
                             </div>
                         </div>
                         <div class="flex flex-wrap items-center gap-2">
@@ -187,7 +178,7 @@
                                     <button type="button" id="loop-view-linear" class="btn btn-xs btn-outline" aria-pressed="false">Linear</button>
                                 </div>
                             </div>
-                            <svg id="full-loop-waveform" viewBox="0 0 800 130" class="w-full border border-base-300 rounded-box bg-base-100 cursor-pointer" role="img" aria-label="Full rendered loop waveform with live playhead"></svg>
+                            <div id="full-loop-waveform" class="w-full max-w-full overflow-hidden border border-base-300 rounded-box bg-base-100 p-2 cursor-pointer" role="region" aria-label="Full rendered loop waveform with live playhead"></div>
                             <progress id="loop-progress" class="progress progress-primary w-full" value="0" max="1" aria-label="Processed loop playback position"></progress>
                         </div>
                         <div class="space-y-2">
@@ -203,11 +194,11 @@
                                 </div>
                                 <label class="label cursor-pointer justify-start gap-2 py-0" for="toggle-raw-overlay">
                                     <input id="toggle-raw-overlay" type="checkbox" class="checkbox checkbox-xs" checked>
-                                    <span class="text-xs">Show raw un-processed seam</span>
+                                    <span class="text-xs">Show un-crossfaded seam</span>
                                 </label>
                             </div>
                             <div id="seam-diagnostics" class="flex flex-wrap gap-2 text-xs"></div>
-                            <svg id="rendered-seam" viewBox="0 0 800 180" class="w-full border border-base-300 rounded-box bg-base-100" role="img" aria-label="Zoomable rendered audio across the repeat boundary"></svg>
+                            <div id="rendered-seam" class="w-full max-w-full overflow-hidden border border-base-300 rounded-box bg-base-100 p-2" role="region" aria-label="Zoomable rendered audio across the repeat boundary"></div>
                         </div>
                         <p id="render-details" class="text-sm"></p>
                         <details id="score-breakdown" class="border border-base-300/70 rounded-box p-3">
@@ -215,6 +206,10 @@
                             <div id="score-breakdown-body" class="space-y-2 pt-3 text-sm"></div>
                         </details>
                         <p class="text-xs text-base-content/60">Shortcuts (outside inputs): Space play/stop · S pre-roll seam · L loop seam · C flip A/B</p>
+                    </div></div>
+                    <div id="plan-cluster-controls" hidden><div class="flex flex-wrap items-center justify-between gap-2 text-sm">
+                        <span id="plan-cluster-summary" class="text-base-content/80"></span>
+                        <button type="button" id="toggle-cluster-view" class="btn btn-xs btn-outline">Show all takes flat</button>
                     </div></div>
                     <div id="planned-slices" class="grid gap-3 sm:grid-cols-2" aria-label="Proposed loops"></div>
                     <p class="text-sm">Audition repeats the rendered WAV with production seam alignment, crossfade and normalization. Creating selected loops copies those same files into your samples—no new search or second render. Editing a boundary invalidates its old score.</p>
@@ -346,5 +341,10 @@
         workflowSelect.addEventListener('change', toggleWorkflowConfig);
     });
 </script>
+<script src="{{ url_for('static', path='vendor/wavesurfer/wavesurfer.min.js') }}{% if asset_v is defined %}?v={{ asset_v('vendor/wavesurfer/wavesurfer.min.js') }}{% endif %}"></script>
+<script src="{{ url_for('static', path='vendor/wavesurfer/regions.min.js') }}{% if asset_v is defined %}?v={{ asset_v('vendor/wavesurfer/regions.min.js') }}{% endif %}"></script>
+<script src="{{ url_for('static', path='vendor/wavesurfer/timeline.min.js') }}{% if asset_v is defined %}?v={{ asset_v('vendor/wavesurfer/timeline.min.js') }}{% endif %}"></script>
+<script src="{{ url_for('static', path='vendor/wavesurfer/zoom.min.js') }}{% if asset_v is defined %}?v={{ asset_v('vendor/wavesurfer/zoom.min.js') }}{% endif %}"></script>
+<script src="{{ url_for('static', path='wavesurfer-helpers.js') }}{% if asset_v is defined %}?v={{ asset_v('wavesurfer-helpers.js') }}{% endif %}"></script>
 <script src="{{ url_for('static', path='loop-workbench.js') }}{% if asset_v is defined %}?v={{ asset_v('loop-workbench.js') }}{% endif %}"></script>
 {% endblock %}

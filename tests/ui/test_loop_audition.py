@@ -558,3 +558,61 @@ def test_overview_bpm_snap_and_plan_bpm_override(
 
     bad = client.post(f"{_base(loop_recording)}/plan", data={"loop_bpm": "5"})
     assert bad.status_code == 422
+
+
+def test_audition_defaults_to_natural_seam_settings(session: Session) -> None:
+    """Omitting loop_seam defaults to Auto waterfall; explicit natural stays 0 ms; raw is gone."""
+    from fastapi import HTTPException
+
+    from src.ui.routes import _audition_settings
+
+    settings = _audition_settings({}, session)
+    assert settings["seam_strategy"] == "auto"
+    assert settings["loop_crossfade_ms"] == 0.0
+    assert settings["seam_nudge_mode"] == "zero_crossing"
+    assert settings["seam_search_ms"] == 15.0
+
+    # Stale slider values must not clobber auto mode.
+    auto_with_stale = _audition_settings(
+        {"loop_seam": "auto", "loop_crossfade_ms": "40", "loop_crossfade_mode": "pre"},
+        session,
+    )
+    assert auto_with_stale["seam_strategy"] == "auto"
+    assert auto_with_stale["loop_crossfade_ms"] == 0.0
+
+    natural = _audition_settings({"loop_seam": "natural"}, session)
+    assert natural["seam_strategy"] == "manual"
+    assert natural["loop_crossfade_ms"] == 0.0
+    assert natural["seam_nudge_mode"] == "zero_crossing"
+
+    with pytest.raises(HTTPException) as exc:
+        _audition_settings({"loop_seam": "raw"}, session)
+    assert exc.value.status_code == 422
+
+
+def test_natural_seam_comparison_matches_rendered_identically(
+    client: TestClient, loop_recording: RecordingModel
+) -> None:
+    """Under Natural (0 ms crossfade), rendered and un-crossfaded overlay waveforms are identical."""
+    resp = client.post(
+        f"{_base(loop_recording)}/audition",
+        data={
+            "processing_mode": "guided",
+            "loop_seam": "natural",
+            "start": "0.25",
+            "end": "1.25",
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    aud = resp.json()
+    seam = client.get(f"{aud['audio_url']}/seam-data?half_ms=15")
+    assert seam.status_code == 200, seam.text
+    data = seam.json()
+    assert data["rendered_head"]["mode"] == "samples"
+    assert data["raw_head"]["mode"] == "samples"
+    np.testing.assert_allclose(
+        data["rendered_head"]["values"], data["raw_head"]["values"], atol=1e-4
+    )
+    np.testing.assert_allclose(
+        data["rendered_tail"]["values"], data["raw_tail"]["values"], atol=1e-4
+    )

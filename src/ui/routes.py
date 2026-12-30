@@ -203,6 +203,7 @@ def _parse_chunking_config(
     min_chunk_seconds: float,
     pad_seconds: float = 0.25,
     fixed_threshold_db: str | None = None,
+    split_on_tempo_changes: bool = True,
 ):
     """Build and validate a ChunkingConfig from form fields."""
     from src.core.passage_chunker import ChunkingConfig
@@ -221,6 +222,7 @@ def _parse_chunking_config(
             min_chunk_seconds=float(min_chunk_seconds),
             pad_seconds=float(pad_seconds),
             fixed_threshold_db=threshold,
+            split_on_tempo_changes=bool(split_on_tempo_changes),
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
@@ -321,6 +323,7 @@ async def chunk_recording_submit(
     min_chunk_seconds: float = Form(1.5),
     pad_seconds: float = Form(0.25),
     fixed_threshold_db: str | None = Form(None),
+    split_on_tempo_changes: bool = Form(True),
     replace_existing: bool = Form(True),
     materialize_wavs: bool = Form(False),
     force_replace_all: bool = Form(False),
@@ -337,6 +340,7 @@ async def chunk_recording_submit(
         min_chunk_seconds=min_chunk_seconds,
         pad_seconds=pad_seconds,
         fixed_threshold_db=fixed_threshold_db,
+        split_on_tempo_changes=split_on_tempo_changes,
     )
     try:
         job = enqueue_chunking_job(
@@ -1075,36 +1079,66 @@ def _parse_bpm_override(form: Any) -> float | None:
 
 
 def _guided_loop_params(form: Any, bpm: float) -> dict[str, Any]:
-    """Translate musical intent into the existing planner's second-based settings."""
+    """Translate musical intent into uncapped exhaustive loop-extraction settings."""
     bpm_override = _parse_bpm_override(form)
     effective_bpm = bpm_override if bpm_override is not None else bpm
     try:
         minimum = int(form.get("loop_min_bars", "1"))
         maximum = int(form.get("loop_max_bars", "4"))
-        count = int(form.get("loop_count", "12"))
-        score = {"explore": 0.15, "balanced": 0.3, "strict": 0.6}[
-            form.get("loop_selectivity", "balanced")
-        ]
-        silence = {"keep": 60.0, "balanced": 40.0, "strong": 25.0}[
-            form.get("loop_silence", "balanced")
-        ]
+        selectivity = str(form.get("loop_selectivity", "balanced"))
+        preset = {
+            "explore": {
+                "min_score": 0.48,
+                "seam_policy": "permissive",
+                "reject_unclean_seams": False,
+                "exclude_drones": False,
+                "max_same_scale_overlap": None,
+            },
+            "balanced": {
+                "min_score": 0.65,
+                "seam_policy": "clean",
+                "reject_unclean_seams": True,
+                "exclude_drones": True,
+                "max_same_scale_overlap": 0.75,
+            },
+            "strict": {
+                "min_score": 0.74,
+                "seam_policy": "strict",
+                "reject_unclean_seams": True,
+                "exclude_drones": True,
+                "max_same_scale_overlap": 0.50,
+            },
+        }[selectivity]
+        silence = {
+            "off": None,
+            "none": None,
+            "keep": 60.0,
+            "balanced": 40.0,
+            "strong": 25.0,
+        }[form.get("loop_silence", "off")]
         if minimum not in (1, 2, 4, 8) or maximum not in (1, 2, 4, 8):
             raise ValueError
-        if minimum > maximum or not 1 <= count <= 50:
+        if minimum > maximum:
             raise ValueError
         if not math.isfinite(effective_bpm) or effective_bpm <= 0:
             raise ValueError
     except (KeyError, TypeError, ValueError):
         raise HTTPException(status_code=422, detail="Invalid guided loop settings")
     bar_seconds = 240.0 / effective_bpm
+    bar_counts = tuple(b for b in (1, 2, 4, 8) if minimum <= b <= maximum)
     return {
         "one_shot_detection": {"enabled": False},
         "loop_detection": {
             "enabled": True,
+            "exhaustive": True,
+            "bar_counts": bar_counts,
             "min_loop_length": minimum * bar_seconds,
             "max_loop_length": maximum * bar_seconds,
-            "max_candidates": count,
-            "min_score": score,
+            "min_score": preset["min_score"],
+            "seam_policy": preset["seam_policy"],
+            "reject_unclean_seams": preset["reject_unclean_seams"],
+            "exclude_drones": preset["exclude_drones"],
+            "max_same_scale_overlap": preset["max_same_scale_overlap"],
             "silence_top_db": silence,
             "bpm_override": effective_bpm,
         },
@@ -1174,12 +1208,23 @@ def _source_overview(
         raw_bpm = float(bpm_info["raw_bpm"])
         bpm_snapped = bool(bpm_info["snapped"])
         fallback = not math.isfinite(bpm) or bpm <= 0
+        bpm_confidence = 0.0 if fallback else float(bpm_info.get("confidence", 0.0))
         return {
             "duration": len(audio) / sr,
             "sample_rate": int(sr),
             "bpm": 120.0 if fallback else bpm,
             "raw_bpm": 120.0 if fallback else raw_bpm,
             "bpm_snapped": False if fallback else bpm_snapped,
+            "bpm_confidence": bpm_confidence,
+            "needs_bpm_review": bool(fallback or bpm_confidence < 0.45),
+            "bpm_grid_lock": (
+                0.0 if fallback else float(bpm_info.get("grid_lock", 0.0))
+            ),
+            "bpm_grid_error_ms": (None if fallback else bpm_info.get("grid_error_ms")),
+            "bpm_grid_drift_ms": (None if fallback else bpm_info.get("grid_drift_ms")),
+            "tempo_candidates": (
+                [] if fallback else list(bpm_info.get("tempo_candidates") or [])
+            ),
             "tempo_fallback": fallback,
             "peak": peak,
             "rms_reference": reference,
@@ -1219,17 +1264,117 @@ def _source_overview(
 
 
 class _PlannedSlices(list):
-    """List subclass carrying pass-1 exclusion zones for optional fragment search."""
+    """List subclass carrying pass-1 exclusion zones and grouping stats."""
 
     def __init__(
-        self, items: list[dict[str, Any]], excluded_start_zones: list[list[float]]
+        self,
+        items: list[dict[str, Any]],
+        excluded_start_zones: list[list[float]],
+        cluster_count: int = 0,
+        rejected_unclean_seams: int = 0,
     ) -> None:
         super().__init__(items)
         self.excluded_start_zones = excluded_start_zones
+        self.cluster_count = cluster_count
+        self.rejected_unclean_seams = rejected_unclean_seams
 
 
 def _preview_loop_plan(file_path: str, params: dict[str, Any]) -> list[dict]:
-    """Run only the planner, without rendering audio or creating samples."""
+    """Run uncapped exhaustive extraction (guided) or legacy planner (advanced)."""
+    loop_cfg = params.get("loop_detection") or {}
+    if loop_cfg.get("exhaustive"):
+        import librosa
+
+        from src.core.exhaustive_loop_extractor import (
+            ExtractionConfig,
+            extract_loops_from_audio,
+        )
+        from src.core.loop_grouping import group_extracted_candidates
+
+        y, sr = librosa.load(file_path, sr=None, mono=True)
+        min_score = float(loop_cfg.get("min_score", 0.58))
+        cfg = ExtractionConfig(
+            bar_counts=tuple(loop_cfg.get("bar_counts", (1, 2, 4))),
+            min_score=min_score,
+            run_pass2_fragments=False,
+            silence_top_db=loop_cfg.get("silence_top_db"),
+            bpm_override=loop_cfg.get("bpm_override"),
+            reject_unclean_seams=bool(loop_cfg.get("reject_unclean_seams", True)),
+            seam_policy=loop_cfg.get("seam_policy"),
+            exclude_drones=bool(loop_cfg.get("exclude_drones", False)),
+            max_same_scale_overlap=loop_cfg.get("max_same_scale_overlap"),
+        )
+        result = extract_loops_from_audio(y, int(sr), cfg)
+        ordered_indices, grouping_meta = group_extracted_candidates(result.candidates)
+        score_keys = (
+            "seam_score",
+            "musicality_score",
+            "rendered_continuity",
+            "fade_integrity",
+            "boundary_timbre",
+            "harmonic_similarity",
+            "activity_score",
+            "musical_coherence",
+            "beat_alignment",
+        )
+        slices: list[dict[str, Any]] = []
+        for idx, (orig_idx, gmeta) in enumerate(
+            zip(ordered_indices, grouping_meta, strict=True)
+        ):
+            cand = result.candidates[orig_idx]
+            details = cand.scores or {}
+            diag = details.get("seam_diagnostics") or {}
+            issues: list[str] = list(details.get("musical_issues") or [])
+            if not diag.get("seam_clean", True):
+                issues.extend(diag.get("seam_rejection_reasons") or [])
+            if cand.is_static_drone:
+                issues.append("Static drone")
+            loop_scores = {
+                k: float(details[k])
+                for k in score_keys
+                if isinstance(details.get(k), (int, float))
+            }
+            slices.append(
+                {
+                    "start_time": cand.start_time,
+                    "end_time": cand.end_time,
+                    "type": "loop",
+                    "metadata": {
+                        "confidence": cand.overall_score,
+                        "source": "loop_detection",
+                        "rank": idx + 1,
+                        "bpm": cand.bpm,
+                        "duration_bars": cand.duration_bars,
+                        "is_static_drone": cand.is_static_drone,
+                        "seam_score": cand.seam_score,
+                        "musicality_score": cand.musicality_score,
+                        "loop_scores": loop_scores,
+                        "musical_scores": dict(details.get("musical_scores") or {}),
+                        "issues": issues,
+                        "default_seam_settings": dict(cand.seam_settings),
+                        "cluster_id": gmeta["cluster_id"],
+                        "cluster_role": gmeta["cluster_role"],
+                        "cluster_size": gmeta["cluster_size"],
+                        "lead_index": gmeta["lead_index"],
+                        "relation_type": gmeta["relation_type"],
+                        "relation_summary": gmeta["relation_summary"],
+                    },
+                }
+            )
+        cluster_count = len({g["cluster_id"] for g in grouping_meta})
+        viable_thresh = max(min_score, 0.35)
+        excluded_zones = [
+            [c.start_time, c.start_time + 0.90 * c.duration]
+            for c in result.candidates
+            if not c.is_static_drone and c.overall_score >= viable_thresh
+        ]
+        return _PlannedSlices(
+            slices,
+            excluded_zones,
+            cluster_count=cluster_count,
+            rejected_unclean_seams=result.rejected_unclean_seams,
+        )
+
     from src.core.fragment_finder import perfect_loop_exclusion_zones
     from src.core.stages.slice_planning_stage import SlicePlanningStage
 
@@ -1473,6 +1618,8 @@ async def preview_recording_plan(
         "plan_token": plan_token,
         "bpm": effective_bpm,
         "silent": overview.get("silent", False),
+        "cluster_count": getattr(slices, "cluster_count", len(response_slices)),
+        "rejected_unclean_seams": getattr(slices, "rejected_unclean_seams", 0),
     }
 
 
@@ -1527,10 +1674,10 @@ async def preview_recording_fragments(
     finder = FragmentLoopFinder(
         min_bars=min_bars,
         max_bars=max_bars,
-        max_candidates=min(loop_cfg["max_candidates"], 12),
         min_score=loop_cfg["min_score"],
         allow_marginal_stretch=allow_stretch,
         silence_top_db=loop_cfg["silence_top_db"],
+        exhaustive=True,
     )
 
     def _run_fragments():
@@ -1563,6 +1710,9 @@ async def preview_recording_fragments(
                     "loop_scores": dataclasses.asdict(sc.scores),
                     "musical_scores": dict(sc.musical_scores),
                     "issues": list(sc.issues),
+                    "cluster_role": "lead",
+                    "cluster_size": 1,
+                    "relation_summary": "Lead",
                 },
             }
         )
@@ -1729,53 +1879,66 @@ def _audition_settings(form: Any, db: Session) -> dict[str, Any]:
         workflow = WORKFLOW_REGISTRY["sample_pack_workflow"](db)
         return _parse_param_overrides(form, workflow).get("4", {})
     presets: dict[str, dict[str, Any]] = {
-        "natural": {
+        "auto": {
+            "seam_strategy": "auto",
             "loop_crossfade_ms": 0.0,
             "crossfade_curve": "smoothstep",
             "crossfade_mode": "auto",
-            "seam_nudge_mode": "off",
-            "seam_search_ms": 0.0,
+            "seam_nudge_mode": "zero_crossing",
+            "seam_search_ms": 15.0,
+        },
+        "natural": {
+            "seam_strategy": "manual",
+            "loop_crossfade_ms": 0.0,
+            "crossfade_curve": "smoothstep",
+            "crossfade_mode": "auto",
+            "seam_nudge_mode": "zero_crossing",
+            "seam_search_ms": 15.0,
         },
         "smooth": {
+            "seam_strategy": "manual",
             "loop_crossfade_ms": 10.0,
             "crossfade_curve": "smoothstep",
             "crossfade_mode": "auto",
-            "seam_nudge_mode": "rigid",
-            "seam_search_ms": 10.0,
+            "seam_nudge_mode": "zero_crossing",
+            "seam_search_ms": 15.0,
         },
         "soft": {
+            "seam_strategy": "manual",
             "loop_crossfade_ms": 30.0,
             "crossfade_curve": "smoothstep",
             "crossfade_mode": "auto",
-            "seam_nudge_mode": "rigid",
-            "seam_search_ms": 10.0,
+            "seam_nudge_mode": "zero_crossing",
+            "seam_search_ms": 15.0,
         },
         "custom": {
-            "loop_crossfade_ms": 10.0,
+            "seam_strategy": "manual",
+            "loop_crossfade_ms": 0.0,
             "crossfade_curve": "smoothstep",
             "crossfade_mode": "auto",
-            "seam_nudge_mode": "rigid",
-            "seam_search_ms": 10.0,
+            "seam_nudge_mode": "zero_crossing",
+            "seam_search_ms": 15.0,
         },
     }
-    preset_name = str(form.get("loop_seam", "smooth"))
+    preset_name = str(form.get("loop_seam", "auto"))
     try:
         settings = dict(presets[preset_name])
     except KeyError:
         raise HTTPException(status_code=422, detail="Unknown seam treatment")
     try:
-        if form.get("loop_crossfade_ms") not in (None, ""):
+        if preset_name != "auto" and form.get("loop_crossfade_ms") not in (None, ""):
             settings["loop_crossfade_ms"] = float(str(form.get("loop_crossfade_ms")))
         if form.get("loop_seam_search_ms") not in (None, ""):
             settings["seam_search_ms"] = float(str(form.get("loop_seam_search_ms")))
     except ValueError:
         raise HTTPException(status_code=422, detail="Invalid seam numeric setting")
-    if form.get("loop_crossfade_curve") not in (None, ""):
-        settings["crossfade_curve"] = str(form.get("loop_crossfade_curve"))
-    if form.get("loop_crossfade_mode") not in (None, ""):
-        settings["crossfade_mode"] = str(form.get("loop_crossfade_mode"))
-    if form.get("loop_seam_nudge_mode") not in (None, ""):
-        settings["seam_nudge_mode"] = str(form.get("loop_seam_nudge_mode"))
+    if preset_name != "auto":
+        if form.get("loop_crossfade_curve") not in (None, ""):
+            settings["crossfade_curve"] = str(form.get("loop_crossfade_curve"))
+        if form.get("loop_crossfade_mode") not in (None, ""):
+            settings["crossfade_mode"] = str(form.get("loop_crossfade_mode"))
+        if form.get("loop_seam_nudge_mode") not in (None, ""):
+            settings["seam_nudge_mode"] = str(form.get("loop_seam_nudge_mode"))
     return settings
 
 

@@ -430,6 +430,10 @@ def test_view_recording_server_renders_timeline_delta_and_nocache(
     )
     assert 'data-silence-gap="true"' in body
     assert 'data-passage-status="ready"' in body
+    assert 'id="chunk-timeline-waveform"' in body
+    assert 'id="chunk-timeline-svg"' not in body
+    assert "wavesurfer.min.js" in body
+    assert "wavesurfer-helpers.js" in body
     assert "data-floor-db=" in body
     assert "data-enter-db=" in body
     assert "data-exit-db=" in body
@@ -549,3 +553,72 @@ def test_virtual_passage_streaming_materialization_and_409_guard(
     p1_after = session.get(RecordingModel, p1.id)
     assert p1_after.is_materialized is True
     assert Path(p1_after.file_path).is_file()
+
+
+def test_split_on_tempo_changes_form_and_overview_grid_metrics(
+    client: TestClient, session: Session, tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Chunking form honors hidden-before-checkbox ordering and /overview exposes grid metrics."""
+    from urllib.parse import urlencode
+
+    from src.database.models import ProcessingJobModel
+
+    monkeypatch.setattr(chunking_jobs, "CHUNK_ROOT", tmp_path / "chunks")
+    orig_enqueue = chunking_jobs.enqueue_chunking_job
+    monkeypatch.setattr(
+        chunking_jobs,
+        "enqueue_chunking_job",
+        lambda *args, **kwargs: orig_enqueue(*args, run_sync=True, **kwargs),
+    )
+    src = _multi_passage_wav(tmp_path / "overview_grid.wav")
+    project = ProjectModel(name="GridMetricsUI", project_type="sample_pack")
+    session.add(project)
+    session.flush()
+    rec = RecordingModel(project_id=project.id, name="Grid Upload", file_path=str(src))
+    session.add(rec)
+    session.commit()
+
+    hdrs = {
+        "Accept": "application/json",
+        "Content-Type": "application/x-www-form-urlencoded",
+    }
+    # Hidden input BEFORE checkbox: checked sends ["false", "true"] -> Starlette reads "true"
+    resp_on = client.post(
+        f"/projects/{project.id}/recordings/{rec.id}/chunk",
+        content=urlencode(
+            [
+                ("min_silence_seconds", "2.0"),
+                ("min_chunk_seconds", "1.5"),
+                ("split_on_tempo_changes", "false"),
+                ("split_on_tempo_changes", "true"),
+            ]
+        ),
+        headers=hdrs,
+    )
+    assert resp_on.status_code == 200
+    job_on = session.get(ProcessingJobModel, resp_on.json()["job_id"])
+    assert job_on.params["split_on_tempo_changes"] is True
+
+    # Unchecked sends only ["false"]
+    resp_off = client.post(
+        f"/projects/{project.id}/recordings/{rec.id}/chunk",
+        content=urlencode(
+            [
+                ("min_silence_seconds", "2.0"),
+                ("min_chunk_seconds", "1.5"),
+                ("split_on_tempo_changes", "false"),
+            ]
+        ),
+        headers=hdrs,
+    )
+    assert resp_off.status_code == 200
+    job_off = session.get(ProcessingJobModel, resp_off.json()["job_id"])
+    assert job_off.params["split_on_tempo_changes"] is False
+
+    # Recording overview exposes grid alignment metrics
+    ov = client.get(f"/projects/{project.id}/recordings/{rec.id}/overview")
+    assert ov.status_code == 200
+    data = ov.json()
+    assert "bpm_grid_lock" in data
+    assert "bpm_grid_error_ms" in data
+    assert "bpm_grid_drift_ms" in data

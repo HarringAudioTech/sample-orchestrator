@@ -15,6 +15,7 @@ from src.core.stages.slicing_stage import (
     VALID_CROSSFADE_CURVES,
     VALID_CROSSFADE_MODES,
     VALID_SEAM_NUDGE_MODES,
+    VALID_SEAM_STRATEGIES,
     SlicingStage,
 )
 from src.database.models import RecordingModel, SampleModel, SampleStatus
@@ -163,6 +164,12 @@ def render_audition(
         raise ValueError(
             f"seam_nudge_mode must be one of {', '.join(VALID_SEAM_NUDGE_MODES)}"
         )
+    if "seam_strategy" in settings and settings["seam_strategy"] not in (
+        VALID_SEAM_STRATEGIES
+    ):
+        raise ValueError(
+            f"seam_strategy must be one of {', '.join(VALID_SEAM_STRATEGIES)}"
+        )
     provenance = _candidate_metadata(
         file_path, project_id, recording_id, plan_token, candidate_index, start, end
     )
@@ -300,8 +307,6 @@ def seam_comparison_data(
         raw_params = {
             **render_settings,
             "apply_fades": False,
-            "seam_nudge_mode": "off",
-            "seam_search_ms": 0.0,
         }
         raw_slice, _, _, _, _ = stage.render_tiled_loop_audio(
             y,
@@ -312,7 +317,17 @@ def seam_comparison_data(
             raw_params,
         )
     else:
-        raw_slice = y[req_start:req_end].copy()
+        meta = manifest.get("metadata") or {}
+        actual_start_sec = float(
+            meta.get("source_start_time", manifest["requested_start"])
+        )
+        actual_end_sec = float(meta.get("source_end_time", manifest["requested_end"]))
+        act_start = max(round(actual_start_sec * sr), 0)
+        act_end = min(
+            act_start + round((actual_end_sec - actual_start_sec) * sr),
+            len(y),
+        )
+        raw_slice = y[act_start:act_end].copy()
     if render_settings.get("normalize", True) and len(raw_slice) > 0:
         peak = float(np.max(np.abs(raw_slice)))
         if peak > 1e-12:
@@ -340,8 +355,8 @@ def accept_auditions(
     db: Session, recording: RecordingModel, tokens: list[str]
 ) -> list[int]:
     """Create review samples by copying the auditioned files, never re-rendering."""
-    if not tokens or len(tokens) > 50 or len(set(tokens)) != len(tokens):
-        raise ValueError("Select between 1 and 50 distinct rendered loops")
+    if not tokens or len(set(tokens)) != len(tokens):
+        raise ValueError("Select at least one distinct rendered loop")
     assets = [audition_asset(recording, token) for token in tokens]
     destination = (
         SAMPLE_ROOT / f"project_{recording.project_id}" / f"recording_{recording.id}"

@@ -5,12 +5,16 @@
   "main": "index.js",
   "scripts": {
     "build:css": "tailwindcss -i ./src/static/css/input.css -o ./src/static/css/output.css",
-    "watch:css": "tailwindcss -i ./src/static/css/input.css -o ./src/static/css/output.css --watch"
+    "watch:css": "tailwindcss -i ./src/static/css/input.css -o ./src/static/css/output.css --watch",
+    "copy:vendor": "mkdir -p src/static/vendor/wavesurfer && cp node_modules/wavesurfer.js/dist/wavesurfer.min.js node_modules/wavesurfer.js/dist/plugins/regions.min.js node_modules/wavesurfer.js/dist/plugins/timeline.min.js node_modules/wavesurfer.js/dist/plugins/zoom.min.js src/static/vendor/wavesurfer/"
   },
   "devDependencies": {
     "autoprefixer": "^10.4.16",
     "daisyui": "^4.4.19",
     "postcss": "^8.4.31",
     "tailwindcss": "^3.3.5"
+  },
+  "dependencies": {
+    "wavesurfer.js": "^8.1.7"
   }
 }
